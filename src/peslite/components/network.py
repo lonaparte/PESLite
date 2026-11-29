@@ -1,4 +1,4 @@
-"""Common electrical-component connection, registration and netlist translation."""
+"""Common electrical-component connection and netlist translation."""
 
 from __future__ import annotations
 
@@ -214,9 +214,10 @@ _DEFAULT_STATE = object()
 class _ComponentNetwork:
     """Owner-bound façade used while a declarative component becomes a ``NetworkPlan``."""
 
-    def __init__(self, component: "_DeclaredComponent", builder: Any) -> None:
+    ground = None
+
+    def __init__(self, component: "_ConfiguredComponent", builder: Any) -> None:
         self.component, self.builder = component, builder
-        self.ground = None
 
     def _port(self, value: str | Port) -> Port:
         if isinstance(value, Port):
@@ -332,15 +333,15 @@ class _ComponentNetwork:
         raise AttributeError(name)
 
 
-class _DeclaredComponent(Element):
-    """Runtime physical component generated from one declarative parameter object."""
+class _ConfiguredComponent(Element):
+    """Runtime element generated directly from one declarative configuration object."""
 
     outputs_need_inputs = False
     infer_netlist_storage = True
 
-    def __init__(self, element: "_ConfiguredComponent", buses: dict[str, Any]) -> None:
-        self.element = element
-        config = element.cfg
+    def __init__(self, name: str, cfg: Any, buses: dict, _params: Any) -> None:
+        self.name, self.cfg, self.model = name, cfg, self
+        self.domain_transparent = bool(getattr(type(cfg), "domain_transparent", False))
         self.state = SimpleNamespace()
         self.input = Empty()
         self.output = SimpleNamespace()
@@ -350,13 +351,13 @@ class _DeclaredComponent(Element):
         self.has_source = False
         self.port_by_field: dict[str, Port] = {}
         self.endpoint_by_field = resolve_endpoints(
-            element_buses(config), buses, f"elements.{element.name}"
+            element_buses(cfg), buses, f"elements.{name}"
         )
         ground = None
         for field_name, endpoint in self.endpoint_by_field.items():
             phases = endpoint.phases
             scale, zero, _initial = _phase_convention(phases)
-            name = "power" if field_name == "bus" else field_name[3:]
+            port_name = "power" if field_name == "bus" else field_name[3:]
             if endpoint.grounded:
                 if ground is None:
                     ground = Port(
@@ -365,43 +366,32 @@ class _DeclaredComponent(Element):
                 port = ground
             else:
                 port = Port(
-                    self, name, voltage=zero, current=zero, scale=scale,
+                    self, port_name, voltage=zero, current=zero, scale=scale,
                     electrical_domain=endpoint.electrical_domain,
                     standalone="voltage",
                 )
             self.port_by_field[field_name] = port
             setattr(self, f"port_{field_name}", port)
         if not self.port_by_field:
-            raise TypeError(f"{type(config).__name__} needs a bus or busN parameter")
+            raise TypeError(f"{type(cfg).__name__} needs a bus or busN parameter")
         self.ports = tuple(dict.fromkeys(self.port_by_field.values()))
-
-    def network(self, builder):
-        network = _ComponentNetwork(self, builder)
-        return self.element.cfg.network(network)
-
-
-class _ConfiguredComponent(Element):
-    """Assembly shell shared by every directly declared electrical component."""
-
-    def __init__(self, name: str, cfg: Any, buses: dict, _params: Any) -> None:
-        self.name, self.cfg = name, cfg
-        self.domain_transparent = bool(getattr(type(cfg), "domain_transparent", False))
-        self.model = _DeclaredComponent(self, buses)
-
-    def port_bindings(self) -> tuple[tuple[str, Port], ...]:
-        return tuple(
-            (endpoint.name, self.model.port_by_field[field])
-            for field, endpoint in self.model.endpoint_by_field.items()
+        self.assembled_port_bindings = tuple(
+            (endpoint.name, self.port_by_field[field])
+            for field, endpoint in self.endpoint_by_field.items()
             if not endpoint.grounded
         )
 
+    def network(self, builder):
+        network = _ComponentNetwork(self, builder)
+        return self.cfg.network(network)
+
     def signals(self) -> dict[str, complex | float]:
         outputs = {
-            f"{self.name}.{field}": value
-            for field, value in vars(self.model.output).items()
+            f"{self.name}.{field}": getattr(self.output, field)
+            for field in _record_fields(self.output)
         }
-        one = len(self.model.port_by_field) == 1
-        for field, port in self.model.port_by_field.items():
+        one = len(self.port_by_field) == 1
+        for field, port in self.port_by_field.items():
             prefix = self.name if one else f"{self.name}.{field}"
             outputs[f"{prefix}.voltage"] = port.voltage
             outputs[f"{prefix}.current"] = port.current
