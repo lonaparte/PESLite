@@ -544,40 +544,40 @@ class System:
         # Resolve configured physical outputs once, before Model schedules its dependencies.
         port_measurements = {}
 
-        def physical_output(source: str, where: str):
+        def physical_output(source: str, where: str, target_value: Any):
             binding = physical_outputs.get(source)
             if binding is not None:
-                return binding
-            owner, separator, output = source.rpartition(".")
-            subsystem = subsystems.get(owner) if separator else None
-            if subsystem is None and owner in network_buses and output in (
-                    "voltage", "current", "power"):
-                bus = resolve_bus(owner)
-                if bus not in port_measurements:
-                    ports = bus_ports.get(bus, ())
-                    if not ports:
-                        raise ConfigError(
-                            f"{where}: bus {owner!r} has no connected electrical port"
-                        )
-                    port = ports[0]
-                    observer = PortMeasurement(port)
-                    _merge_unique(subsystems, {f"measurements.{owner}": observer},
-                                  "subsystem name")
-                    port_measurements[bus] = observer
-                subsystem = port_measurements[bus]
-            if subsystem is None or not hasattr(subsystem.output, output):
-                raise ConfigError(f"{where}: unknown physical output {source!r}")
+                subsystem, output = binding
+            else:
+                owner, separator, output = source.rpartition(".")
+                subsystem = subsystems.get(owner) if separator else None
+                if subsystem is None and owner in network_buses and output in (
+                        "voltage", "current", "power"):
+                    bus = resolve_bus(owner)
+                    if bus not in port_measurements:
+                        ports = bus_ports.get(bus, ())
+                        if not ports:
+                            raise ConfigError(
+                                f"{where}: bus {owner!r} has no connected electrical port"
+                            )
+                        port = ports[0]
+                        observer = PortMeasurement(port)
+                        _merge_unique(subsystems, {f"measurements.{owner}": observer},
+                                      "subsystem name")
+                        port_measurements[bus] = observer
+                    subsystem = port_measurements[bus]
+                if subsystem is None or not hasattr(subsystem.output, output):
+                    raise ConfigError(f"{where}: unknown physical output {source!r}")
+            if (isinstance(getattr(subsystem.output, output), complex)
+                    and not isinstance(target_value, complex)):
+                raise ConfigError(f"{where}: a complex output cannot drive a scalar input")
             return subsystem, output
 
         def connect_source(target: tuple[Any, str], source: str, where: str) -> None:
-            subsystem, output = physical_output(source, where)
             target_subsystem, target_input = target
-            if not hasattr(target_subsystem.input, target_input):
-                raise ConfigError(f"{where}: unknown input target {target_input!r}")
-            if (isinstance(getattr(subsystem.output, output), complex)
-                    and not isinstance(getattr(target_subsystem.input, target_input), complex)):
-                raise ConfigError(f"{where}: a complex output cannot drive a scalar input")
-            connections[target] = (subsystem, output)
+            connections[target] = physical_output(
+                source, where, getattr(target_subsystem.input, target_input)
+            )
 
         for target, source, where in configured_connections:
             connect_source(target, source, where)
@@ -585,10 +585,7 @@ class System:
         for unit in self.units.values():
             for channel, source in unit.cfg.meas.sources.items():
                 where = f"units.{unit.name}.meas.sources.{channel}"
-                subsystem, output = physical_output(source, where)
-                if (isinstance(getattr(subsystem.output, output), complex)
-                        and not isinstance(unit.ports.value(channel), complex)):
-                    raise ConfigError(f"{where}: a complex output cannot drive a scalar channel")
+                subsystem, output = physical_output(source, where, unit.ports.value(channel))
                 unit.ports.readers[channel] = (
                     lambda sub=subsystem, field=output: getattr(sub.output, field)
                 )

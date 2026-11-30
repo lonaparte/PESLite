@@ -204,7 +204,7 @@ def explicit_wiring(_cfg: Any, *, continuous: bool = False) -> tuple[dict, dict]
     return {}, {}
 
 
-def _role_finder(cfg: Any, label: str):
+def _role_lookup(cfg: Any, label: str):
     roles = {
         name: getattr(LOOP_TYPES.get(params.type), "role", None)
         for name, params in cfg.ctrl.loops.items()
@@ -219,15 +219,13 @@ def _role_finder(cfg: Any, label: str):
             )
         return found[0] if found else None
 
-    return find
+    return roles, find
 
 
 def default_wiring(cfg: Any, family: str, *, continuous: bool = False):
     """Build the role-based default VSC graph for one registered control family."""
     loops = cfg.ctrl.loops
-    roles = {name: getattr(LOOP_TYPES.get(params.type), "role", None)
-             for name, params in loops.items()}
-    find = _role_finder(cfg, family)
+    roles, find = _role_lookup(cfg, family)
     pll, sync = find("pll"), find("sync")
     angle = pll if family == "gfl" else sync
     frame = f"{angle}.frame" if angle else "references.theta"
@@ -285,7 +283,8 @@ def default_wiring(cfg: Any, family: str, *, continuous: bool = False):
 
 def _modulation_wiring(cfg: Any, *, continuous: bool = False):
     profile = control_profile(cfg.ctrl)
-    modulation = _role_finder(cfg, profile.name)("modulation")
+    _, find = _role_lookup(cfg, profile.name)
+    modulation = find("modulation")
     if modulation is None:
         return {}, {}
     loop = LOOP_TYPES[cfg.ctrl.loops[modulation].type]
@@ -298,7 +297,7 @@ def _modulation_wiring(cfg: Any, *, continuous: bool = False):
 
 def _dc_converter_wiring(cfg: Any, *, continuous: bool = False):
     profile = control_profile(cfg.ctrl)
-    find = _role_finder(cfg, profile.name)
+    _, find = _role_lookup(cfg, profile.name)
     voltage, current = find("dc_voltage"), find("current")
     wires = {}
     if voltage is not None:

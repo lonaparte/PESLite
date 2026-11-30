@@ -237,12 +237,11 @@ class ADC:
         run only at an interrupt.  For a new run, ``held`` makes a window which began before
         ``t`` count the value at ``t`` over that preceding part.
         """
-        if self.clocked:
+        if self.clocked or self.independent:
             self._clock_index = int(self.sampling_clock.start_index(t, not held))
+        if self.clocked:
             next_ = self.control_clock.at(self._clock_index)
             last = next_ - self.period
-        elif self.independent:
-            self._clock_index = int(self.sampling_clock.start_index(t, not held))
         if last is None or next_ is None:
             raise ValueError("an externally clocked ADC needs its preceding and next interrupt")
         self.n_samp = (1 if self.independent else
@@ -338,11 +337,8 @@ class ADC:
         meas = self.measure(t, self.values if held else None, include_sample=not held)
         self.sample_rms()
         if self.length is not None:
+            self.accumulated = dict(self._zero)
             self.window_open = self._full
-            if self.window_open:
-                self.open()
-            else:
-                self.accumulated = dict(self._zero)
         if self.peeks:
             meas = ADCSample(meas.t, meas.values, tuple(self.peeks) + meas.samples)
         self.peeks, self.n_samp = [], 1
