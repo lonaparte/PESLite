@@ -13,8 +13,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
-from ...components.network import Element
-from ...components.registry import register_component_type
+from ...assembly.elements import Element, register_component_type
 from ...solver import ConfigError, Empty, Port
 from ...solver import netlist as nl
 

@@ -20,7 +20,7 @@ import numpy as np
 from ..components.adc import ADC, ADCSample, MeasurementPorts, PortMeasurement
 from ..components.converter import HalfBridgeDiodeConduction, make_bridge, make_topology
 from ..components.dclink import make_dclink
-from ..components.network import Element, Port
+from .elements import Element, Port
 from ..components.passive import RLBranch
 from ..components.pwm import Modulator
 from ..control.blocks import phases

@@ -7,7 +7,7 @@ from typing import ClassVar
 
 from ..solver.energy import Port, StoragePort
 from ..solver.model import Empty, OutputMethod, record_type
-from .network import Element, _phase_convention
+from ..assembly.elements import Element, _phase_convention
 
 __all__ = ["Passive", "SeriesRLC", "ParallelRLC", "RLBranch", "Capacitor", "Resistor", "Bus"]
 

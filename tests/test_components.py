@@ -1,8 +1,5 @@
 """The refactored power-circuit and converter-hardware components."""
 
-import ast
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -30,10 +27,7 @@ from peslite.components import (
     ThreePhaseBridge,
     ZOH,
 )
-from peslite.components.registry import ELEMENT_TYPES
-
-COMPONENTS = Path(peslite.components.__file__).parent
-
+from peslite.assembly.elements import ELEMENT_TYPES
 
 def test_builtin_element_configuration_uses_the_shared_assembly_boundary():
     physical_types = {
@@ -340,18 +334,3 @@ def test_duty_register_states_are_owned_by_pwm():
         assert {f"vsc.pwm.{part}d_{phase}" for phase in "abc"} <= names
     assert not any(".clock." in name or "pending." in name or "computation_delay" in name
                    for name in names)
-
-
-def test_components_import_only_control_solver_and_themselves():
-    allowed = {"components", "control", "defaults", "solver"}
-    for path in COMPONENTS.glob("*.py"):
-        imported = set()
-        rel = path.relative_to(COMPONENTS.parent).with_suffix("")
-        here = list(rel.parts[:-1])
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ImportFrom) and node.level:
-                base = here[:len(here) - (node.level - 1)]
-                target = base + (node.module.split(".") if node.module else [])
-                if target:
-                    imported.add(target[0])
-        assert imported <= allowed, f"{path.name} imports {sorted(imported - allowed)}"

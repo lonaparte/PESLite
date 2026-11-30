@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 
 from ..assembly.syntax import Params, _unit_items, flat_paths, to_dict, unit_type
-from ..components.network import GROUND, element_buses
+from ..assembly.elements import GROUND, element_buses
 from ..control.blocks import complex2abc
 
 SCHEMA_VERSION = 1

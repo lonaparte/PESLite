@@ -6,8 +6,7 @@ the same assembled model.
 """
 
 from ..solver import Bag, ConfigError, Empty, Port, StoragePort
-from .network import Element, GROUND, resolve_endpoints
-from .registry import register_component_type
+from ..assembly.elements import Element, GROUND, register_component_type, resolve_endpoints
 from .passive import Bus, Capacitor, ParallelRLC, Passive, Resistor, RLBranch, SeriesRLC
 from .source import (ACCurrentSource, ACVoltageSource, CurrentSource,
                      DCCurrentSource, DCVoltageSource, VoltageSource)

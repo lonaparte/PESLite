@@ -43,7 +43,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
 
-from ..components.network import Port
+from .elements import Port
 from ..solver.energy import Energetic, StoragePort, spec_of
 from ..solver.model import (
     ConfigError, Empty, OutputMethod, SolverCheck, SolverRegion, SpectralBound,

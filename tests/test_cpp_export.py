@@ -19,7 +19,7 @@ import peslite
 from conftest import EXAMPLES
 from peslite.assembly.syntax import from_dict, to_dict
 from peslite.components import Bag, Port, register_component_type
-from peslite.components.network import Element
+from peslite.assembly.elements import Element
 from peslite.solver import BlackBoxSubsystem
 from test_measurement_network import load_case
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any, ClassVar
 
-from .network import Element
+from ..assembly.elements import Element
 from ..solver import Bag, Empty, Port, StoragePort
 from ..solver.history import AcceptedSignal, DelayedSignal, DelayHistory
 from ..solver.model import ConfigError, record_type

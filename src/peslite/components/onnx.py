@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from ..solver.model import BlackBoxSubsystem, ConfigError
-from .network import Element
+from ..assembly.elements import Element
 
 __all__ = ["ONNXModel"]
 

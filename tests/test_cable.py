@@ -9,7 +9,7 @@ import pytest
 
 from peslite.assembly.syntax import CableParams, from_dict, runtime_changeable
 from peslite.components.cable import BergeronCableModel, LumpedCableModel
-from peslite.components.registry import ELEMENT_TYPES
+from peslite.assembly.elements import ELEMENT_TYPES
 from peslite.solver import ConfigError
 from peslite.solver.history import DelayHistory
 

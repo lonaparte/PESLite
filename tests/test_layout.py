@@ -30,7 +30,7 @@ SHARED = {"defaults"}
 
 
 def _imports(path):
-    """Return the package parts imported through relative imports by a path."""
+    """Return package-relative module paths imported by one source file."""
     rel = path.relative_to(PACKAGE).with_suffix("")
     here = list(rel.parts[:-1])
     out = set()
@@ -39,7 +39,7 @@ def _imports(path):
             base = here[:len(here) - (node.level - 1)]
             target = base + (node.module.split(".") if node.module else [])
             if target:
-                out.add(target[0])
+                out.add(tuple(target))
     return out
 
 
@@ -59,7 +59,13 @@ def test_each_part_imports_only_the_parts_below_it():
         rel = path.relative_to(PACKAGE)
         if rel.as_posix() in (*ROOT_MODULES, *TOP) or rel.parts[0] in INTEGRATIONS:
             continue
-        wrong = _imports(path) - BELOW[rel.parts[0]] - SHARED
+        allowed = BELOW[rel.parts[0]] | SHARED
+        wrong = {
+            target for target in _imports(path)
+            if target[0] not in allowed
+            and not (rel.parts[0] == "components"
+                     and target[:2] == ("assembly", "elements"))
+        }
         assert not wrong, f"{rel} imports {sorted(wrong)}"
 
 

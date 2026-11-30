@@ -9,8 +9,7 @@ from typing import Any, ClassVar, Mapping, Protocol, Sequence
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
-from ...components.network import Element
-from ...components.registry import register_component_type
+from ...assembly.elements import Element, register_component_type
 from ...solver import Bag, ConfigError, Empty, OutputMethod, Port
 from ...solver import record_type
 

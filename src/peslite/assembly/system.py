@@ -10,8 +10,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from ..components.network import Element, GROUND, Port, resolve_endpoints
-from ..components.registry import ELEMENT_TYPES
+from .elements import ELEMENT_TYPES, GROUND, Element, Port, resolve_endpoints
 from ..components.passive import Bus, RLBranch
 from ..components.source import ACVoltageSource
 from ..components.adc import PortMeasurement

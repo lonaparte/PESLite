@@ -7,7 +7,7 @@ from typing import Any, Callable, ClassVar, Optional
 
 from ..solver.energy import Port, StoragePort
 from ..solver.model import Empty, record_type
-from .network import Element, _phase_convention
+from ..assembly.elements import Element, _phase_convention
 from .passive import RLBranch
 
 __all__ = [

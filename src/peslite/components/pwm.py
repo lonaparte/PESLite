@@ -18,7 +18,7 @@ from ..defaults import (DEFAULT_PWM_ALIGNMENT, DEFAULT_PWM_CARRIER_PHASE,
                         DEFAULT_PWM_MIN_INTERVAL)
 from ..solver.model import ConfigError, _integer, _real
 from ..solver.timing import TIME_EPS, PeriodicClock
-from .registry import MODULATOR_TYPES, register_modulator_type
+from ..assembly.elements import MODULATOR_TYPES, register_modulator_type
 
 PWM_ALIGNMENTS = ("center", "trailing", "leading")
 

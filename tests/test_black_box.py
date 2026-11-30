@@ -12,7 +12,7 @@ from conftest import EXAMPLES
 from peslite import BlackBoxSubsystem, Simulation
 from peslite.assembly.syntax import from_dict
 from peslite.components import register_component_type
-from peslite.components.network import Element
+from peslite.assembly.elements import Element
 from peslite.solver import Bag, Model, StateRegistry
 from peslite.solver.energy import Port
 from peslite.solver.simulation import SimulationTransition

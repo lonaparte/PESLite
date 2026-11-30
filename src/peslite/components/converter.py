@@ -17,10 +17,9 @@ from ..solver.energy import Port, StoragePort
 from ..solver.model import (Bag, ConfigError, Empty, LocatedZero, OutputMethod, _real,
                             _record_fields, record_type)
 from ..solver.timing import TIME_EPS, PeriodicClock
-from .network import Element
+from ..assembly.elements import Element, register_topology, topology_type
 from .passive import RLBranch
 from .pwm import CarrierComparison, Modulator, PWM, ZOH, make_modulator
-from .registry import register_topology, topology_type
 
 __all__ = ["ThreePhaseBridge", "SwitchingModel", "PWMAveragingModel", "AveragingModel",
            "HalfBridge", "FullBridge", "HalfBridgeDiodeConduction",
