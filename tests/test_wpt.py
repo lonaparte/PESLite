@@ -1,7 +1,7 @@
 """Composite WPT configuration, assembly and compensated-link behavior."""
 
 import copy
-from dataclasses import dataclass
+from dataclasses import field
 
 import numpy as np
 import pytest
@@ -39,14 +39,10 @@ def test_link_templates_share_only_layout_and_release_their_instances():
 
 @register_event_type
 class _PortScaledEvent(Event):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_wpt_port_scale"
         target: str
         t: float
-        level_pu: float
-
-        _quantities = {"level_pu": "dc_current"}
+        level_pu: float = field(metadata={"quantity": "dc_current"})
 
     type = "test_wpt_port_scale"
 

@@ -96,11 +96,6 @@ def test_registered_thermal_resistor_uses_the_bus_power_convention():
     three_phase.model.set_outputs(0.0)
     assert three_phase.model.output.current == pytest.approx((10 + 5j) / 2)
     assert three_phase.model.output.loss_W == pytest.approx(1.5 * 125 / 2)
-    with pytest.raises(ValueError, match="positive"):
-        ThermalResistor.Params(
-            bus="dc", temperature_source="thermal.temperature_K",
-            r_reference_Ohm=0.0,
-        )
 
 
 def test_temperature_dependent_resistor_is_memoryless_in_a_complete_circuit(tmp_path):

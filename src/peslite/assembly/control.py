@@ -19,45 +19,36 @@ from ..control.controller import (
     VSCController,
 )
 from ..control.loops import LOOP_TYPES
-from ..solver.model import ConfigError
+from ..solver.model import ConfigError, _parameter_type
 from ..solver.signals import TableSignal
 
 
-@dataclass(frozen=True)
 class ReferenceParams:
     """VSC controller references in the unit's per-unit bases."""
 
-    id_ref_pu: float = 0.0
-    iq_ref_pu: float = 0.0
-    p_ref_pu: float = 0.0
-    q_ref_pu: float = 0.0
-    v_ref_pu: float = 1.0
-    vdc_ref_pu: float = 1.0
+    id_ref_pu: float = field(default=0.0, metadata={"quantity": "current"})
+    iq_ref_pu: float = field(default=0.0, metadata={"quantity": "current"})
+    p_ref_pu: float = field(default=0.0, metadata={"quantity": "power"})
+    q_ref_pu: float = field(default=0.0, metadata={"quantity": "power"})
+    v_ref_pu: float = field(default=1.0, metadata={"quantity": "voltage"})
+    vdc_ref_pu: float = field(default=1.0, metadata={"quantity": "dc_voltage"})
     theta: float = 0.0
     omega: Optional[float] = None
-    zero_v_pu: float = 0.0
-
-    _quantities = {"id_ref_pu": "current", "iq_ref_pu": "current",
-                   "p_ref_pu": "power", "q_ref_pu": "power",
-                   "v_ref_pu": "voltage", "vdc_ref_pu": "dc_voltage",
-                   "zero_v_pu": "voltage"}
+    zero_v_pu: float = field(default=0.0, metadata={"quantity": "voltage"})
 
 
-@dataclass(frozen=True)
 class ScalarVoltageReferenceParams:
     """Output-voltage reference in volts for scalar converter control."""
 
     voltage: float
 
 
-@dataclass(frozen=True)
 class ScalarCurrentReferenceParams:
     """Inductor-current reference in amperes for scalar converter control."""
 
     current: float
 
 
-@dataclass(frozen=True)
 class ResonantReferenceParams:
     """Fundamental commands and an optional signed port-power reference (W)."""
 
@@ -67,14 +58,12 @@ class ResonantReferenceParams:
     power: float = 0.0
 
 
-@dataclass(frozen=True)
 class DutyReferenceParams:
     """Open-loop duty-ratio command in [0, 1]."""
 
     duty: float
 
 
-@dataclass(frozen=True)
 class PhaseShiftReferenceParams:
     """Square-wave width, frequency, phase, power and pulse-mode references."""
 
@@ -168,6 +157,9 @@ def register_control_type(name: str, **values: Any) -> ControlTypeSpec:
     """Register one complete control profile; profiles cannot be patched later."""
     if name in CONTROL_TYPES:
         raise ValueError(f"control type {name!r} is already registered")
+    for field_name in ("references", "options"):
+        if values.get(field_name) is not None:
+            values[field_name] = _parameter_type(values[field_name])
     try:
         spec = ControlTypeSpec(name=name, **values)
     except TypeError as exc:

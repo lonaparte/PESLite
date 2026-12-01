@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -13,7 +12,6 @@ from scipy.linalg import expm
 from scipy.optimize import brentq
 
 import peslite
-from peslite.components import register_component_type
 from peslite.addons.components.magcircuit import MagCircuitLaw
 from peslite.addons.components.magport import (
     MagPort,
@@ -29,9 +27,9 @@ from peslite.addons.functions.magport import magnetic_field, write_magport
 from peslite.assembly.syntax import from_dict
 from peslite.addons.components.magcomponent import (
     CoupledCoilsModel,
+    MagComponent,
     MagneticBranchDescription,
     MagneticDescription,
-    MagneticParams,
 )
 from peslite.addons.components.magcomponent import LinearEnergyLaw
 from peslite.assembly.elements import ELEMENT_TYPES
@@ -366,14 +364,11 @@ def test_project_addon_replaces_the_magnetic_law_through_public_interfaces(tmp_p
         ):
             return float(currents @ flux_rate)
 
-    @dataclass(frozen=True, kw_only=True)
-    class ProjectParams(MagneticParams):
-        gain: float
-        type: str = "test_project_magnet"
-
     class ProjectMagnet(MagPort):
         type = "test_project_magnet"
-        Params = ProjectParams
+
+        class Params(MagComponent.Params):
+            gain: float
 
         def __init__(self, name, cfg, buses, _params):
             super().__init__(
@@ -384,7 +379,6 @@ def test_project_addon_replaces_the_magnetic_law_through_public_interfaces(tmp_p
                 law=ProjectLaw(cfg.windings, cfg.gain),
             )
 
-    register_component_type(ProjectMagnet)
     try:
         case = {
             "base": {"s_base": 1.0},

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import keyword
+import numbers
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,52 @@ from ..solver.model import BlackBoxSubsystem, ConfigError
 from ..assembly.elements import Element
 
 __all__ = ["ONNXModel"]
+
+
+def _tensor_names(mapping: dict[str, list[str]], label: str) -> tuple[str, ...]:
+    flattened = []
+    for tensor, names in mapping.items():
+        if not isinstance(tensor, str) or not tensor:
+            raise ConfigError(f"{label} tensor names must be nonempty strings")
+        if not isinstance(names, list) or not names:
+            raise ConfigError(f"{label}.{tensor} must be a nonempty list")
+        if any(not isinstance(name, str) or not name for name in names):
+            raise ConfigError(f"{label}.{tensor} names must be nonempty strings")
+        flattened.extend(names)
+    return tuple(flattened)
+
+
+def _finite_number(value: Any) -> bool:
+    if not isinstance(value, numbers.Number):
+        return False
+    if isinstance(value, complex):
+        return math.isfinite(value.real) and math.isfinite(value.imag)
+    return math.isfinite(value)
+
+
+def _validate_config(cfg: Any) -> None:
+    """Validate relationships that belong to the ONNX model rather than generic syntax."""
+    _tensor_names(cfg.inputs, "inputs")
+    outputs = _tensor_names(cfg.outputs, "outputs")
+    if not outputs:
+        raise ConfigError("outputs must contain at least one tensor mapping")
+    if any(not name.isidentifier() or keyword.iskeyword(name) for name in outputs):
+        raise ConfigError("output names must be valid identifiers")
+    if len(set(outputs)) != len(outputs):
+        raise ConfigError("output names must be unique")
+    for state in cfg.state.values():
+        if not isinstance(state.output, str) or not state.output:
+            raise ConfigError("state output must be a nonempty ONNX tensor name")
+        if not isinstance(state.initial, list) or not state.initial:
+            raise ConfigError("state initial must be a nonempty list")
+        if any(not _finite_number(value) for value in state.initial):
+            raise ConfigError("state initial values must be finite numeric scalars")
+    if cfg.state and cfg.period is None:
+        raise ConfigError("recurrent state requires period")
+    if cfg.period is None and cfg.offset != 0.0:
+        raise ConfigError("offset requires period")
+    if cfg.period is not None and cfg.offset >= cfg.period:
+        raise ConfigError("offset must be in [0, period)")
 
 
 _TENSOR_DTYPES = {
@@ -78,6 +126,7 @@ class _ONNXInference:
     """One validated ONNX Runtime session with flattened PESLite boundaries."""
 
     def __init__(self, cfg: Any) -> None:
+        _validate_config(cfg)
         try:
             import onnxruntime as ort  # type: ignore
         except ImportError as exc:
@@ -167,6 +216,29 @@ class _ONNXInference:
 
 class ONNXModel(Element):
     """A configured, non-loading ONNX model connected to physical subsystem outputs."""
+
+    class Params:
+        class State:
+            output: str
+            initial: list[complex | float | int | bool]
+
+        model: str = field(metadata={"asset": True, "runtime": False})
+        outputs: dict[str, list[str]] = field(
+            metadata={"literal_keys": True, "runtime": False},
+        )
+        inputs: dict[str, list[str]] = field(
+            default_factory=dict, metadata={"literal_keys": True, "runtime": False},
+        )
+        period: float | None = field(
+            default=None, metadata={"runtime": False, "exclusive_minimum": 0.0},
+        )
+        offset: float = field(default=0.0, metadata={"runtime": False, "minimum": 0.0})
+        state: dict[str, State] = field(
+            default_factory=dict,
+            metadata={"entries": State, "literal_keys": True, "runtime": False},
+        )
+
+    type = "onnx"
 
     def __init__(self, name: str, cfg: Any) -> None:
         self.name, self.cfg = name, cfg

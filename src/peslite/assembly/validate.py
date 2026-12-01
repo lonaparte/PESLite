@@ -397,12 +397,6 @@ def _network(p: Params) -> None:
     if GROUND in p.buses:
         raise ConfigError(f"buses.{GROUND}: {GROUND!r} is the reserved electrical reference")
     for name, bus in p.buses.items():
-        if bus.c is not None and bus.c <= 0.0:
-            raise ConfigError(f"buses.{name}.c must be > 0 when specified")
-        if bus.c is None and bus.r_d != 0.0:
-            raise ConfigError(f"buses.{name}.r_d requires c")
-        if bus.phases not in (1, 3):
-            raise ConfigError(f"buses.{name}.phases must be 1 or 3")
         if bus.phases == 3:
             p.base.require("v_ll_rms", where=f"buses.{name}: a three-phase bus")
     def _bus_of(where: str, bus: str) -> None:
@@ -421,21 +415,11 @@ def _network(p: Params) -> None:
     for name, br in p.branches.items():
         _element_bus(f"branches.{name}.bus1", br.bus1, allow_ground=True)
         _element_bus(f"branches.{name}.bus2", br.bus2, allow_ground=True)
-        if br.bus1 == br.bus2:
-            raise ConfigError(f"branches.{name}: both ends are {br.bus1!r}")
-        if br.l <= 0.0:
-            raise ConfigError(f"branches.{name}.l must be > 0")
     for name, src in p.sources.items():
         _element_bus(f"sources.{name}.bus", src.bus)
-        if src.f is not None and (not math.isfinite(src.f) or src.f <= 0.0):
-            raise ConfigError(f"sources.{name}.f must be finite and positive, got {src.f}")
         p.base.require("f0", where=f"sources.{name}: an AC source")
         if src.v is None:
             p.base.require("v_ll_rms", where=f"sources.{name}.v: the default 1 pu emf")
-        if not math.isfinite(src.angle):
-            raise ConfigError(f"sources.{name}.angle must be finite")
-        if src.l <= 0.0:
-            raise ConfigError(f"sources.{name}.l must be > 0: a source is an emf behind an impedance")
     for name, u in connected_units.items():
         _bus_of(f"units.{name}.bus", u.bus)
         expected = unit_type(u.type).phases

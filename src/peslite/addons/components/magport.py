@@ -14,13 +14,12 @@ import numpy as np
 from .magcomponent import (
     MagComponent,
     MagneticDescription,
-    MagneticParams,
     _MagneticElement,
     _magnetic_description,
+    _validate_magnetic_config,
     _validate_winding_names,
 )
 from .magcomponent import inductance_modes
-from ...assembly.elements import register_component_type
 from ...solver import Bag, ConfigError, OutputMethod, Port, directional_derivative
 from ...solver import record_type
 
@@ -793,6 +792,7 @@ def _attach_magnetic_law(
     magnetic: MagneticDescription | None = None,
 ) -> None:
     """Attach one magnetic law through the common winding and signal contracts."""
+    _validate_magnetic_config(cfg)
     _names, resistance, endpoints = element._winding_data(
         name, cfg.windings, law.winding_names, buses
     )
@@ -812,19 +812,11 @@ def _attach_magnetic_law(
     )
 
 
-@register_component_type
 class MagPort(_MagneticElement):
     """Connect a file-backed linear or nonlinear magnetic law to electrical windings."""
 
-    @dataclass(frozen=True, kw_only=True)
-    class Params(MagneticParams):
+    class Params(MagComponent.Params):
         file: str = field(metadata={"asset": True, "runtime": False})
-        type: str = "magport"
-
-        def __post_init__(self) -> None:
-            super().__post_init__()
-            if not isinstance(self.file, str) or not self.file:
-                raise ConfigError("file must be a nonempty path")
 
     type = "magport"
 
@@ -838,6 +830,7 @@ class MagPort(_MagneticElement):
         law: MagneticLaw | None = None,
         magnetic: MagneticDescription | None = None,
     ) -> None:
+        _validate_magnetic_config(cfg)
         if law is not None:
             _attach_magnetic_law(self, name, cfg, buses, law, magnetic)
             return

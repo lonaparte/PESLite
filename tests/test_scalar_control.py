@@ -7,7 +7,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 import peslite.control
-from peslite.assembly.syntax import BridgeParams
+from peslite.components.converter import BridgeModel
 from peslite.control import (
     DUTY_RATIO,
     LOOP_TYPES,
@@ -62,7 +62,7 @@ def _graph(*, continuous=False, probe_unused_input=False):
     unit = SimpleNamespace(
         ctrl=ctrl,
         pwm=SimpleNamespace(grid_offset=0.0),
-        bridge=BridgeParams(
+        bridge=BridgeModel.Params(
             model="averaging" if continuous else "pwm_averaging",
             type="half_bridge",
         ),
@@ -144,11 +144,11 @@ def test_scalar_output_alias_and_named_commands_share_one_value():
     ("full_bridge", 0.5),
 ])
 def test_open_loop_startup_ramps_from_the_topology_neutral_duty(bridge, neutral):
-    from peslite.assembly.syntax import BridgeParams
+    from peslite.components.converter import BridgeModel
 
     startup = SimpleNamespace(value=0.0)
     unit = SimpleNamespace(
-        bridge=BridgeParams(model="pwm_averaging", type=bridge),
+        bridge=BridgeModel.Params(model="pwm_averaging", type=bridge),
         ctrl=SimpleNamespace(references=SimpleNamespace(duty=0.8)),
     )
     loop = DutyModulation(DutyModulation.Params(period=1.0e-4), unit, startup)

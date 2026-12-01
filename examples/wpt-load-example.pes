@@ -1,5 +1,5 @@
 # PESLite 0.6.0
-# Independent series load, explicitly selected load-power feedback and local RMS protection.
+# Independent load, explicitly selected load-power feedback and local RMS protection.
 # Measurement routing is explicit; no communication transport or phase-zero override is implied.
 
 @circuit
@@ -11,7 +11,7 @@ base:
   f0: 50.0
 
 elements:
-  load: {type: resistor, bus: charger.secondary.power, r: 5.0, series: true}
+  load: {type: resistor, bus: charger.secondary.power, r: 5.0}
 
 units:
   charger:
@@ -102,4 +102,4 @@ simulation:
 
 meta:
   title: WPT independent load-power control
-  description: Shared power feedback regulates a separate series load across a resistance step.
+  description: Shared power feedback regulates a separate load across a resistance step.

@@ -499,7 +499,7 @@ def test_manual_nested_unit_clocks_use_the_existing_parameter_paths(name, tmp_pa
     for key, unit in sim.units.items():
         for loop, params in unit.cfg.ctrl.loops.items():
             field = f"ctrl.loops.{loop}.period"
-            if field not in unit.cfg.derived_defaults:
+            if f"units.{key}.{field}" not in sim.p.derived_defaults:
                 clocks[f"units.{key}.{field}"] = "CLK0"
     config = {**_mapping(sim), "clock_mode": "manual", "clocks": clocks}
     _export(sim, tmp_path, config)
@@ -513,16 +513,20 @@ def test_automatic_clock_capacity_counts_frequencies_not_units():
     def unit(frequency):
         return SimpleNamespace(cfg=SimpleNamespace(
             pwm=SimpleNamespace(f_sw=frequency), meas=SimpleNamespace(period=None),
-            ctrl=SimpleNamespace(period=1.0 / frequency, loops={}), derived_defaults={"ctrl.period"}))
+            ctrl=SimpleNamespace(period=1.0 / frequency, loops={})))
 
     units = {f"unit{index}": unit(frequency)
              for index, frequency in enumerate((10000.0, 20000.0, 30000.0, 40000.0, 20000.0))}
-    clocks, assigned = imperix._clock_bindings(units, {}, {"sampling_period": 100e-6})
+    defaults = {f"units.{name}.ctrl.period" for name in units}
+    clocks, assigned = imperix._clock_bindings(
+        units, {}, {"sampling_period": 100e-6}, defaults,
+    )
     assert clocks == {0: 10000.0, 1: 20000.0, 2: 30000.0, 3: 40000.0}
     assert assigned["units.unit1.pwm.f_sw"] == assigned["units.unit4.pwm.f_sw"] == 1
     units["unit5"] = unit(50000.0)
+    defaults.add("units.unit5.ctrl.period")
     with pytest.raises(ValueError, match="exceed four hardware clocks"):
-        imperix._clock_bindings(units, {}, {"sampling_period": 100e-6})
+        imperix._clock_bindings(units, {}, {"sampling_period": 100e-6}, defaults)
 
 
 @pytest.mark.parametrize("variables", [(), ("all",)])

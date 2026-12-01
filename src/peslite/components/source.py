@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import field, replace
 from typing import Any, Callable, ClassVar, Optional
 
 from ..solver.energy import Port, StoragePort
@@ -80,6 +81,25 @@ class VoltageSource(Element):
 class ACVoltageSource(VoltageSource):
     """Single- or three-phase sinusoidal voltage source behind a series R-L branch."""
 
+    class Params:
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        l: float = field(metadata={"quantity": "inductance", "aliases": ("x_pu",),
+                                   "exclusive_minimum": 0.0})
+        r: float = field(default=0.0, metadata={"quantity": "resistance", "minimum": 0.0})
+        v: float | None = field(default=None, metadata={"quantity": "voltage", "finite": True})
+        f: float | None = field(default=None, metadata={"exclusive_minimum": 0.0})
+        angle: float = field(default=0.0, metadata={"finite": True})
+
+        def resolved(self, base: Any, *, defaults: set[str] | None = None) -> "ACVoltageSource.Params":
+            derived = {name for name in ("v", "f") if getattr(self, name) is None}
+            if defaults is not None:
+                defaults.update(derived)
+            return replace(
+                self,
+                v=base.v_phase_peak if self.v is None else self.v,
+                f=base.f0 if self.f is None else self.f,
+            )
+
     Output = record_type("ACVoltageSourceOutput", ("voltage", "phi", "theta"))
     signal_fields = {"angle": "phi"}
 
@@ -122,6 +142,13 @@ class ACVoltageSource(VoltageSource):
 
 class DCVoltageSource(VoltageSource):
     """Constant DC voltage source behind a series resistance."""
+
+    class Params:
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        v: float = field(metadata={"quantity": "voltage", "finite": True})
+        r: float = field(metadata={"quantity": "resistance", "exclusive_minimum": 0.0})
+
+    type = "voltage_source"
 
     Output = record_type("DCVoltageSourceOutput", ("voltage",))
 

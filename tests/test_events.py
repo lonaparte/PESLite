@@ -2,7 +2,7 @@
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import field
 
 import pytest
 import yaml
@@ -30,15 +30,11 @@ def _set(name, t, **paths):
 
 @register_event_type
 class _Mark(Event):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_mark"
         target: str
         t: float
         label: str = "test"
-        level_pu: float = 0.0
-
-        _quantities = {"level_pu": "current"}
+        level_pu: float = field(default=0.0, metadata={"quantity": "current"})
 
     type = "test_mark"
 
@@ -64,9 +60,7 @@ def test_builtin_and_custom_event_types_are_registered_and_typed():
         register_event_type(_Mark)
 
     class Silent(Event):
-        @dataclass(frozen=True, kw_only=True)
         class Params:
-            type: str = "test_silent"
             t: float
 
         type = "test_silent"
@@ -291,9 +285,7 @@ def test_custom_events_cannot_bypass_declared_variables_with_an_action_callback(
     class Callback(_Mark):
         type = "test_callback_event"
 
-        @dataclass(frozen=True, kw_only=True)
         class Params:
-            type: str = "test_callback_event"
             t: float
 
         @staticmethod

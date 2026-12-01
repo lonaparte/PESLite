@@ -1,20 +1,20 @@
 # PESLite 0.6.0
 """Series R-L component template; resistance is in ohm and inductance is in H."""
 
-from dataclasses import dataclass
+from dataclasses import field
 from typing import ClassVar
 
-from peslite.components import register_component_type
+from peslite.components import Element
 from peslite.solver import netlist as nl
 
 
-@register_component_type
-@dataclass(frozen=True, kw_only=True)
-class TemplateComponent:
-    bus: str
-    r: float = 1.0
-    l: float = 2e-3
-    type: str = "template_component"
+class TemplateComponent(Element):
+    class Params:
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        r: float = field(default=1.0, metadata={"quantity": "resistance"})
+        l: float = field(default=2e-3, metadata={"quantity": "inductance"})
+
+    type = "template_component"
     domain_transparent: ClassVar[bool] = True
 
     def network(self, n):

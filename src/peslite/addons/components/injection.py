@@ -9,18 +9,18 @@ encoded in their primitive orientations, not corrected after the solve.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import field
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
-from ...assembly.elements import Element, register_component_type
+from ...assembly.elements import Element
 from ...solver import ConfigError, Empty, Port
 from ...solver import netlist as nl
 
 __all__ = ["PortInjection", "PortInjectionModel"]
 
 
-def _numbers(values: Any, label: str) -> tuple[float, ...]:
+def _numbers(values: Any, label: str = "values") -> tuple[float, ...]:
     if isinstance(values, (str, bytes)):
         raise ConfigError(f"{label} must be a sequence of finite numbers")
     try:
@@ -31,6 +31,20 @@ def _numbers(values: Any, label: str) -> tuple[float, ...]:
         return tuple(float(v) for v in result)
     except (TypeError, ValueError):
         raise ConfigError(f"{label} must be a sequence of finite numbers") from None
+
+
+def _validate_config(cfg: Any) -> None:
+    """Validate relationships defined by the injection model."""
+    if not cfg.bus:
+        raise ConfigError("bus must name an electrical port")
+    if cfg.inlet and (cfg.kind != "voltage" or cfg.inlet == cfg.bus):
+        raise ConfigError("inlet must name a distinct bus for voltage injection only")
+    if len(cfg.tones) != len(cfg.tone_amplitudes) or len(cfg.tones) != len(cfg.tone_phases):
+        raise ConfigError("tones, tone_amplitudes and tone_phases must have the same length")
+    if any(frequency <= 0.0 for frequency in cfg.tones):
+        raise ConfigError("tone frequencies must be positive")
+    if cfg.axis in ("positive", "negative") and (cfg.tones or cfg.bias):
+        raise ConfigError("sequence injection requires a single tone with zero bias")
 
 
 class PortInjectionModel(Element):
@@ -108,49 +122,28 @@ class PortInjectionModel(Element):
         builder.supplies(self)
 
 
-@register_component_type
 class PortInjection(Element):
     """An add-on component supporting series-voltage and shunt-current injection."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        bus: str
-        kind: str = field(default="current", metadata={"runtime": False})
-        inlet: str = field(default="", metadata={"runtime": False})
-        amplitude: float = 0.0
-        frequency: float = 0.0
-        phase: float = 0.0
-        bias: float = 0.0
-        axis: str = field(default="alpha", metadata={"runtime": False})
-        frame_frequency: float = 0.0
-        tones: tuple[float, ...] = ()
-        tone_amplitudes: tuple[float, ...] = ()
-        tone_phases: tuple[float, ...] = ()
-        type: str = "port_injection"
-
-        def __post_init__(self) -> None:
-            if not isinstance(self.bus, str) or not self.bus:
-                raise ConfigError("bus must name an electrical port")
-            if self.kind not in ("voltage", "current"):
-                raise ConfigError("kind must be 'voltage' or 'current'")
-            if self.inlet and (self.kind != "voltage" or self.inlet == self.bus):
-                raise ConfigError("inlet must name a distinct bus for voltage injection only")
-            if self.axis not in ("alpha", "beta", "d", "q", "positive", "negative"):
-                raise ConfigError("axis must be alpha, beta, d, q, positive, or negative")
-            for key in ("amplitude", "frequency", "phase", "bias", "frame_frequency"):
-                value = getattr(self, key)
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                    raise ConfigError(f"{key} must be a finite number")
-            if self.frequency < 0 or self.frame_frequency < 0:
-                raise ConfigError("frequency and frame_frequency must be nonnegative")
-            for key in ("tones", "tone_amplitudes", "tone_phases"):
-                object.__setattr__(self, key, _numbers(getattr(self, key), key))
-            if len(self.tones) != len(self.tone_amplitudes) or len(self.tones) != len(self.tone_phases):
-                raise ConfigError("tones, tone_amplitudes and tone_phases must have the same length")
-            if any(f <= 0 for f in self.tones):
-                raise ConfigError("tone frequencies must be positive")
-            if self.axis in ("positive", "negative") and (self.tones or self.bias):
-                raise ConfigError("sequence injection requires a single tone with zero bias")
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        kind: str = field(
+            default="current", metadata={"runtime": False, "choices": ("voltage", "current")},
+        )
+        inlet: str = field(default="", metadata={"connection": True, "runtime": False})
+        amplitude: float = field(default=0.0, metadata={"finite": True})
+        frequency: float = field(default=0.0, metadata={"minimum": 0.0})
+        phase: float = field(default=0.0, metadata={"finite": True})
+        bias: float = field(default=0.0, metadata={"finite": True})
+        axis: str = field(
+            default="alpha",
+            metadata={"runtime": False,
+                      "choices": ("alpha", "beta", "d", "q", "positive", "negative")},
+        )
+        frame_frequency: float = field(default=0.0, metadata={"minimum": 0.0})
+        tones: tuple[float, ...] = field(default=(), metadata={"normalize": _numbers})
+        tone_amplitudes: tuple[float, ...] = field(default=(), metadata={"normalize": _numbers})
+        tone_phases: tuple[float, ...] = field(default=(), metadata={"normalize": _numbers})
 
     type = "port_injection"
     domain_transparent = True
@@ -163,6 +156,7 @@ class PortInjection(Element):
         return bus.phases
 
     def __init__(self, name: str, cfg: Any, buses: dict, _params: Any) -> None:
+        _validate_config(cfg)
         self.name, self.cfg = name, cfg
         bus = buses[cfg.bus]
         phases = self._phases(bus)

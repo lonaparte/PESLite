@@ -2,7 +2,7 @@
 
 import ast
 import math
-from dataclasses import dataclass, replace
+from dataclasses import field, replace
 from pathlib import Path
 
 import numpy as np
@@ -26,10 +26,8 @@ FAST = {"events.connect_vsc.t": 0.0, "events.connect_vsc.ramp": 0.01}
 class _FixedFrequency(SyncLaw):
     """A registered synchronization law at nominal frequency."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float
-        type: str = "test_fixed_frequency"
+        period: float = field(metadata={"structural": True})
 
     type = "test_fixed_frequency"
 
@@ -44,12 +42,10 @@ class _FixedFrequency(SyncLaw):
 class _AffineFeedback(Loop):
     """A stateless continuous loop used to exercise automatic loop-level feedback solving."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         gain: float
         bias: complex
-        period: float | None = None
-        type: str = "test_affine_feedback"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "test_affine_feedback"
     inputs = {"x": V_DQ}
@@ -69,11 +65,9 @@ class _AffineFeedback(Loop):
 class _UnobservedDCVoltage(Loop):
     """A stateless registered dc_voltage-role loop without DCVoltageControl's limit observer."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         gain: float
-        period: float | None = None
-        type: str = "test_unobserved_dc_voltage"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "test_unobserved_dc_voltage"
     role = "dc_voltage"
@@ -92,10 +86,8 @@ class _UnobservedDCVoltage(Loop):
 class _SampledDuty(Loop):
     """A registered modulation loop with only a sampled law."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float | None = None
-        type: str = "test_sampled_duty"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "test_sampled_duty"
     role = "modulation"
@@ -113,10 +105,8 @@ class _SampledDuty(Loop):
 class _DirectThreePhaseDuty(Loop):
     """A terminal actuator loop which replaces voltage control and modulation together."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float | None = None
-        type: str = "test_direct_three_phase_duty"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "test_direct_three_phase_duty"
     role = "modulation"
@@ -134,9 +124,11 @@ def test_terminal_actuator_loop_replaces_current_control_and_modulation(gfl):
     params = gfl()
     loops = dict(params.unit("vsc").ctrl.loops)
     loops.pop("ThreePhaseModulation")
-    implicit = params.replace(**{"units.vsc.ctrl.loops": loops}).unit("vsc")
+    implicit_params = params.replace(**{"units.vsc.ctrl.loops": loops})
+    implicit = implicit_params.unit("vsc")
     assert implicit.ctrl.loops["ThreePhaseModulation"].period == implicit.ctrl.period
-    assert "ctrl.loops.ThreePhaseModulation" in implicit.derived_defaults
+    assert "units.vsc.ctrl.loops.ThreePhaseModulation" in implicit_params.derived_defaults
+    assert replace(implicit_params, events={}).derived_defaults == implicit_params.derived_defaults
     loops.pop("CurrentLoop")
     loops["_DirectThreePhaseDuty"] = _DirectThreePhaseDuty.Params(
         period=params.unit("vsc").ctrl.period,
@@ -338,7 +330,7 @@ def test_power_and_delay_are_functions_with_caller_owned_state():
 
 
 def test_enabled_sync_power_filter_requires_a_bandwidth():
-    with pytest.raises(ConfigError, match="enabled power filter needs a bandwidth"):
+    with pytest.raises(ConfigError, match="bandwidth: required when enable is 1"):
         peslite.load(
             EXAMPLES / "gfm-psc-example.pes",
             **{"units.vsc.ctrl.loops.PSC.power_filter.enable": 1},
@@ -354,7 +346,7 @@ def test_loop_registration_and_loop_owned_validation():
     with pytest.raises(ValueError):
         register_loop_type(LOOP_TYPES["psc"])
     params = peslite.load(EXAMPLES / "gfm-psc-example.pes")
-    with pytest.raises(ConfigError, match="loops.vi.x_v_pu must be positive"):
+    with pytest.raises(ConfigError, match="loops.vi.x_v_pu: must be > 0"):
         params.replace(**{"units.vsc.ctrl.loops.vi": {
             "type": "virtual_admittance", "x_v_pu": 0.0,
         }})

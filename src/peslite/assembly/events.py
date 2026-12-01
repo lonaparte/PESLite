@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import field
 from typing import Any, Callable, ClassVar, Iterable, Mapping, Optional
+
+from ..solver.model import _parameter_type
 
 __all__ = [
     "NAMED", "SWITCHABLE", "SWITCHING", "Event", "EVENT_TYPES", "register_event_type",
@@ -26,8 +28,9 @@ SWITCHING = ("connect", "disconnect")
 class Event:
     """Base class of a registered event type.
 
-    A type supplies ``type``, a frozen ``Params`` dataclass containing at least ``type`` and ``t``,
-    and ``variables(event, params)`` returning the parameter or connection-command paths to write.
+    A type supplies ``type`` and a ``Params`` declaration containing at least ``t``;
+    registration adds the matching immutable ``type`` field. Its
+    ``variables(event, params)`` method returns the parameter or connection-command paths to write.
     Bindings are resolved and checked during assembly, not by arbitrary runtime callbacks.
     """
 
@@ -49,9 +52,10 @@ def register_event_type(cls: type) -> type:
         raise TypeError("an event type needs a name: the class attribute 'type'")
     if name in EVENT_TYPES:
         raise ValueError(f"event type {name!r} is already registered")
-    params = getattr(cls, "Params", None)
-    if not is_dataclass(params) or not {"type", "t"} <= set(params.__dataclass_fields__):
-        raise TypeError(f"event type {name!r}: Params must be a dataclass with type and t fields")
+    params = _parameter_type(getattr(cls, "Params", None), type_name=name)
+    cls.Params = params
+    if not {"type", "t"} <= set(params.__dataclass_fields__):
+        raise TypeError(f"event type {name!r}: Params must define type and t fields")
     if params.__dataclass_fields__["type"].default != name:
         raise TypeError(f"event type {name!r}: Params.type must default to {name!r}")
     variables = getattr(cls, "variables", None)
@@ -67,9 +71,7 @@ def register_event_type(cls: type) -> type:
 class Connect(Event):
     """Connect ``target`` at ``t``; ``ramp`` is the optional ramp duration in seconds."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "connect"
         target: str
         t: float
         ramp: float = 0.0
@@ -86,9 +88,7 @@ class Connect(Event):
 class Disconnect(Event):
     """Disconnect ``target`` at ``t``."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "disconnect"
         target: str
         t: float
 
@@ -103,9 +103,7 @@ class Disconnect(Event):
 class Set(Event):
     """Write checked parameter and connection-command variables at ``t``."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "set"
         t: float
         set: dict = field(default_factory=dict)
         ramp: float = 0.0

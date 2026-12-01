@@ -108,9 +108,11 @@ def test_shared_thermal_registration_is_configuration_driven():
     }
     assert element.port_bindings() == ()
     with pytest.raises(ValueError, match="heat sources"):
-        SharedThermalNetwork.Params(
-            capacities_J_K={"chip": 1}, links=[{"node": "chip", "other": None,
-                                                "resistance_K_W": 1}], sources={},
+        SharedThermalNetwork(
+            "thermal", SharedThermalNetwork.Params(
+                capacities_J_K={"chip": 1}, links=[{"node": "chip", "other": None,
+                                                    "resistance_K_W": 1}], sources={},
+            ), {}, None,
         )
 
 

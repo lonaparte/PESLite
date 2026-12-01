@@ -6,8 +6,8 @@ bridge also owns the timing which turns sampled controller commands into its mod
 from __future__ import annotations
 
 import math
-from dataclasses import replace
-from typing import Any, ClassVar, Mapping, NamedTuple
+from dataclasses import field, replace
+from typing import Any, ClassVar, Literal, Mapping, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -22,6 +22,7 @@ from .passive import RLBranch
 from .pwm import CarrierComparison, Modulator, PWM, ZOH, make_modulator
 
 __all__ = ["ThreePhaseBridge", "SwitchingModel", "PWMAveragingModel", "AveragingModel",
+           "BridgeModel",
            "HalfBridge", "FullBridge", "HalfBridgeDiodeConduction",
            "make_topology", "make_bridge"]
 
@@ -150,12 +151,39 @@ class ThreePhaseBridge(_BridgeTopology):
     def command_duties(output):
         return output.d_abc
 
-class _BridgeModel(Element):
+class BridgeModel(Element):
     """One bridge topology composed with one simulation form.
 
     Topology selection binds its power equation once during construction.  The
     output hot path has no topology or simulation-form conditionals.
     """
+
+    class Params:
+        """Simulation form, topology, device properties and port configuration."""
+
+        model: Literal["switching", "pwm_averaging", "averaging"] = field(
+            default="pwm_averaging", metadata={"structural": True},
+        )
+        type: str | None = field(default=None, metadata={"structural": True})
+        upper_controlled: bool = True
+        lower_controlled: bool = True
+        reverse_port: bool = False
+        external_port: Literal["midpoint", "lower_rail"] = "midpoint"
+        switch_resistance: float = 0.0
+        diode_resistance: float = 0.0
+        parallel_capacitance: float = 0.0
+
+        @property
+        def controlled(self) -> bool:
+            return self.upper_controlled or self.lower_controlled
+
+        @property
+        def pwm_timed(self) -> bool:
+            return self.model != "averaging"
+
+        @property
+        def neutral_duty(self) -> float:
+            return topology_type(self.type).neutral_duty
 
     state_prefix = "bridge"
 
@@ -560,7 +588,7 @@ class _BridgeModel(Element):
         self._current.locate(r2 if sign > 0.0 else -r1 if sign < 0.0 else 0.0, sign)
 
 
-class _SampledModel(PWM, _BridgeModel):
+class _SampledModel(PWM, BridgeModel):
     """Shared sampled timing for exact-switching and PWM-averaged forms."""
 
     state_prefix = "pwm"
@@ -579,10 +607,10 @@ class _SampledModel(PWM, _BridgeModel):
                  diode_resistance: float = 0.0) -> None:
         self.pulse_update = None
         self.has_switching_events = not isinstance(modulator, ZOH)
-        _BridgeModel.__init__(self, topology, parallel_capacitance=parallel_capacitance,
-                              switch_resistance=switch_resistance,
-                              diode_resistance=diode_resistance,
-                              switching=self.has_switching_events)
+        BridgeModel.__init__(self, topology, parallel_capacitance=parallel_capacitance,
+                             switch_resistance=switch_resistance,
+                             diode_resistance=diode_resistance,
+                             switching=self.has_switching_events)
         self.ratio_bounds = self.topology.ratio_bounds()
         registers = getattr(modulator, "registers", None)
         carried = tuple(modulator.carried)
@@ -658,7 +686,7 @@ class _SampledAveragingModel(_SampledModel):
         return "ideal averaging, sampled control"
 
 
-class AveragingModel(_BridgeModel):
+class AveragingModel(BridgeModel):
     """Ideal averaged bridge driven directly by the continuous controller output.
 
     There is no timer, command history, held modulation input or delay state: the controller and
@@ -674,7 +702,7 @@ def make_topology(cfg: Any):
 
 
 def make_bridge(cfg: Any, modulator: Modulator | None = None, topology=None, *,
-                continuous: bool | None = None) -> _BridgeModel:
+                continuous: bool | None = None) -> BridgeModel:
     """Compose a bridge topology with switching, PWM or averaging behavior."""
     topology = topology if topology is not None else make_topology(cfg.bridge)
     pwm = cfg.pwm
@@ -686,7 +714,7 @@ def make_bridge(cfg: Any, modulator: Modulator | None = None, topology=None, *,
             raise ValueError("a diode full-bridge rectifier does not use a PWM modulator")
         if pwm is not None and (pwm.dead_time > 0.0 or pwm.dead_time_compensation):
             raise ValueError("PWM dead time requires a controlled bridge")
-        return _BridgeModel(topology, switching=True, **impedance)
+        return BridgeModel(topology, switching=True, **impedance)
     if cfg.bridge.model == "averaging":
         if continuous is not False:
             if modulator is not None:

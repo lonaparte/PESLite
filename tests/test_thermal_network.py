@@ -127,11 +127,17 @@ def test_electrothermal_element_uses_existing_source_not_an_electrical_netlist()
     assert element.connections() == {(element.model, "heat_W"): "load.power"}
     assert math.isfinite(element.model.output.case_K)
     with pytest.raises(ValueError, match="heat, current or switching source"):
-        ElectroThermal.Params(c_j_J_K=1, r_jc_K_W=1, c_c_J_K=1, r_ca_K_W=1)
+        ElectroThermal(
+            "thermal", ElectroThermal.Params(
+                c_j_J_K=1, r_jc_K_W=1, c_c_J_K=1, r_ca_K_W=1,
+            ), {}, None,
+        )
     with pytest.raises(ValueError, match="overlap"):
-        ElectroThermal.Params(
-            c_j_J_K=1, r_jc_K_W=1, c_c_J_K=1, r_ca_K_W=1,
-            heat_source="load.power", conduction_voltage_V=1,
+        ElectroThermal(
+            "thermal", ElectroThermal.Params(
+                c_j_J_K=1, r_jc_K_W=1, c_c_J_K=1, r_ca_K_W=1,
+                heat_source="load.power", conduction_voltage_V=1,
+            ), {}, None,
         )
 
 

@@ -11,7 +11,6 @@ import peslite
 from peslite.assembly import cpp
 from peslite.solver import model as kernel
 from peslite.assembly.cpp import _ModelGenerator, _RuntimeParameters
-from peslite.components import register_component_type
 from peslite.assembly.elements import Element
 from peslite.solver import Bag, Model
 from test_cpp_equations import _Feedback
@@ -27,14 +26,11 @@ class _Parameters:
     changes: tuple = ()
 
 
-@register_component_type
 class _FeedbackElement(Element):
     type = "test_sensitive_feedback"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         gain: float = 0.0
-        type: str = "test_sensitive_feedback"
 
     def __init__(self, name, cfg, buses, p):
         self.name = name

@@ -8,7 +8,7 @@ import math
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 
 import pytest
@@ -18,7 +18,7 @@ import yaml
 import peslite
 from conftest import EXAMPLES
 from peslite.assembly.syntax import from_dict, to_dict
-from peslite.components import Bag, Port, register_component_type
+from peslite.components import Bag, Port
 from peslite.assembly.elements import Element
 from peslite.solver import BlackBoxSubsystem
 from test_measurement_network import load_case
@@ -64,18 +64,15 @@ class _ConditionalModel:
         return ((self.input.u - resistance * self.state.i) / self.inductance,)
 
 
-@register_component_type
 class _ConditionalElement(Element):
     type = "test_conditional_element"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        bus: str
+        bus: str = field(metadata={"connection": True, "runtime": False})
         inductance: float
         resistance_low: float
         resistance_high: float
         threshold: float
-        type: str = "test_conditional_element"
 
     def __init__(self, name, cfg, buses, p):
         self.name, self.cfg = name, cfg
@@ -97,16 +94,13 @@ class _ConditionalElement(Element):
                 f"{self.name}.i_mag": abs(self.model.output.i)}
 
 
-@register_component_type
 class _BlackBoxElement(Element):
     type = "test_black_box"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         decay: float
         initial: float
         native: bool = True
-        type: str = "test_black_box"
 
     def __init__(self, name, cfg, buses, p):
         self.name = name
@@ -134,16 +128,13 @@ class _BlackBoxElement(Element):
         return {f"{self.name}.y": self.model.output.y}
 
 
-@register_component_type
 class _DiscreteBlackBoxElement(Element):
     type = "test_discrete_black_box"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float
+        period: float = field(metadata={"structural": True})
         increment: float
         initial: float
-        type: str = "test_discrete_black_box"
 
     def __init__(self, name, cfg, buses, p):
         self.name = name

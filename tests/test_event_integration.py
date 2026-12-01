@@ -1,7 +1,6 @@
 """Event-time integration semantics and optional solver hooks."""
 
 import math
-from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -122,9 +121,7 @@ def test_initial_network_disconnect_is_applied_after_loading_physical_state():
 
 @register_event_type
 class _MarkAtIntegrationTime(Event):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_integration_mark"
         t: float
         label: str = "mark"
 

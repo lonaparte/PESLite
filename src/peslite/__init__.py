@@ -13,7 +13,7 @@ from .control import OutputStage, VSCController, register_loop_type
 from .components import (ADC, ADCSample, Element, Passive, PWM, PWMAveragingModel, ZOH, AveragingModel, SwitchingModel,
                          ThreePhaseBridge, CarrierComparison, FullBridge, HalfBridge,
                          MeasurementPorts, make_bridge,
-                         make_modulator, register_component_type)
+                         make_modulator)
 from .assembly import (DCConverter, Params, Protection, ProtectionSample,
                        SourceScenario, System, Unit, VSC,
                        dump, dumps, load, register_event_type)
@@ -37,7 +37,7 @@ __all__ = [
     "DCConverter", "Protection", "ProtectionSample", "MeasurementPorts", "Model", "BlackBoxSubsystem",
     "SourceScenario",
     "Simulation", "SimulationResult", "ExportResult", "export", "VSCController", "main", "make_controller", "make_modulator", "make_solver",
-    "register_loop_type", "register_component_type", "register_event_type", "validate_model", "Element", "Passive",
+    "register_loop_type", "register_event_type", "validate_model", "Element", "Passive",
     "OutputStage", "ADC", "ADCSample", "PWM", "SwitchingModel", "PWMAveragingModel", "AveragingModel",
     "ThreePhaseBridge", "make_bridge",
     "HalfBridge", "FullBridge",

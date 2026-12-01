@@ -7,7 +7,8 @@ import numpy as np
 import peslite
 import pytest
 
-from peslite.assembly.syntax import CableParams, from_dict, runtime_changeable
+from peslite.assembly.syntax import from_dict, runtime_changeable
+from peslite.components.cable import CableModel
 from peslite.components.cable import BergeronCableModel, LumpedCableModel
 from peslite.assembly.elements import ELEMENT_TYPES
 from peslite.solver import ConfigError
@@ -86,14 +87,14 @@ def test_cable_defaults_to_bergeron_and_rejects_unsupported_shunt_loss():
         "bus1": "left", "bus2": "right", "length_km": 5.0,
         "r_per_km": 0.05, "l_per_km": 0.4e-3, "c_per_km": 0.2e-6,
     }
-    assert CableParams(**values).model == "bergeron"
+    assert CableModel.Params(**values).model == "bergeron"
     with pytest.raises(ConfigError, match="requires g_per_km=0"):
         ELEMENT_TYPES["cable"](
-            "line", CableParams(**values, g_per_km=1.0e-8), {},
+            "line", CableModel.Params(**values, g_per_km=1.0e-8), {},
             SimpleNamespace(base=SimpleNamespace(v_phase_peak=1.0)),
         )
     with pytest.raises(ConfigError, match="cable.model: unknown model 'unknown'"):
-        ELEMENT_TYPES["cable"].model(CableParams(**values, model="unknown"))
+        ELEMENT_TYPES["cable"].model(CableModel.Params(**values, model="unknown"))
 
 
 @pytest.mark.parametrize("model", ["switching", "pwm_averaging", "averaging"])

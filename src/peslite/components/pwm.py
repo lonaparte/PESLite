@@ -8,8 +8,9 @@ from __future__ import annotations
 import math
 import numbers
 import warnings
-from dataclasses import dataclass, fields
-from typing import Any, Callable, Iterator, Mapping, Protocol, NamedTuple, runtime_checkable
+from dataclasses import dataclass, field, fields
+from typing import (Any, Callable, Iterator, Literal, Mapping, NamedTuple, Protocol,
+                    runtime_checkable)
 
 import numpy as np
 from numpy.typing import NDArray
@@ -392,6 +393,39 @@ class PWM:
     the shadow still holds the replaced word, which a load takes instead. The enable is
     carried through exactly the same register path as the commands.
     """
+
+    class Params:
+        f_sw: float
+        modulation_limit: float = 1.0
+        update: Literal["single", "double"] = "single"
+        carrier_phase: float = field(
+            default=DEFAULT_PWM_CARRIER_PHASE, metadata={"modulator": True},
+        )
+        alignment: str = field(
+            default=DEFAULT_PWM_ALIGNMENT,
+            metadata={"modulator": True, "choices": PWM_ALIGNMENTS},
+        )
+        method: Literal["spwm", "svpwm"] = "spwm"
+        sync: Literal["asynchronous", "synchronous"] = field(
+            default="asynchronous", metadata={"modulator": True},
+        )
+        pattern_sync: Literal["interval", "pulse"] = "interval"
+        dead_time: float = field(default=0.0, metadata={"structural": True})
+        dead_time_compensation: bool = False
+
+        @property
+        def switching_period(self) -> float:
+            return 1.0 / self.f_sw
+
+        @property
+        def load_period(self) -> float:
+            return self.switching_period / 2.0 if self.update == "double" else self.switching_period
+
+        @property
+        def grid_offset(self) -> float:
+            if self.sync == "synchronous":
+                return 0.0
+            return ((-self.carrier_phase) % 1.0) * self.switching_period
 
     def __init__(self, period: float, load_period: float, control_offset: float,
                  load_offset: float, computation: float,

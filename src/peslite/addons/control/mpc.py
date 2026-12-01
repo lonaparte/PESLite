@@ -1739,12 +1739,13 @@ class _RLCurrentPrediction:
         return LinearModel(A, B, C, np.r_[offset, np.zeros(m)])
 
 
-@dataclass(frozen=True, kw_only=True)
 class _PredictiveCurrentParams:
     """Parameters shared by scalar and three-phase predictive current loops."""
 
-    period: float | None = None
-    algorithm: str = field(default="ccs", metadata={"runtime": False})
+    period: float | None = field(default=None, metadata={"structural": True})
+    algorithm: str = field(
+        default="ccs", metadata={"runtime": False, "choices": ("ccs", "fcs")},
+    )
     prediction_horizon: int = field(default=3, metadata={"runtime": False})
     control_horizon: int | None = field(default=None, metadata={"runtime": False})
     tracking_weight: Any = 1.0
@@ -1758,50 +1759,44 @@ class _PredictiveCurrentParams:
     max_evaluations: int = 10000
     tolerance: float = 1e-9
     feasibility_tolerance: float = 1e-7
-    fallback: str = "hold"
+    fallback: str = field(default="hold", metadata={"choices": ("hold", "fixed", "block")})
     fallback_input: list[float] | None = field(default=None, metadata={"runtime": False})
 
-    def __post_init__(self) -> None:
-        if self.algorithm not in ("ccs", "fcs"):
-            raise ConfigError("algorithm must be 'ccs' or 'fcs'")
-        if self.fallback not in ("hold", "fixed", "block"):
-            raise ConfigError("fallback must be 'hold', 'fixed' or 'block'")
-        if not (math.isfinite(self.input_min) and math.isfinite(self.input_max)
-                and 0.0 <= self.input_min < self.input_max <= 1.0):
-            raise ConfigError("input bounds must satisfy 0 <= input_min < input_max <= 1")
-        for name in ("current_min", "current_max"):
-            value = getattr(self, name)
-            if (value is not None
-                    and (not math.isfinite(value)
-                         or hasattr(value, "_peslite_numeric_value")
-                         and not np.isfinite(value))):
-                raise ConfigError(f"{name} must be finite")
-        if (self.current_min is not None and self.current_max is not None
-                and self.current_min > self.current_max):
-            raise ConfigError("current_min must not exceed current_max")
-        _positive_configuration(self.prediction_horizon, "prediction_horizon", integer=True)
-        if self.control_horizon is not None:
-            _positive_configuration(self.control_horizon, "control_horizon", integer=True)
-            if self.control_horizon > self.prediction_horizon:
-                raise ConfigError("control_horizon must not exceed prediction_horizon")
-        _positive_configuration(self.max_iterations, "max_iterations", integer=True)
-        _positive_configuration(self.max_evaluations, "max_evaluations", integer=True)
-        _positive_configuration(self.tolerance, "tolerance")
-        _positive_configuration(self.feasibility_tolerance, "feasibility_tolerance")
-        for name in ("tracking_weight", "input_weight", "rate_weight"):
-            _scalar_weight_configuration(getattr(self, name), name)
-        if (self.algorithm == "fcs"
-                and self.input_min * (1.0 - self.input_max) != 0.0):
-            raise ConfigError("input bounds exclude every finite control action")
-        if self.fallback_input is not None:
-            for value in self.fallback_input:
-                if (not isinstance(value, Real) or not math.isfinite(value)
-                        or not 0.0 <= value <= 1.0
-                        or not self.input_min <= value <= self.input_max
-                        or self.algorithm == "fcs" and value not in (0.0, 1.0)):
-                    raise ConfigError(
-                        "fallback_input must contain finite admissible commands"
-                    )
+
+def _validate_predictive_config(cfg: Any) -> None:
+    if not (math.isfinite(cfg.input_min) and math.isfinite(cfg.input_max)
+            and 0.0 <= cfg.input_min < cfg.input_max <= 1.0):
+        raise ConfigError("input bounds must satisfy 0 <= input_min < input_max <= 1")
+    for name in ("current_min", "current_max"):
+        value = getattr(cfg, name)
+        if (value is not None
+                and (not math.isfinite(value)
+                     or hasattr(value, "_peslite_numeric_value")
+                     and not np.isfinite(value))):
+            raise ConfigError(f"{name} must be finite")
+    if (cfg.current_min is not None and cfg.current_max is not None
+            and cfg.current_min > cfg.current_max):
+        raise ConfigError("current_min must not exceed current_max")
+    _positive_configuration(cfg.prediction_horizon, "prediction_horizon", integer=True)
+    if cfg.control_horizon is not None:
+        _positive_configuration(cfg.control_horizon, "control_horizon", integer=True)
+        if cfg.control_horizon > cfg.prediction_horizon:
+            raise ConfigError("control_horizon must not exceed prediction_horizon")
+    _positive_configuration(cfg.max_iterations, "max_iterations", integer=True)
+    _positive_configuration(cfg.max_evaluations, "max_evaluations", integer=True)
+    _positive_configuration(cfg.tolerance, "tolerance")
+    _positive_configuration(cfg.feasibility_tolerance, "feasibility_tolerance")
+    for name in ("tracking_weight", "input_weight", "rate_weight"):
+        _scalar_weight_configuration(getattr(cfg, name), name)
+    if (cfg.algorithm == "fcs" and cfg.input_min * (1.0 - cfg.input_max) != 0.0):
+        raise ConfigError("input bounds exclude every finite control action")
+    if cfg.fallback_input is not None:
+        for value in cfg.fallback_input:
+            if (not isinstance(value, Real) or not math.isfinite(value)
+                    or not 0.0 <= value <= 1.0
+                    or not cfg.input_min <= value <= cfg.input_max
+                    or cfg.algorithm == "fcs" and value not in (0.0, 1.0)):
+                raise ConfigError("fallback_input must contain finite admissible commands")
 
 
 class _CCSCurrentStrategy:
@@ -1933,6 +1928,7 @@ class _PredictiveCurrentControl(Loop):
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
+        _validate_predictive_config(cfg)
         pwm_timed = unit.bridge.pwm_timed
         if pwm_timed and (
                 unit.pwm.sync != "asynchronous" or unit.pwm.pattern_sync != "interval"):
@@ -2180,9 +2176,8 @@ class _PredictiveCurrentControl(Loop):
 class PredictiveCurrentControl(_PredictiveCurrentControl):
     """Scalar inductor-current MPC which directly supplies a converter duty ratio."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(_PredictiveCurrentParams):
-        type: str = "predictive_current_control"
+        pass
 
     type = "predictive_current_control"
     role = "current"
@@ -2235,9 +2230,8 @@ class PredictiveCurrentControl(_PredictiveCurrentControl):
 class ThreePhasePredictiveCurrentControl(_PredictiveCurrentControl):
     """Three-phase current MPC which directly supplies all bridge duty ratios."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(_PredictiveCurrentParams):
-        type: str = "three_phase_predictive_current_control"
+        pass
 
     type = "three_phase_predictive_current_control"
     role = "modulation"

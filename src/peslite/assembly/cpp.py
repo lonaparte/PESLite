@@ -57,7 +57,7 @@ from ..solver.timing import TIME_EPS
 from ..solver.commutation import Commutation
 from .circuit import _BoundValue, _NETWORK_DECLARATION, _mode_decomposition, compile_network
 from .protection import ProtectionStats
-from .syntax import (BaseValues, ConfigError, PARAMETER_DOMAINS, SourceParams, UnitParams,
+from .syntax import (ConfigError, PARAMETER_DOMAINS, UnitParams,
                      _PARAMETER_RECORDER, _event_assignments,
                      _native_text, _written_out, connection_defaults, dumps, parameter_leaves,
                      unit_type)
@@ -1873,6 +1873,7 @@ class _RuntimeParameters:
         self._contains_parameters = {}
         self.checking_layout = False
         self.base = getattr(p, "base", None)
+        self.derived_defaults = p.derived_defaults
         self.p = self.copy(p)
         if self.tracked:
             assignments, changes, before = {}, [], self.p
@@ -2152,10 +2153,13 @@ class _RuntimeParameters:
                     child = path if item.name == "_unit_fields" else (
                         f"{path}.{item.name}" if path else item.name)
                     object.__setattr__(clone, item.name, self.copy(getattr(value, item.name), child))
-            if isinstance(clone, BaseValues):
-                clone.__post_init__()
-            elif isinstance(clone, (UnitParams, SourceParams)):
-                defaults = sorted(value.derived_defaults, key=lambda key: (key.count("."), key))
+            if isinstance(clone, (UnitParams, ACVoltageSource.Params)):
+                prefix = path + "." if path else ""
+                defaults = sorted(
+                    (item[len(prefix):] for item in self.derived_defaults
+                     if item.startswith(prefix)),
+                    key=lambda key: (key.count("."), key),
+                )
                 base = self.copy(value.base if isinstance(value, UnitParams) else self.base)
                 # Event schedules are structural metadata. Their parameter writes are traced
                 # separately at root paths; copying snapshots here would bind them as unit fields.
@@ -2176,8 +2180,6 @@ class _RuntimeParameters:
                         self.put(clone, remaining, None)
                     clone = clone.resolved(*args)
                 self.copies[id(value)] = clone
-            elif hasattr(clone, "__post_init__"):
-                clone.__post_init__()
             return clone
         if isinstance(value, dict):
             clone = {key: self.copy(item, f"{path}.{key}" if path else key)

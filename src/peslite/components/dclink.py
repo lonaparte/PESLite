@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import field
+from typing import Any, Literal
 
 from ..control.blocks import smoothstep
 from ..solver.model import record_type
@@ -15,10 +16,31 @@ __all__ = ["DCLink", "make_dclink"]
 class DCLink(Capacitor):
     """Optional shunt capacitor supplied by a DC voltage or current source."""
 
+    class Params:
+        """Rated DC-link voltage with an optional capacitor and supply."""
+
+        class Capacitor:
+            c: float = field(metadata={"quantity": "dc_capacitance", "bind": "C",
+                                       "presence_structural": True})
+            r_esr: float = field(
+                default=0.0, metadata={"quantity": "dc_resistance", "bind": "R"},
+            )
+
+        class Source:
+            type: Literal["none", "current", "voltage"] = field(
+                default="none", metadata={"structural": True},
+            )
+            i: float = field(default=0.0, metadata={"quantity": "dc_current"})
+            k: float = field(default=0.0, metadata={"quantity": "dc_current/dc_voltage"})
+            v: float | None = field(default=None, metadata={"quantity": "dc_voltage"})
+            r: float = field(default=0.0, metadata={"quantity": "dc_resistance"})
+
+        vdc_ref: float = field(metadata={"structural": True})
+        capacitor: Capacitor | None = field(default=None, metadata={"structural": True})
+        source: Source = field(default_factory=Source)
+
     Output = record_type("DCLinkOutput", ("i", "u"))
     equation_fields = {"tripped": "tripped"}
-    parameter_fields = {"r": "R", "c": "C"}
-    structural_parameters = frozenset(("c",))
     output_stages = ()
     signal_fields = {"i": "i", "voltage": "u"}
 

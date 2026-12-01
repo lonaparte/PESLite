@@ -19,12 +19,14 @@ import linecache
 import math
 import numbers
 import re
+import sys
 import weakref
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import Field, dataclass, field
 from functools import lru_cache
 from types import MethodType
-from typing import Any, Callable, ClassVar, Iterable, Mapping, Protocol, Sequence, runtime_checkable
+from typing import (Any, Callable, ClassVar, Iterable, Mapping, Protocol, Sequence,
+                    get_args, get_origin, get_type_hints, runtime_checkable)
 
 import numpy as np
 from numpy.typing import NDArray
@@ -45,6 +47,54 @@ __all__ = ["ConfigError", "LocatedZero", "Bag", "Empty", "record_type", "OutputM
 
 class ConfigError(ValueError):
     """Invalid model or solver configuration."""
+
+
+def _parameter_type(cls: type, *, type_name: str | None = None) -> type:
+    """Make a plain parameter declaration immutable and keyword-only.
+
+    Existing dataclasses keep their established constructor contract. New component, loop and
+    event parameter declarations need only annotations and defaults; every registration and
+    syntax-construction path applies this policy once.
+    """
+    if not isinstance(cls, type):
+        raise TypeError("parameters must be declared by a class")
+    parameters = cls.__dict__.get("__dataclass_params__")
+    if parameters is not None:
+        if not parameters.frozen:
+            raise TypeError(f"{cls.__name__} parameters must be frozen")
+    else:
+        annotations = cls.__dict__.get("__annotations__", {})
+        if type_name is not None and "type" not in annotations:
+            cls.__annotations__ = {"type": str, **annotations}
+            cls.type = field(default=type_name, metadata={"structural": True})
+        for base in cls.__bases__:
+            if base is not object and getattr(base, "__annotations__", None):
+                _parameter_type(base)
+
+    def visit(annotation: Any) -> None:
+        origin = get_origin(annotation)
+        if origin is not None:
+            for argument in get_args(annotation):
+                visit(argument)
+        elif (isinstance(annotation, type)
+              and annotation is not cls
+              and (any(isinstance(value, Field) for value in vars(annotation).values())
+                   or annotation.__name__ == "Params"
+                   or (annotation.__module__ == cls.__module__
+                       and annotation.__qualname__.startswith(cls.__qualname__ + ".")))
+              and getattr(annotation, "__annotations__", None)):
+            _parameter_type(annotation)
+
+    namespace = {}
+    localns = {}
+    for base in reversed(cls.__mro__):
+        namespace.update(vars(sys.modules[base.__module__]))
+        localns.update(vars(base))
+    for annotation in get_type_hints(cls, globalns=namespace, localns=localns).values():
+        visit(annotation)
+    if parameters is not None:
+        return cls
+    return dataclass(frozen=True, kw_only=True)(cls)
 
 
 def commutation_tolerance(t: float) -> float:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import field, replace
 from typing import ClassVar
 
 from ..solver.energy import Port, StoragePort
@@ -11,14 +11,12 @@ from ..assembly.elements import Element, _phase_convention
 
 __all__ = ["Passive", "SeriesRLC", "ParallelRLC", "RLBranch", "Capacitor", "Resistor", "Bus"]
 
-
 class Passive(Element):
     """Common two-terminal behavior of passive electrical elements."""
 
     Output = record_type("PassiveOutput", ("i", "u", "power"))
     domain_transparent = True
     outputs_need_inputs: ClassVar[bool] = False
-    parameter_fields = {"r": "R", "l": "L", "c": "C"}
     equation_fields = {"breaker_open": "breaker_open"}
     signal_fields = {"i": "i", "voltage": "u", "power": "power"}
     infer_netlist_storage = True
@@ -95,9 +93,29 @@ class Passive(Element):
 class SeriesRLC(Passive):
     """A series connection containing any nonempty combination of R, L and C."""
 
+    class Params:
+        bus: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        bus1: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        bus2: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        r: float = field(
+            default=0.0,
+            metadata={"quantity": "resistance", "bind": "R", "minimum": 0.0},
+        )
+        l: float | None = field(
+            default=None,
+            metadata={"quantity": "inductance", "aliases": ("x_pu",),
+                      "bind": "L", "presence_structural": True, "minimum": 0.0},
+        )
+        c: float | None = field(
+            default=None,
+            metadata={"quantity": "capacitance", "bind": "C",
+                      "presence_structural": True, "minimum": 0.0},
+        )
+
+    type = "series_rlc"
+
     State = record_type("SeriesRLCState", ("i", "u_C"))
     inductor_state = output_current_state = "i"
-    structural_parameters = frozenset(("l", "c"))
     netlist_jumps = False
     zero_absent = "RL"
 
@@ -130,10 +148,31 @@ class SeriesRLC(Passive):
 class ParallelRLC(Passive):
     """A parallel connection containing any nonempty combination of R, L and C."""
 
+    class Params:
+        bus: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        bus1: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        bus2: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        r: float | None = field(
+            default=None,
+            metadata={"quantity": "resistance", "bind": "R",
+                      "presence_structural": True, "minimum": 0.0},
+        )
+        l: float | None = field(
+            default=None,
+            metadata={"quantity": "inductance", "aliases": ("x_pu",),
+                      "bind": "L", "presence_structural": True, "minimum": 0.0},
+        )
+        c: float | None = field(
+            default=None,
+            metadata={"quantity": "capacitance", "bind": "C",
+                      "presence_structural": True, "minimum": 0.0},
+        )
+
+    type = "parallel_rlc"
+
     State = record_type("ParallelRLCState", ("i_L", "u_C"))
     inductor_state = "i_L"
     output_current_state = None
-    structural_parameters = frozenset(("r", "l", "c"))
     zero_absent = "C"
 
     def __init__(self, R: float | None = None, L: float | None = None,
@@ -161,6 +200,15 @@ class ParallelRLC(Passive):
 class RLBranch(SeriesRLC):
     """A series R-L branch."""
 
+    class Params:
+        bus1: str = field(metadata={"connection": True, "runtime": False})
+        bus2: str = field(metadata={"connection": True, "runtime": False})
+        l: float = field(metadata={"quantity": "inductance", "aliases": ("x_pu",),
+                                  "bind": "L", "presence_structural": True,
+                                  "exclusive_minimum": 0.0})
+        r: float = field(default=0.0, metadata={"quantity": "resistance", "bind": "R",
+                                                "minimum": 0.0})
+
     def __init__(self, R: float = 0.0, L: float | None = None, *,
                  i0: complex | float = 0j, phases: int = 3,
                  breakable: bool = True) -> None:
@@ -170,6 +218,16 @@ class RLBranch(SeriesRLC):
 class Capacitor(SeriesRLC):
     """A two-terminal capacitor with optional series resistance."""
 
+    class Params:
+        bus1: str = field(metadata={"connection": True, "runtime": False})
+        bus2: str = field(metadata={"connection": True, "runtime": False})
+        c: float = field(metadata={"quantity": "capacitance", "bind": "C",
+                                  "presence_structural": True, "minimum": 0.0})
+        r: float = field(default=0.0, metadata={"quantity": "resistance", "bind": "R",
+                                                "minimum": 0.0})
+
+    type = "capacitor"
+
     def __init__(self, R: float = 0.0, C: float | None = None, *,
                  u0: complex | float = 0j, phases: int = 3,
                  breakable: bool = True) -> None:
@@ -177,7 +235,16 @@ class Capacitor(SeriesRLC):
 
 
 class Resistor(SeriesRLC):
-    """A pure resistance connected to ground, between terminals or in series at a bus."""
+    """A pure resistance connected to ground or between two terminals."""
+
+    class Params:
+        bus: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        bus1: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        bus2: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        r: float = field(metadata={"quantity": "resistance", "bind": "R",
+                                   "minimum": 0.0})
+
+    type = "resistor"
 
     def __init__(self, R: float, *, phases: int = 3,
                  breakable: bool = True) -> None:
@@ -187,10 +254,20 @@ class Resistor(SeriesRLC):
 class Bus(Element):
     """Electrical connection point, optionally with a damped shunt capacitor to ground."""
 
+    class Params:
+        c: float | None = field(
+            default=None,
+            metadata={"quantity": "capacitance", "bind": "C",
+                      "presence_structural": True, "exclusive_minimum": 0.0},
+        )
+        r_d: float = field(
+            default=0.0,
+            metadata={"quantity": "resistance", "bind": "R_d", "minimum": 0.0},
+        )
+        phases: int = field(default=3, metadata={"structural": True, "choices": (1, 3)})
+
     State = record_type("BusState", ("u_C",))
     Output = record_type("BusOutput", ("u",))
-    parameter_fields = {"c": "C", "r_d": "R_d"}
-    structural_parameters = frozenset(("c",))
     voltage_field: ClassVar[str] = "u"
     outputs_need_inputs: ClassVar[bool] = False
 

@@ -15,7 +15,6 @@ from peslite.addons.components.magcomponent import (
     CoupledCoils,
     CoupledCoilsModel,
     MagComponent,
-    WindingParams,
 )
 from peslite.addons.components.magport import MagPort, MagPortModel
 from peslite.addons.functions.magport import write_magport
@@ -88,7 +87,7 @@ def test_magnetic_component_exposes_general_thermal_coupling_signals():
     assert model._winding_drop(0, 0.0) == pytest.approx(4.0)
 
     cfg = CoupledCoils.Params(
-        windings={"coil": WindingParams(
+        windings={"coil": MagComponent.Params.Winding(
             positive="node", negative="ground", r=2.0
         )},
         inductance=[[1.0]],
@@ -177,27 +176,32 @@ def test_coupled_coils_match_independent_full_matrix_reference(n, sign, tmp_path
 
 
 @pytest.mark.parametrize("matrix,error", [
-    ([[1.0, 0.0]], "finite 2 x 2"),
+    ([[1.0, 0.0]], "2 x 2"),
     ([[1.0, 0.4], [0.3, 1.0]], "symmetric"),
     ([[1.0, 1.1], [1.1, 1.0]], "positive definite"),
     ([[1.0, 0.0], [0.0, float("nan")]], "finite 2 x 2"),
 ])
 def test_coupled_coils_reject_invalid_inductance_matrix(matrix, error):
-    params = {name: WindingParams(positive=f"p{idx}", negative="ground")
-              for idx, name in enumerate(("tx", "rx"))}
     with pytest.raises(ValueError, match=error):
-        CoupledCoils.Params(windings=params, inductance=matrix)
+        CoupledCoilsModel(
+            ("tx", "rx"), matrix, (0.0, 0.0),
+            ((False, True), (False, True)),
+        )
 
 
 def test_coupled_coils_reject_bad_winding_and_terminal_reference():
+    bad = _case(2)
+    bad["elements"]["coils"]["windings"]["w0"]["negative"] = "p0"
     with pytest.raises(ValueError, match="distinct"):
-        WindingParams(positive="p", negative="p")
-    with pytest.raises(ValueError, match="r must be finite"):
-        WindingParams(positive="p", negative="ground", r=-1.0)
+        peslite.Simulation(from_dict(bad))
+    bad = _case(2)
+    bad["elements"]["coils"]["windings"]["w0"]["r"] = -1.0
+    with pytest.raises(ValueError, match=r"windings\.w0\.r: must be >= 0"):
+        from_dict(bad)
     bad = _case(2)
     bad["elements"]["coils"]["windings"]["w1"]["positive"] = "missing"
     with pytest.raises(ValueError, match="unknown bus.*missing"):
-        from_dict(bad)
+        peslite.Simulation(from_dict(bad))
 
 
 def test_builtin_magnetic_and_rlc_components_are_registered():
@@ -207,10 +211,13 @@ def test_builtin_magnetic_and_rlc_components_are_registered():
     assert "capacitor" in ELEMENT_TYPES
     c = ELEMENT_TYPES["capacitor"].params(bus1="p", bus2="q", c=1e-6, r=0.02)
     assert c.type == "capacitor"
-    with pytest.raises(ValueError, match="distinct"):
-        ELEMENT_TYPES["capacitor"].params(bus1="p", bus2="p", c=1e-6)
-    with pytest.raises(ValueError, match="c must be finite"):
-        ELEMENT_TYPES["capacitor"].params(bus1="p", bus2="q", c=-1)
+    assert ELEMENT_TYPES["capacitor"].params(bus1="p", bus2="p", c=1e-6).bus1 == "p"
+    bad = _case(2)
+    bad["elements"]["bad_capacitor"] = {
+        "type": "capacitor", "bus1": "p0", "bus2": "p1", "c": -1.0,
+    }
+    with pytest.raises(ValueError, match="elements.bad_capacitor.c: must be >= 0"):
+        from_dict(bad)
 
 
 def test_compensation_capacitor_joins_independent_coil_network(tmp_path):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
@@ -144,6 +144,14 @@ class ADC:
     Optional RMS windows integrate squared signals on the same timeline and retain only their
     configured number of complete control/protection periods; they do not alter sample clocks.
     """
+
+    class Params:
+        average: list[str] = field(default_factory=list)
+        window: float | None = None
+        period: float | None = None
+        offset: float | None = None
+        sources: dict[str, str] = field(default_factory=dict)
+        rms: dict[str, float] = field(default_factory=dict)
 
     def __init__(self, ports: MeasurementPorts, period: float, sample_period: float,
                  length: Optional[float] = None,

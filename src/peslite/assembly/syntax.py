@@ -1,8 +1,8 @@
 """Simulation-file syntax, typed construction and checked event-variable writes.
 
 Electrical inputs without suffix are SI values; ``_pu`` names are per unit. Plant quantities are
-stored in SI, controller quantities in pu. A field listed in a class's ``_quantities`` may be given
-in SI or pu. :func:`from_dict` builds the checked :class:`Params` from a mapping in one pass: it
+stored in SI, controller quantities in pu. A field with ``quantity`` metadata may be given in SI
+or pu. :func:`from_dict` builds the checked :class:`Params` from a mapping in one pass: it
 converts each section's inputs on the bases in force there (the system base, or a unit's own), checks
 fields, types and choices, and builds registered loop, element and event parameter types;
 :func:`to_dict` converts back.
@@ -19,27 +19,32 @@ import csv
 import dataclasses
 import functools
 import json
-import keyword
 import math
-import numbers
 import re
+import sys
 from collections.abc import Mapping, Mapping as _Mapping
 from copy import deepcopy
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass, make_dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, UnionType
-from typing import Any, Callable, Optional, Union, get_args, get_origin, get_type_hints
+from typing import Any, Callable, Literal, Optional, Union, get_args, get_origin, get_type_hints
 
 import yaml
 from yaml.constructor import ConstructorError
 
 from .elements import ELEMENT_TYPES, element_buses
-from ..components.pwm import PWM_ALIGNMENTS
+from ..components.adc import ADC
+from ..components.cable import CableModel
+from ..components.converter import BridgeModel
+from ..components.dclink import DCLink
+from ..components.onnx import ONNXModel
+from ..components.passive import Bus, Capacitor, ParallelRLC, Resistor, RLBranch, SeriesRLC
+from ..components.pwm import PWM
+from ..components.source import ACVoltageSource, DCVoltageSource
 from ..defaults import (DEFAULT_CONTROL_COMPUTATION, DEFAULT_MULTIRATE_SWEEPS,
                         DEFAULT_OUTPUT_PRECISION,
-                        DEFAULT_OUTPUT_WRITE_LENGTH, DEFAULT_PWM_ALIGNMENT,
-                        DEFAULT_PWM_CARRIER_PHASE, DEFAULT_SOLVER_ATOL,
+                        DEFAULT_OUTPUT_WRITE_LENGTH, DEFAULT_SOLVER_ATOL,
                         DEFAULT_SOLVER_MAX_STEP, DEFAULT_SOLVER_RTOL,
                         DEFAULT_SOLVER_WARM_START, DEFAULT_SPLIT_LINEARIZATION_ROWS)
 from ..control.controller import ControlInterface, continuous_control
@@ -48,7 +53,7 @@ from .control import (ControlTypeSpec, ReferenceBinding, ReferenceParams,
                       control_profile, control_profiles, control_type, explicit_wiring)
 from ..solver.signals import TableSignal
 from ..solver.integrators import CIRCUIT_MODELS, canonical_method
-from ..solver.model import ConfigError
+from ..solver.model import ConfigError, _parameter_type
 from .events import EVENT_TYPES, NAMED, SWITCHABLE, events_for
 from .addons import register_installed, register_project
 
@@ -376,8 +381,11 @@ UNIT_TYPES: dict[str, UnitTypeSpec] = {}
 
 def register_unit_type(name: str, **values: Any) -> UnitTypeSpec:
     """Register one complete unit profile; profiles cannot be patched later."""
+    _parameter_type(UnitParams)
     if name in UNIT_TYPES:
         raise ValueError(f"unit type {name!r} is already registered")
+    if values.get("params") is not None:
+        values["params"] = _parameter_type(values["params"])
     try:
         spec = UnitTypeSpec(name=name, **values)
     except TypeError as exc:
@@ -401,11 +409,8 @@ __all__ = [
     "split_simulation_text",
     "ConfigError", "load", "dump", "dumps", "read_tree", "read_initial", "from_dict", "to_dict",
     "BaseValues", "DCBase",
-    "BusParams", "BranchParams", "SourceParams",
-    "FilterParams", "DCLinkParams", "DCCapacitorParams", "DCSourceParams", "PWMParams",
-    "MeasurementParams", "ReferenceParams", "ControlParams", "OvercurrentParams", "VoltageLimitParams",
+    "FilterParams", "ReferenceParams", "ControlParams", "OvercurrentParams", "VoltageLimitParams",
     "FrequencyLimitParams", "DCVoltageLimitParams", "RocofParams", "ProtectionParams",
-    "BridgeParams",
     "UnitParams",
     "RUNTIME", "Change", "runtime_changeable", "event_changes",
     "SolverParams", "SimulationParams", "InitialParams", "OutputParams", "ProgressParams",
@@ -441,8 +446,8 @@ def parameter_leaves(value, prefix="", defaulted=frozenset()):
     This describes parameters, not a backend's private list of supported device families.
     Collections defining layout and boolean feature switches remain structural.
     """
-    defaulted = defaulted | {f"{prefix}.{path}" if prefix else path
-                             for path in getattr(value, "derived_defaults", ())}
+    if isinstance(value, Params):
+        defaulted = defaulted | value.derived_defaults
     if isinstance(value, UnitParams):
         yield from parameter_leaves(value._unit_fields, prefix, defaulted)
         items = ((item.name, getattr(value, item.name), item.metadata)
@@ -494,26 +499,28 @@ class BaseValues:
     need placeholder AC values.
     """
 
-    s_base: float
-    v_ll_rms: Optional[float] = None
-    f0: Optional[float] = None
-    v_phase_peak: Optional[float] = field(init=False)
-    i_phase_peak: Optional[float] = field(init=False)
-    z_base: Optional[float] = field(init=False)
-    w0: Optional[float] = field(init=False)
+    s_base: float = field(metadata={"exclusive_minimum": 0.0})
+    v_ll_rms: Optional[float] = field(default=None, metadata={"exclusive_minimum": 0.0})
+    f0: Optional[float] = field(default=None, metadata={"exclusive_minimum": 0.0})
 
-    def __post_init__(self) -> None:
-        for name in ("s_base", "v_ll_rms", "f0"):
-            value = getattr(self, name)
-            if value is not None and (not math.isfinite(value) or value <= 0):
-                raise ConfigError(f"{name} must be finite and positive")
-        v = (None if self.v_ll_rms is None
-             else math.sqrt(2.0 / 3.0) * self.v_ll_rms)
-        i = None if v is None else self.s_base / (1.5 * v)
-        object.__setattr__(self, "v_phase_peak", v)
-        object.__setattr__(self, "i_phase_peak", i)
-        object.__setattr__(self, "z_base", None if v is None else v / i)
-        object.__setattr__(self, "w0", None if self.f0 is None else 2.0 * math.pi * self.f0)
+    @functools.cached_property
+    def v_phase_peak(self):
+        return (None if self.v_ll_rms is None
+                else math.sqrt(2.0 / 3.0) * self.v_ll_rms)
+
+    @functools.cached_property
+    def i_phase_peak(self):
+        voltage = self.v_phase_peak
+        return None if voltage is None else self.s_base / (1.5 * voltage)
+
+    @functools.cached_property
+    def z_base(self):
+        voltage = self.v_phase_peak
+        return None if voltage is None else voltage / self.i_phase_peak
+
+    @functools.cached_property
+    def w0(self):
+        return None if self.f0 is None else 2.0 * math.pi * self.f0
 
     def require(self, *names: str, where: str) -> "BaseValues":
         """Return this base after checking fields required by the requesting model."""
@@ -547,18 +554,31 @@ class BaseValues:
         return scales
 
 
-def quantity_metadata(cls, name: str) -> dict:
-    """Merge the class attribute ``name`` over the class hierarchy into one dict."""
-    result = {}
-    for parent in reversed(cls.__mro__):
-        result.update(parent.__dict__.get(name, {}))
-    return result
+def _schema_fields(cls) -> dict[str, dataclasses.Field]:
+    """Return the fields of one parameter declaration by their stored names."""
+    if (not isinstance(cls, type)
+            or (not is_dataclass(cls) and not getattr(cls, "__annotations__", None))):
+        return {}
+    return {item.name: item for item in fields(_parameter_type(cls))}
+
+
+def _parameter_aliases(cls) -> dict[str, str]:
+    """Return input spelling aliases declared by their destination fields."""
+    return {
+        alias: item.name
+        for item in _schema_fields(cls).values()
+        for alias in item.metadata.get("aliases", ())
+    }
 
 
 def quantity_name(cls, name: str) -> str:
     """Return the stored field name for the SI or ``_pu`` spelling of a parameter."""
-    name = quantity_metadata(cls, "_input_aliases").get(name, name)
-    for target in quantity_metadata(cls, "_quantities"):
+    aliased = _parameter_aliases(cls).get(name)
+    if aliased is not None:
+        return aliased
+    for target, item in _schema_fields(cls).items():
+        if "quantity" not in item.metadata:
+            continue
         si = target.removesuffix("_pu")
         if name in (si, si + "_pu"):
             return target
@@ -570,16 +590,16 @@ def convert_quantities(data: dict, cls, scales: dict[str, float], where: str) ->
 
     Raises ConfigError if both the SI and the pu spelling of a parameter are given.
     """
-    aliases = quantity_metadata(cls, "_input_aliases")
-    quantities = quantity_metadata(cls, "_quantities")
+    parameters = _schema_fields(cls)
     out, seen = {}, {}
     for name, value in data.items():
-        spelling = aliases.get(name, name)
+        spelling = name
         target = quantity_name(cls, name)
         if target in seen:
             raise ConfigError(f"{where}.{target}: both {seen[target]!r} and {name!r} specify the same parameter")
         seen[target] = name
-        if target in quantities and value is not None:
+        quantity = parameters.get(target).metadata.get("quantity") if target in parameters else None
+        if quantity is not None and value is not None:
             if isinstance(value, bool):
                 raise ConfigError(f"{where}.{name}: expected a number")
             try:
@@ -589,7 +609,7 @@ def convert_quantities(data: dict, cls, scales: dict[str, float], where: str) ->
                 raise ConfigError(f"{where}.{name}: expected a number, got {value!r}") from None
             if spelling.endswith("_pu") != target.endswith("_pu"):
                 try:
-                    scale = _scale(quantities[target], scales)
+                    scale = _scale(quantity, scales)
                 except ConfigError as exc:
                     raise ConfigError(f"{where}.{name}: {exc}") from None
                 value = value * scale if spelling.endswith("_pu") else value / scale
@@ -610,395 +630,17 @@ def _scale(expression: str, scales: dict[str, float]) -> float:
     return value
 
 
-# ------------------------------------------------------------------ the network
-
-@dataclass(frozen=True)
-class BusParams:
-    """Named electrical connection point with an optional shunt capacitor to ground.
-
-    ``phases`` is 3 for the peak-scaled AC space-vector domain and 1 for a real scalar domain.
-    ``c`` is capacitance in F and ``r_d`` is its series damping resistance in ohm.
-    """
-
-    c: Optional[float] = None
-    r_d: float = 0.0
-    phases: int = field(default=3, metadata={"structural": True})
-
-    _quantities = {"c": "capacitance", "r_d": "resistance"}
-
-
-@dataclass(frozen=True)
-class BranchParams:
-    """Series R-L branch between two buses; current positive from ``bus1`` to ``bus2``.
-
-    ``l`` in H, ``r`` in ohm; pu inputs use the system base. Connect/disconnect events switch it.
-    """
-
-    bus1: str
-    bus2: str
-    l: float
-    r: float = 0.0
-    _quantities = {"l": "inductance", "r": "resistance"}
-    _input_aliases = {"x_pu": "l_pu"}
-
-
-@dataclass(frozen=True)
-class SourceParams:
-    """AC emf behind a series R-L impedance, connected to ``bus``.
-
-    The target's phase count selects a real single-phase waveform or the three-phase complex
-    space-vector representation. ``l`` is in H, ``r`` in ohm, ``v`` is peak voltage (default
-    1 pu), ``f`` is in Hz (default ``base.f0``), and ``angle`` is in rad.
-    """
-
-    bus: str
-    l: float
-    r: float = 0.0
-    v: Optional[float] = None  # emf magnitude, phase-peak V
-    f: Optional[float] = None
-    angle: float = 0.0
-    derived_defaults: frozenset = field(init=False, default=frozenset(), compare=False)
-
-    _quantities = {"l": "inductance", "r": "resistance", "v": "voltage"}
-    _input_aliases = {"x_pu": "l_pu"}
-
-    def resolved(self, base: BaseValues) -> "SourceParams":
-        source = replace(self, v=base.v_phase_peak if self.v is None else self.v,
-                         f=base.f0 if self.f is None else self.f)
-        object.__setattr__(source, "derived_defaults",
-                           frozenset(name for name in ("v", "f") if getattr(self, name) is None))
-        return source
-
-
-def _validate_nonnegative(name: str, value: float | None) -> None:
-    if value is not None and (not math.isfinite(value) or value < 0.0):
-        raise ConfigError(f"{name} must be finite and >= 0, got {value}")
-
-
-def _validate_element_connections(bus: str | None, bus1: str | None,
-                                  bus2: str | None, series: bool = False) -> None:
-    one_terminal = bus is not None and bus1 is None and bus2 is None
-    two_terminal = bus is None and bus1 is not None and bus2 is not None
-    if not (one_terminal or two_terminal):
-        raise ConfigError("specify either bus or both bus1 and bus2")
-    if bus1 is not None and bus1 == bus2:
-        raise ConfigError("bus1 and bus2 must be distinct")
-    if series and not one_terminal:
-        raise ConfigError("automatic series insertion requires bus")
-
-
-@dataclass(frozen=True, kw_only=True)
-class SeriesRLCParams:
-    type: str = "series_rlc"
-    bus: str | None = None
-    bus1: str | None = None
-    bus2: str | None = None
-    r: float = 0.0
-    l: float | None = None
-    c: float | None = None
-    series: bool = field(default=False, metadata={"runtime": False})
-
-    _quantities = {"r": "resistance", "l": "inductance", "c": "capacitance"}
-    _input_aliases = {"x_pu": "l_pu"}
-
-    def __post_init__(self) -> None:
-        _validate_element_connections(self.bus, self.bus1, self.bus2, self.series)
-        _validate_nonnegative("r", self.r)
-        _validate_nonnegative("l", self.l)
-        _validate_nonnegative("c", self.c)
-        if type(self.series) is not bool:
-            raise ConfigError("series must be bool")
-
-
-@dataclass(frozen=True, kw_only=True)
-class CapacitorParams:
-    type: str = "capacitor"
-    bus1: str
-    bus2: str
-    c: float
-    r: float = 0.0
-
-    _quantities = {"c": "capacitance", "r": "resistance"}
-
-    def __post_init__(self) -> None:
-        _validate_element_connections(None, self.bus1, self.bus2)
-        _validate_nonnegative("c", self.c)
-        _validate_nonnegative("r", self.r)
-
-
-@dataclass(frozen=True, kw_only=True)
-class ResistorParams:
-    type: str = "resistor"
-    bus: str | None = None
-    bus1: str | None = None
-    bus2: str | None = None
-    r: float
-    series: bool = field(default=False, metadata={"runtime": False})
-
-    _quantities = {"r": "resistance"}
-
-    def __post_init__(self) -> None:
-        _validate_element_connections(self.bus, self.bus1, self.bus2, self.series)
-        _validate_nonnegative("r", self.r)
-        if type(self.series) is not bool:
-            raise ConfigError("series must be bool")
-
-
-@dataclass(frozen=True, kw_only=True)
-class ParallelRLCParams:
-    type: str = "parallel_rlc"
-    bus: str | None = None
-    bus1: str | None = None
-    bus2: str | None = None
-    r: float | None = None
-    l: float | None = None
-    c: float | None = None
-
-    _quantities = {"r": "resistance", "l": "inductance", "c": "capacitance"}
-    _input_aliases = {"x_pu": "l_pu"}
-
-    def __post_init__(self) -> None:
-        _validate_element_connections(self.bus, self.bus1, self.bus2)
-        _validate_nonnegative("r", self.r)
-        _validate_nonnegative("l", self.l)
-        _validate_nonnegative("c", self.c)
-
-
-@dataclass(frozen=True, kw_only=True)
-class VoltageSourceParams:
-    type: str = "voltage_source"
-    bus: str
-    v: float
-    r: float
-
-    _quantities = {"v": "voltage", "r": "resistance"}
-
-    def __post_init__(self) -> None:
-        if not math.isfinite(self.v):
-            raise ConfigError(f"v must be finite, got {self.v}")
-        if not math.isfinite(self.r) or self.r <= 0.0:
-            raise ConfigError(f"r must be finite and positive, got {self.r}")
-
-
-@dataclass(frozen=True, kw_only=True)
-class CableParams:
-    type: str = "cable"
-    bus1: str
-    bus2: str
-    length_km: float
-    r_per_km: float
-    l_per_km: float
-    c_per_km: float
-    g_per_km: float = 0.0
-    model: str = field(default="bergeron", metadata={"structural": True})
-    sections: int = field(default=4, metadata={"structural": True})
-
-    def __post_init__(self) -> None:
-        for name in ("length_km", "l_per_km", "c_per_km"):
-            value = getattr(self, name)
-            if not math.isfinite(value) or value <= 0.0:
-                raise ConfigError(f"{name} must be finite and > 0, got {value}")
-        for name in ("r_per_km", "g_per_km"):
-            _validate_nonnegative(name, getattr(self, name))
-        if isinstance(self.sections, bool) or not isinstance(self.sections, int) or self.sections < 1:
-            raise ConfigError(f"sections must be a positive integer, got {self.sections}")
-        if self.bus1 == self.bus2:
-            raise ConfigError("bus1 and bus2 must name different buses")
-
-
-def _tensor_names(mapping: dict[str, list[str]], label: str) -> tuple[str, ...]:
-    flattened = []
-    for tensor, names in mapping.items():
-        if not isinstance(tensor, str) or not tensor:
-            raise ConfigError(f"{label} tensor names must be nonempty strings")
-        if not isinstance(names, list) or not names:
-            raise ConfigError(f"{label}.{tensor} must be a nonempty list")
-        if any(not isinstance(name, str) or not name for name in names):
-            raise ConfigError(f"{label}.{tensor} names must be nonempty strings")
-        flattened.extend(names)
-    return tuple(flattened)
-
-
-def _finite_number(value: Any) -> bool:
-    if not isinstance(value, numbers.Number):
-        return False
-    if isinstance(value, complex):
-        return math.isfinite(value.real) and math.isfinite(value.imag)
-    return math.isfinite(value)
-
-
-@dataclass(frozen=True, kw_only=True)
-class ONNXStateParams:
-    output: str
-    initial: list[complex | float | int | bool]
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.output, str) or not self.output:
-            raise ConfigError("output must be a nonempty ONNX tensor name")
-        if not isinstance(self.initial, list) or not self.initial:
-            raise ConfigError("initial must be a nonempty list")
-        if any(not _finite_number(value) for value in self.initial):
-            raise ConfigError("initial values must be finite numeric scalars")
-
-
-@dataclass(frozen=True, kw_only=True)
-class ONNXParams:
-    type: str = "onnx"
-    model: str = field(metadata={"asset": True, "runtime": False})
-    outputs: dict[str, list[str]] = field(
-        metadata={"literal_keys": True, "runtime": False}
-    )
-    inputs: dict[str, list[str]] = field(
-        default_factory=dict, metadata={"literal_keys": True, "runtime": False}
-    )
-    period: float | None = field(default=None, metadata={"runtime": False})
-    offset: float = field(default=0.0, metadata={"runtime": False})
-    state: dict[str, ONNXStateParams] = field(
-        default_factory=dict,
-        metadata={"entries": ONNXStateParams, "literal_keys": True, "runtime": False},
-    )
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.model, str) or not self.model:
-            raise ConfigError("model must be a nonempty path")
-        _tensor_names(self.inputs, "inputs")
-        outputs = _tensor_names(self.outputs, "outputs")
-        if not outputs:
-            raise ConfigError("outputs must contain at least one tensor mapping")
-        if any(not name.isidentifier() or keyword.iskeyword(name) for name in outputs):
-            raise ConfigError("output names must be valid identifiers")
-        if len(set(outputs)) != len(outputs):
-            raise ConfigError("output names must be unique")
-        if self.state and self.period is None:
-            raise ConfigError("recurrent state requires period")
-        if self.period is not None and (
-                isinstance(self.period, bool) or not math.isfinite(self.period)
-                or self.period <= 0.0):
-            raise ConfigError(f"period must be finite and positive, got {self.period}")
-        if (isinstance(self.offset, bool) or not math.isfinite(self.offset)
-                or self.offset < 0.0
-                or (self.period is not None and self.offset >= self.period)):
-            raise ConfigError("offset must be in [0, period)")
-        if self.period is None and self.offset != 0.0:
-            raise ConfigError("offset requires period")
-
 # ------------------------------------------------------------------ a converter unit
 
 @dataclass(frozen=True)
 class FilterParams:
     """Series R-L branch at a converter port (``l_f`` H, ``r_f`` ohm).
 
-    The shunt capacitor is set on the connected bus (:class:`BusParams`).
+    The shunt capacitor is set on the connected bus (:class:`Bus.Params`).
     """
 
-    l_f: float
-    r_f: float = 0.0
-
-    _quantities = {"l_f": "inductance", "r_f": "resistance"}
-    _input_aliases = {"x_f_pu": "l_f_pu"}
-
-
-@dataclass(frozen=True)
-class DCCapacitorParams:
-    """Capacitance (F) and series ESR (ohm); pu inputs use the unit DC base."""
-
-    c: float
-    r_esr: float = 0.0
-
-    _quantities = {"c": "dc_capacitance", "r_esr": "dc_resistance"}
-
-
-@dataclass(frozen=True)
-class DCSourceParams:
-    """DC-link supply selected by ``type`` (pu inputs use the unit DC base)."""
-
-    type: str = "none"  # "none" | "current" | "voltage"
-    i: float = 0.0  # current source, A, positive into the DC link
-    k: float = 0.0  # current-source voltage droop, A/V
-    v: Optional[float] = None  # voltage-source emf, V; default: dclink.vdc_ref (0 unused)
-    r: float = 0.0  # voltage-source series resistance, ohm
-
-    _choices = {"type": ("none", "current", "voltage")}
-
-    _quantities = {"i": "dc_current", "k": "dc_current/dc_voltage",
-                   "v": "dc_voltage", "r": "dc_resistance"}
-
-
-@dataclass(frozen=True)
-class DCLinkParams:
-    """DC link of one unit: rated voltage ``vdc_ref`` (V), optional capacitor and supply."""
-
-    vdc_ref: float
-    capacitor: Optional[DCCapacitorParams] = None
-    source: DCSourceParams = field(default_factory=DCSourceParams)
-
-
-@dataclass(frozen=True)
-class PWMParams:
-    """PWM carrier, modulation method and compare-register update mode.
-
-    ``update``: ``"single"`` loads the compare registers at carrier valleys; ``"double"``
-    loads them at valleys and peaks.
-    ``sync``: ``"asynchronous"`` (carrier on absolute time) or ``"synchronous"`` (carrier
-    locked to the controller angle; requires an integer ``f_sw / base.f0``).
-    ``pattern_sync``: ``"interval"`` applies newly loaded waveform commands
-    at the load; ``"pulse"`` lets a pulse in progress finish and starts the new
-    pattern at its next pulse.
-    ``alignment`` selects a centered triangular carrier or a trailing/leading-edge
-    sawtooth carrier without changing the compare-register load clock.
-    ``dead_time`` delays complementary-device turn-on; ``dead_time_compensation`` adds
-    current-polarity duty-ratio feedforward before the physical dead time.
-    """
-
-    f_sw: float  # carrier frequency, Hz
-    modulation_limit: float = 1.0
-    update: str = "single"  # "single" | "double"
-    carrier_phase: float = field(default=DEFAULT_PWM_CARRIER_PHASE, metadata={"modulator": True})
-    alignment: str = field(default=DEFAULT_PWM_ALIGNMENT, metadata={"modulator": True})
-    method: str = "spwm"  # "spwm" | "svpwm"
-    sync: str = field(default="asynchronous", metadata={"modulator": True})
-    pattern_sync: str = "interval"
-    dead_time: float = field(default=0.0, metadata={"structural": True})  # s
-    dead_time_compensation: bool = False
-
-    _choices = {"update": ("single", "double"), "method": ("spwm", "svpwm"),
-                "sync": ("asynchronous", "synchronous"), "pattern_sync": ("interval", "pulse"),
-                "alignment": PWM_ALIGNMENTS}
-
-    @property
-    def switching_period(self) -> float:
-        return 1.0 / self.f_sw
-
-    @property
-    def load_period(self) -> float:
-        """Time between compare-register loads (s)."""
-        return self.switching_period / 2.0 if self.update == "double" else self.switching_period
-
-    @property
-    def grid_offset(self) -> float:
-        """First asynchronous carrier valley at or after t = 0; synchronous timing starts at 0."""
-        if self.sync == "synchronous":
-            return 0.0
-        return ((-self.carrier_phase) % 1.0) * self.switching_period
-
-
-@dataclass(frozen=True)
-class MeasurementParams:
-    """ADC measurement settings.
-
-    ``average`` lists any of ``u_g``, ``i_c`` and ``u_dc`` which use a mean over ``window``
-    (s, at most the control period). Channels not listed are instantaneous.
-    ``period`` is the ADC oversampling period; it defaults to the control period.
-    ``sources`` selects physical outputs for existing channels. ``rms`` selects sliding
-    mean-square windows, in whole sampling periods (protection/output periods for continuous control).
-    """
-
-    average: list[str] = field(default_factory=list)
-    window: Optional[float] = None  # s; default: the control period
-    period: Optional[float] = None  # s; default: the control period
-    offset: Optional[float] = None  # s; default: the controller clock offset
-    sources: dict[str, str] = field(default_factory=dict)  # channel -> physical output name
-    rms: dict[str, float] = field(default_factory=dict)  # channel -> window duration (s)
+    l_f: float = field(metadata={"quantity": "inductance", "aliases": ("x_f_pu",)})
+    r_f: float = field(default=0.0, metadata={"quantity": "resistance"})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1016,10 +658,10 @@ class ControlParams:
     control types may omit loops and declare a typed ``options`` section in their registry entry.
     """
 
-    type: Optional[str] = None
-    period: Optional[float] = None  # s; default: one carrier period
-    offset: Optional[float] = None  # s; default: the PWM load-clock offset
-    computation: Optional[float] = None  # s; sampled default 1 us
+    type: Optional[str] = field(default=None, metadata={"structural": True})
+    period: Optional[float] = field(default=None, metadata={"structural": True})
+    offset: Optional[float] = field(default=None, metadata={"structural": True})
+    computation: Optional[float] = field(default=None, metadata={"structural": True})
     loops: dict[str, Any] = field(default_factory=dict, metadata={"entries": "loop"})
     connections: dict = field(default_factory=dict)
     outputs: dict = field(default_factory=dict)
@@ -1034,7 +676,7 @@ class ControlParams:
                           metadata={"internal": True})
 
 
-def _control_period(control: ControlParams, pwm: PWMParams) -> float:
+def _control_period(control: ControlParams, pwm: PWM.Params) -> float:
     """Resolve the sampled-control period from its configuration."""
     return pwm.switching_period if control.period is None else control.period
 
@@ -1045,7 +687,7 @@ def _control_computation(control: ControlParams) -> float:
             if control.computation is None else control.computation)
 
 
-def _control_offset(control: ControlParams, pwm: PWMParams, *, pwm_timed: bool) -> float:
+def _control_offset(control: ControlParams, pwm: PWM.Params, *, pwm_timed: bool) -> float:
     """Resolve the sampled-control interrupt offset from its configuration."""
     if control.offset is not None:
         return control.offset
@@ -1056,17 +698,13 @@ def _control_offset(control: ControlParams, pwm: PWMParams, *, pwm_timed: bool) 
 @dataclass(frozen=True)
 class OvercurrentParams:
     enable: bool = False
-    limit_pu: Optional[float] = None
-
-    _quantities = {"limit_pu": "current"}
+    limit_pu: Optional[float] = field(default=None, metadata={"quantity": "current"})
 
 
 @dataclass(frozen=True)
 class VoltageLimitParams:
     enable: bool = False
-    limit_pu: Optional[float] = None
-
-    _quantities = {"limit_pu": "voltage"}
+    limit_pu: Optional[float] = field(default=None, metadata={"quantity": "voltage"})
 
 
 @dataclass(frozen=True)
@@ -1078,9 +716,7 @@ class FrequencyLimitParams:
 @dataclass(frozen=True)
 class DCVoltageLimitParams:
     enable: bool = False
-    limit_pu: Optional[float] = None
-
-    _quantities = {"limit_pu": "dc_voltage"}
+    limit_pu: Optional[float] = field(default=None, metadata={"quantity": "dc_voltage"})
 
 
 @dataclass(frozen=True)
@@ -1104,71 +740,24 @@ class ProtectionParams:
     hold: float = 0.02  # s
 
 
-@dataclass(frozen=True)
-class BridgeParams:
-    """Bridge model used by one unit.
-
-    ``"switching"`` follows exact carrier-comparison edges. ``"pwm_averaging"`` keeps the
-    PWM timer, duty registers and load timing but applies each active duty ratio continuously until
-    the next compare-register load. ``"averaging"`` is an ideal controlled voltage source. A
-    continuous-capable control graph joins the plant ODE; a sampled-only graph drives it through
-    held commands without carrier events. For a unilateral half bridge, ``pwm.f_sw`` still defines
-    the physical cycle used by the averaged DCM conduction law; it does not schedule carrier events.
-    A controllerless diode full bridge has no PWM waveform to average, so all three selections
-    retain its exactly located natural commutations while selecting the surrounding run preset.
-    Optional device resistance and port capacitance use the same topology and execution form;
-    nonzero capacitance requires positive device resistance.
-    """
-
-    model: str = "pwm_averaging"
-    type: Optional[str] = None
-    upper_controlled: bool = True
-    lower_controlled: bool = True
-    reverse_port: bool = False
-    external_port: str = "midpoint"
-    switch_resistance: float = 0.0  # ohm, per conducting controlled channel
-    diode_resistance: float = 0.0  # ohm, per conducting diode
-    parallel_capacitance: float = 0.0  # F, across the power port (per phase for three phases)
-
-    _choices = {
-        "model": ("switching", "pwm_averaging", "averaging"),
-        "external_port": ("midpoint", "lower_rail"),
-    }
-
-    @property
-    def controlled(self) -> bool:
-        """Whether any device is gated; otherwise the full bridge is a diode rectifier."""
-        return self.upper_controlled or self.lower_controlled
-
-    @property
-    def pwm_timed(self) -> bool:
-        """Whether command actuation follows the PWM load clock."""
-        return self.model != "averaging"
-
-    @property
-    def neutral_duty(self) -> float:
-        """Duty coordinate of zero bridge voltage, from the registered topology."""
-        from .elements import topology_type
-        return topology_type(self.type).neutral_duty
-
-
 @dataclass(frozen=True, init=False)
 class UnitParams:
     """Common converter-unit parameters plus one ``type``-selected field set."""
 
-    type: str = "vsc"
-    pwm: Optional[PWMParams] = None
+    type: str = field(default="vsc", metadata={"structural": True})
+    pwm: Optional[PWM.Params] = field(default=None, metadata={"structural": True})
     ctrl: Optional[ControlParams] = None
-    dclink: Optional[DCLinkParams] = None
-    bus: Optional[str] = None
-    connected: Optional[bool] = None  # initial command; None preserves event-derived startup
-    bridge: BridgeParams = field(default_factory=BridgeParams)
-    meas: MeasurementParams = field(default_factory=MeasurementParams)
+    dclink: Optional[DCLink.Params] = None
+    bus: Optional[str] = field(default=None, metadata={"connection": True, "runtime": False})
+    connected: Optional[bool] = field(default=None, metadata={"runtime": False})
+    bridge: BridgeModel.Params = field(
+        default_factory=BridgeModel.Params, metadata={"structural": True},
+    )
+    meas: ADC.Params = field(default_factory=ADC.Params, metadata={"structural": True})
     protection: ProtectionParams = field(default_factory=ProtectionParams)
-    s_base: Optional[float] = None
+    s_base: Optional[float] = field(default=None, metadata={"structural": True})
     _unit_fields: Any = field(repr=False, default=None)
     base: BaseValues = field(init=False, default=None)
-    derived_defaults: frozenset = field(init=False, default=frozenset(), compare=False)
     events: tuple = field(init=False, default=(), compare=False)
 
     def __init__(self, *, type: str, _unit_fields: Any, **values: Any) -> None:
@@ -1226,7 +815,8 @@ class UnitParams:
             scales.update(voltage=scales["dc_voltage"], current=scales["dc_current"])
         return base, scales
 
-    def resolved(self, system_base: BaseValues, events: tuple = ()) -> "UnitParams":
+    def resolved(self, system_base: BaseValues, events: tuple = (), *,
+                 defaults: set[str] | None = None) -> "UnitParams":
         derived = set()
         ctrl = self.ctrl
         if ctrl is not None:
@@ -1274,8 +864,9 @@ class UnitParams:
         unit = replace(self, ctrl=ctrl, dclink=dclink)
         base = system_base if self.s_base is None else replace(system_base, s_base=self.s_base)
         object.__setattr__(unit, "base", base)
-        object.__setattr__(unit, "derived_defaults", frozenset(derived))
         object.__setattr__(unit, "events", tuple(events))
+        if defaults is not None:
+            defaults.update(derived)
         return unit
 
     @functools.cached_property
@@ -1370,9 +961,14 @@ class SolverParams:
     (integer N, or 1/N) or to ``{step, method}``, e.g. ``{dclink: 10, network: 0.1}``.
     """
 
-    circuit_model: str = "device"  # "device" | "statewise" | "nodal"
-    type: str = "fixed"  # "fixed" | "adaptive"
-    method: str = "RK4"  # fixed: euler|heun|RK4|trapezoidal|radau
+    circuit_model: str = field(
+        default="device", metadata={"choices": CIRCUIT_MODELS, "normalize": str.casefold},
+    )
+    type: str = field(
+        default="fixed", metadata={"choices": ("fixed", "adaptive"), "normalize": str.casefold},
+    )
+    method: str = field(default="RK4", metadata={"normalize": canonical_method})
+    # fixed: euler|heun|RK4|trapezoidal|radau
     #                      adaptive: RK23|RK45|DOP853|radau|BDF|LSODA|DP45|auto
     dt: float = 1e-6  # s; fixed: maximum system step
     rtol: float = DEFAULT_SOLVER_RTOL  # adaptive error; fixed implicit Newton convergence
@@ -1384,15 +980,6 @@ class SolverParams:
     linearisations: int = DEFAULT_SPLIT_LINEARIZATION_ROWS  # split-error linearisation points
     write_length: int = DEFAULT_OUTPUT_WRITE_LENGTH  # streamed CSV rows per write batch (>= 1)
     phs_check_step: int = 1000  # snapshots between port-Hamiltonian energy audits (>= 1)
-    _choices = {"circuit_model": CIRCUIT_MODELS, "type": ("fixed", "adaptive")}
-
-    def __post_init__(self) -> None:
-        solver_type = self.type.casefold() if isinstance(self.type, str) else self.type
-        circuit_model = (self.circuit_model.casefold()
-                         if isinstance(self.circuit_model, str) else self.circuit_model)
-        object.__setattr__(self, "type", solver_type)
-        object.__setattr__(self, "circuit_model", circuit_model)
-        object.__setattr__(self, "method", canonical_method(self.method, solver_type))
 
 
 @dataclass(frozen=True)
@@ -1442,9 +1029,7 @@ class SimulationParams:
     output: OutputParams = field(default_factory=OutputParams)
     stop_on_trip: bool = True
     progress: ProgressParams = field(default_factory=ProgressParams)
-    energy_check: str = "warn"  # "warn" | "strict" | "off": verify the energy declarations before the run
-
-    _choices = {"energy_check": ("warn", "strict", "off")}
+    energy_check: Literal["warn", "strict", "off"] = "warn"
 
 
 @dataclass(frozen=True)
@@ -1471,14 +1056,18 @@ class Params:
         default_factory=dict, metadata={"entries": "unit"}, kw_only=True,
     )
     simulation: SimulationParams
-    buses: dict[str, BusParams] = field(default_factory=dict)
-    sources: dict[str, SourceParams] = field(default_factory=dict)
-    branches: dict[str, BranchParams] = field(default_factory=dict)
+    buses: dict[str, Bus.Params] = field(default_factory=dict)
+    sources: dict[str, ACVoltageSource.Params] = field(default_factory=dict)
+    branches: dict[str, RLBranch.Params] = field(default_factory=dict)
     elements: dict[str, Any] = field(default_factory=dict, metadata={"entries": "element"})
     events: dict[str, Any] = field(default_factory=dict,
                                    metadata={"entries": "event", "structural": True})
     signals: dict[str, TableSignal] = field(default_factory=dict)
     meta: MetaParams = field(default_factory=MetaParams)
+    derived_defaults: frozenset[str] = field(
+        default=frozenset(), compare=False, repr=False, kw_only=True,
+        metadata={"internal": True},
+    )
 
     def unit(self, name: Optional[str] = None) -> UnitParams:
         """Return the unit ``name``, or the only unit if ``name`` is None."""
@@ -1573,22 +1162,37 @@ def from_dict(data: dict) -> Params:
     finally:
         _REFERENCE_SIGNAL_CONTEXT.reset(token)
     validate(p)
-    p = replace(p, sources={name: source.resolved(p.base) for name, source in p.sources.items()},
-                units={name: _resolve_unit(unit, p.base)
-                       for name, unit in p.units.items()})
+    defaults: set[str] = set()
+    sources = {}
+    for name, source in p.sources.items():
+        local: set[str] = set()
+        sources[name] = source.resolved(p.base, defaults=local)
+        defaults.update(f"sources.{name}.{path}" for path in local)
+    units = {
+        name: _resolve_unit(unit, p.base, defaults, name)
+        for name, unit in p.units.items()
+    }
+    p = replace(p, sources=sources, units=units)
+    object.__setattr__(p, "derived_defaults", frozenset(defaults))
     changes = p.changes
     for name, unit in _unit_items(p.units, leaves_only=False):
         object.__setattr__(unit, "events", tuple(events_for(changes, f"units.{name}")))
     return p
 
 
-def _resolve_unit(unit: UnitParams, system_base: BaseValues) -> UnitParams:
+def _resolve_unit(unit: UnitParams, system_base: BaseValues,
+                  defaults: set[str], path: str) -> UnitParams:
     """Resolve ratings and defaults once through the configured unit tree."""
-    resolved = unit.resolved(system_base)
+    local: set[str] = set()
+    resolved = unit.resolved(system_base, defaults=local)
+    defaults.update(f"units.{path}.{field}" for field in local)
     spec = unit_type(unit.type)
     if spec.composite:
         selected = replace(resolved._unit_fields, **{
-            child: _resolve_unit(getattr(unit, child), resolved.base) for child in spec.children
+            child: _resolve_unit(
+                getattr(unit, child), resolved.base, defaults, f"{path}.{child}",
+            )
+            for child in spec.children
         })
         object.__setattr__(resolved, "_unit_fields", selected)
     return resolved
@@ -1625,8 +1229,8 @@ def to_dict(p: Any, derived: bool = False) -> dict:
         return {k: to_dict(v, derived) for k, v in p.items()}
     else:
         return p
-    if not derived:
-        for path in getattr(p, "derived_defaults", ()):
+    if isinstance(p, Params) and not derived:
+        for path in p.derived_defaults:
             *head, last = path.split(".")
             node = d
             for key in head:
@@ -1696,8 +1300,7 @@ def _is_optional(tp) -> tuple[bool, Any]:
 
 _TYPED = {
     "loop": (LOOP_TYPES, ""),
-    "element": (ELEMENT_TYPES, ". Register a custom component type with "
-                               "peslite.register_component_type before loading the file"),
+    "element": (ELEMENT_TYPES, ". Define it in an imported component module"),
     "event": (EVENT_TYPES, ". Register a custom event type with peslite.register_event_type before loading the file"),
 }
 
@@ -1713,13 +1316,18 @@ def _explicit_reference_schema(items: tuple[tuple[str, SignalType], ...]) -> typ
         raise ConfigError(f"ctrl.references: unusable names {invalid}")
     schema = make_dataclass(
         "ExplicitReferenceParams",
-        [(name, int if signal.frame == "mode" else float) for name, signal in items],
+        [
+            (
+                name,
+                int if signal.frame == "mode" else float,
+                field(metadata={"quantity": signal.unit[3:]})
+                if name.endswith("_pu") and signal.unit.startswith("pu_")
+                else field(),
+            )
+            for name, signal in items
+        ],
         frozen=True,
     )
-    schema._quantities = {
-        name: signal.unit[3:] for name, signal in items
-        if name.endswith("_pu") and signal.unit.startswith("pu_")
-    }
     return schema
 
 
@@ -1872,8 +1480,7 @@ def _build_control_params(data: Any, path: str, base: BaseValues,
     context = _REFERENCE_SIGNAL_CONTEXT.get()
     if context is not None:
         signals, initial_t = context
-        aliases = quantity_metadata(spec.references, "_input_aliases")
-        quantities = quantity_metadata(spec.references, "_quantities")
+        parameters = _schema_fields(spec.references)
         for input_name, value in tuple(references.items()):
             if not isinstance(value, str) or not value.startswith("signals."):
                 continue
@@ -1883,11 +1490,12 @@ def _build_control_params(data: Any, path: str, base: BaseValues,
                     f"{path}.references.{input_name}: unknown signal {value!r}; "
                     f"known: {sorted(signals)}"
                 )
-            spelling = aliases.get(input_name, input_name)
+            spelling = input_name
             target = quantity_name(spec.references, input_name)
             factor = 1.0
-            if target in quantities and spelling.endswith("_pu") != target.endswith("_pu"):
-                conversion = _scale(quantities[target], scales)
+            quantity = parameters.get(target).metadata.get("quantity") if target in parameters else None
+            if quantity is not None and spelling.endswith("_pu") != target.endswith("_pu"):
+                conversion = _scale(quantity, scales)
                 factor = conversion if spelling.endswith("_pu") else 1.0 / conversion
             signal = signals[signal_name]
             try:
@@ -2080,6 +1688,9 @@ def _build_named(item_cls, data: Any, path: str, base: Any, scales: Optional[dic
     ``item_cls`` is a dataclass, a raw type, or a registered typed entry (``loop``/``event``).
     Literal-key mappings preserve nonempty string keys such as external tensor names.
     """
+    if isinstance(item_cls, type) and (
+            is_dataclass(item_cls) or getattr(item_cls, "__annotations__", None)):
+        item_cls = _parameter_type(item_cls)
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: expected a mapping of names to entries, got {type(data).__name__}")
     out = {}
@@ -2093,8 +1704,10 @@ def _build_named(item_cls, data: Any, path: str, base: Any, scales: Optional[dic
             raise ConfigError(f"{path}: {name!r} is not a usable name (non-empty, no '.')")
         where = f"{path}.{name}"
         if isinstance(item_cls, type) and is_dataclass(item_cls) and isinstance(item, item_cls):
+            _validate_field_constraints(item, where)
             out[name] = item
         elif item_cls == "loop" and is_dataclass(item):
+            _validate_field_constraints(item, where)
             out[name] = item
         elif item_cls == "unit":
             out[name] = _build_unit_params(item, where, base)
@@ -2119,12 +1732,46 @@ def _boolean(value: Any, path: str) -> bool:
     raise ConfigError(f"{path}: expected 1 (on) or 0 (off), got {value!r}")
 
 
+def _validate_field_constraints(value: Any, path: str) -> None:
+    """Normalize and validate constraints declared by one parameter schema."""
+    for item in fields(value):
+        if not item.init or item.metadata.get("internal"):
+            continue
+        current = getattr(value, item.name)
+        normalizer = item.metadata.get("normalize")
+        if normalizer is not None and current is not None:
+            current = normalizer(current)
+            object.__setattr__(value, item.name, current)
+        where = f"{path}.{item.name}" if path else item.name
+        choices = item.metadata.get("choices")
+        if choices is not None and current not in choices:
+            raise ConfigError(f"{where}: {current!r} not in {choices}")
+        bounds = tuple(
+            name for name in ("minimum", "exclusive_minimum", "maximum", "exclusive_maximum")
+            if name in item.metadata
+        )
+        if current is None or not (item.metadata.get("finite") or bounds):
+            continue
+        if isinstance(current, bool) or not isinstance(current, (int, float)) \
+                or not math.isfinite(current):
+            raise ConfigError(f"{where}: must be a finite number")
+        if "minimum" in item.metadata and current < item.metadata["minimum"]:
+            raise ConfigError(f"{where}: must be >= {item.metadata['minimum']}")
+        if "exclusive_minimum" in item.metadata and current <= item.metadata["exclusive_minimum"]:
+            raise ConfigError(f"{where}: must be > {item.metadata['exclusive_minimum']}")
+        if "maximum" in item.metadata and current > item.metadata["maximum"]:
+            raise ConfigError(f"{where}: must be <= {item.metadata['maximum']}")
+        if "exclusive_maximum" in item.metadata and current >= item.metadata["exclusive_maximum"]:
+            raise ConfigError(f"{where}: must be < {item.metadata['exclusive_maximum']}")
+
+
 def _build(cls, data: Any, path: str, base: Any, scales: Optional[dict]):
     """Build the dataclass ``cls`` from a mapping at ``path``: convert its inputs with ``scales`` (SI
     values of one pu; ``None``: no conversion), then check its fields strictly and build its sections.
 
     A class with ``_bases(data, base, path)`` sets the base and scales of its sections.
     """
+    cls = _parameter_type(cls)
     if data is None:
         raise ConfigError(f"{path}: section is required")
     if is_dataclass(data):
@@ -2140,14 +1787,19 @@ def _build(cls, data: Any, path: str, base: Any, scales: Optional[dict]):
         obj = cls(**kwargs)
     except ConfigError as exc:
         raise ConfigError(f"{path}.{exc}" if path else str(exc)) from None
-    for name, choices in getattr(cls, "_choices", {}).items():
-        if getattr(obj, name) not in choices:
-            raise ConfigError(f"{path or cls.__name__}.{name}: {getattr(obj, name)!r} not in {choices}")
+    _validate_field_constraints(obj, path)
     return obj
 
 
 # A class's annotations do not change once it is defined; evaluating their strings dominated loading.
-_type_hints = functools.cache(get_type_hints)
+@functools.cache
+def _type_hints(cls: type) -> dict[str, Any]:
+    namespace = {}
+    localns = {}
+    for base in reversed(cls.__mro__):
+        namespace.update(vars(sys.modules[base.__module__]))
+        localns.update(vars(base))
+    return get_type_hints(cls, globalns=namespace, localns=localns)
 
 
 def _build_fields(cls, data: dict, path: str, base: Any, scales: Optional[dict],
@@ -2169,6 +1821,9 @@ def _build_fields(cls, data: dict, path: str, base: Any, scales: Optional[dict],
         key = f"{path}.{f.name}" if path else f.name
         tp = hints[f.name]
         optional, inner = _is_optional(tp)
+        if isinstance(inner, type) and (
+                is_dataclass(inner) or getattr(inner, "__annotations__", None)):
+            inner = _parameter_type(inner)
         if f.name in data:
             value = data[f.name]
             if value is None:
@@ -2187,6 +1842,11 @@ def _build_fields(cls, data: dict, path: str, base: Any, scales: Optional[dict],
                 kwargs[f.name] = _build(choices[kind], value, key, base, scales)
             elif is_dataclass(inner) and isinstance(inner, type):
                 kwargs[f.name] = _build(inner, value, key, base, scales)
+            elif get_origin(inner) is Literal:
+                choices = get_args(inner)
+                if value not in choices:
+                    raise ConfigError(f"{key}: {value!r} not in {choices}")
+                kwargs[f.name] = value
             elif get_origin(inner) in (dict, _Mapping):
                 kwargs[f.name] = _build_named(f.metadata.get("entries", get_args(inner)[1]), value, key,
                                               base, scales, data,
@@ -2235,15 +1895,7 @@ def _build_fields(cls, data: dict, path: str, base: Any, scales: Optional[dict],
 
 RUNTIME = (
     *(f"{section}.*.connected" for section in SWITCHABLE),
-    "buses.*.c", "buses.*.r_d",
-    "branches.*.l", "branches.*.r",
-    "sources.*.v", "sources.*.f", "sources.*.angle", "sources.*.l", "sources.*.r",
-    "units.*.ctrl.references.*",
-    "units.*.ctrl.loops.*.** (not type, period or declared structural fields)",
-    "units.*.ctrl.options.** (not declared structural fields)",
-    "units.*.protection.**",
-    "units.*.dclink.source.* (not type)",
-    "elements.*.* (not type, bus or declared structural fields)",
+    "a scalar parameter field not declared structural or runtime-disabled",
 )
 
 
@@ -2270,44 +1922,39 @@ def runtime_changeable(path: str, p: Params) -> bool:
     if _connection_variable(p, path) is not None:
         return True
     section, name, rest = _split_path(p, path)
-    keys = rest.split(".")
-    if section == "buses":
-        return p.buses[name].c is not None and keys in (["c"], ["r_d"])
-    if section == "branches":
-        return keys in (["l"], ["r"])
-    if section == "sources":
-        return len(keys) == 1 and keys[0] in ("v", "f", "angle", "l", "r")
-    if section == "units":
-        if keys[:2] == ["ctrl", "references"]:
-            return len(keys) == 3
-        if keys[0] == "protection":
-            return True
-        if keys[:2] == ["dclink", "source"]:
-            return len(keys) == 3 and keys[2] != "type"
-        if keys[:2] == ["ctrl", "options"] and len(keys) >= 3:
-            owner, keys = p.unit(name).ctrl.options, keys[2:]
-        elif keys[:2] == ["ctrl", "loops"] and len(keys) >= 4:
-            owner, keys = p.unit(name).ctrl.loops[keys[2]], keys[3:]
-            if len(keys) == 1 and keys[0] in ("type", "period"):
-                return False
-        else:
-            return False
-    elif section == "elements":
-        owner = p.elements.get(name)
-        if owner is None or len(keys) != 1 or keys[0] == "type" or keys[0] in element_buses(owner):
-            return False
-    else:
+    if section not in NAMED or not rest:
         return False
-    # Type-specific fields are writable unless they or a containing section are structural.
-    for key in keys[:-1]:
-        field = owner.__dataclass_fields__.get(key) if is_dataclass(owner) else None
-        if (field is None or not field.metadata.get("runtime", True)
-                or field.metadata.get("structural", False)):
+    if section == "units":
+        owner = p.unit(name)
+    else:
+        owner = getattr(p, section).get(name)
+    if owner is None:
+        return False
+    keys = rest.split(".")
+    for index, key in enumerate(keys):
+        if isinstance(owner, _Mapping):
+            if key not in owner or index == len(keys) - 1:
+                return False
+            owner = owner[key]
+            continue
+        schema = _schema_fields(type(owner))
+        item = schema.get(key)
+        if item is None:
             return False
-        owner = getattr(owner, key)
-    field = owner.__dataclass_fields__.get(keys[-1]) if is_dataclass(owner) else None
-    return (field is not None and field.metadata.get("runtime", True)
-            and not field.metadata.get("structural", False))
+        metadata = item.metadata
+        if (not metadata.get("runtime", True) or metadata.get("structural", False)
+                or metadata.get("connection", False)):
+            return False
+        value = getattr(owner, key)
+        if index == len(keys) - 1:
+            requirement = metadata.get("requires")
+            return (not isinstance(value, _Mapping) and not is_dataclass(value)
+                    and (not metadata.get("presence_structural") or value is not None)
+                    and (requirement is None or getattr(owner, requirement) is not None))
+        owner = value
+        if owner is None:
+            return False
+    return False
 
 
 def _event_assignments(p: Params, event: Any):

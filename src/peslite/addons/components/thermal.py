@@ -9,7 +9,7 @@ from typing import Any, ClassVar, Mapping, Protocol, Sequence
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
-from ...assembly.elements import Element, register_component_type
+from ...assembly.elements import Element
 from ...solver import Bag, ConfigError, Empty, OutputMethod, Port
 from ...solver import record_type
 
@@ -17,7 +17,7 @@ __all__ = [
     "ThermalLink", "LumpedThermalNetwork", "FosterImpedance",
     "SharedThermalModel", "SharedThermalNetwork",
     "LossTable", "SemiconductorLossModel", "SwitchingEvent",
-    "ThermalComponent", "ThermalParams", "ThermalPropertyLaw",
+    "ThermalComponent", "ThermalPropertyLaw",
     "ThermalResistor", "ThermalResistorModel",
     "ElectroThermal", "ElectroThermalModel",
 ]
@@ -301,50 +301,34 @@ class SharedThermalModel:
         return tuple(self.network.rates(self._temperatures(), self._heat()))
 
 
-@register_component_type
 class SharedThermalNetwork(Element):
     """Connect several heat signals to one configured thermal network."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         capacities_J_K: dict[str, float] = field(metadata={"structural": True})
         links: list[dict] = field(metadata={"structural": True})
         sources: dict[str, dict[str, str]] = field(metadata={"structural": True})
-        ambient_K: float = 298.15
-        initial_K: float = 298.15
-        type: str = "shared_thermal_network"
-
-        def __post_init__(self) -> None:
-            if not isinstance(self.sources, Mapping) or not self.sources:
-                raise ConfigError("shared thermal network requires heat sources")
-            for name, source in self.sources.items():
-                if (
-                    not isinstance(name, str)
-                    or not name.isidentifier()
-                    or not isinstance(source, Mapping)
-                    or set(source) != {"path", "node"}
-                    or not all(isinstance(value, str) and value for value in source.values())
-                ):
-                    raise ConfigError("each shared heat source needs a named path and node")
-            try:
-                links = [ThermalLink(**item) for item in self.links]
-                LumpedThermalNetwork(
-                    self.capacities_J_K,
-                    links,
-                    ambient_K=self.ambient_K,
-                )
-            except (ValueError, TypeError) as exc:
-                raise ConfigError(f"invalid shared thermal network: {exc}") from None
+        ambient_K: float = field(default=298.15, metadata={"exclusive_minimum": 0.0})
+        initial_K: float = field(default=298.15, metadata={"exclusive_minimum": 0.0})
 
     type = "shared_thermal_network"
 
     def __init__(self, name: str, cfg: Any, _buses: dict, _params: Any) -> None:
+        if not isinstance(cfg.sources, Mapping) or not cfg.sources:
+            raise ConfigError("shared thermal network requires heat sources")
+        for source_name, source in cfg.sources.items():
+            if (not isinstance(source_name, str) or not source_name.isidentifier()
+                    or not isinstance(source, Mapping) or set(source) != {"path", "node"}
+                    or not all(isinstance(value, str) and value for value in source.values())):
+                raise ConfigError("each shared heat source needs a named path and node")
+        try:
+            links = [ThermalLink(**item) for item in cfg.links]
+            network = LumpedThermalNetwork(
+                cfg.capacities_J_K, links, ambient_K=cfg.ambient_K,
+            )
+        except (ValueError, TypeError) as exc:
+            raise ConfigError(f"invalid shared thermal network: {exc}") from None
         self.name, self.cfg = name, cfg
-        network = LumpedThermalNetwork(
-            cfg.capacities_J_K,
-            [ThermalLink(**item) for item in cfg.links],
-            ambient_K=cfg.ambient_K,
-        )
         self.model = SharedThermalModel(
             network,
             {source: item["node"] for source, item in cfg.sources.items()},
@@ -535,23 +519,15 @@ class ThermalPropertyLaw(Protocol):
     def properties(self, temperature_K: float) -> Sequence[float]: ...
 
 
-@dataclass(frozen=True, kw_only=True)
-class ThermalParams:
-    """Common temperature connection for thermal component adapters."""
-
-    temperature_source: str = field(metadata={"runtime": False})
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.temperature_source, str) or not self.temperature_source:
-            raise ConfigError("temperature_source must name a physical output")
-
-
 class ThermalComponent(Element):
     """Physical component whose constitutive properties depend on temperature.
 
     Concrete components retain the ordinary network-component interface. The thermal addon only
     adds a named property law, a temperature input and a realized-loss output.
     """
+
+    class Params:
+        temperature_source: str = field(metadata={"runtime": False})
 
     def __init__(self, thermal_law: ThermalPropertyLaw) -> None:
         names = tuple(getattr(thermal_law, "property_names", ()))
@@ -693,7 +669,6 @@ class ThermalResistorModel(ThermalComponent):
     def rhs(_t: float) -> tuple:
         return ()
 
-@register_component_type
 class ThermalResistor(Element):
     """Bind an electrical resistor to an electrothermal output.
 
@@ -701,26 +676,17 @@ class ThermalResistor(Element):
     The temperature path is a scalar physical output, e.g. ``chip.temperature_K``.
     """
 
-    @dataclass(frozen=True, kw_only=True)
-    class Params(ThermalParams):
-        bus: str
-        r_reference_Ohm: float
-        alpha_per_K: float = 0.0
-        reference_K: float = 298.15
-        type: str = "thermal_resistor"
-
-        def __post_init__(self):
-            super().__post_init__()
-            for label in ("r_reference_Ohm", "reference_K"):
-                value = getattr(self, label)
-                if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
-                    raise ConfigError(f"{label} must be finite and positive")
-            if not math.isfinite(self.alpha_per_K):
-                raise ConfigError("alpha_per_K must be finite")
+    class Params(ThermalComponent.Params):
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        r_reference_Ohm: float = field(metadata={"exclusive_minimum": 0.0})
+        alpha_per_K: float = field(default=0.0, metadata={"finite": True})
+        reference_K: float = field(default=298.15, metadata={"exclusive_minimum": 0.0})
 
     type = "thermal_resistor"
 
     def __init__(self, name: str, cfg: Any, buses: dict, p: Any) -> None:
+        if not cfg.temperature_source:
+            raise ConfigError("temperature_source must name a physical output")
         self.name, self.cfg = name, cfg
         self.model = ThermalResistorModel(
             cfg.r_reference_Ohm,
@@ -956,7 +922,6 @@ class ElectroThermalModel:
         return energy
 
 
-@register_component_type
 class ElectroThermal(Element):
     """Configure a passive, two-node electrothermal attachment in ``elements``.
 
@@ -967,80 +932,53 @@ class ElectroThermal(Element):
     cannot be combined without proven disjoint heat mechanisms.
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        c_j_J_K: float
-        r_jc_K_W: float
-        c_c_J_K: float
-        r_ca_K_W: float
-        ambient_K: float = 298.15
-        initial_K: float = 298.15
+        c_j_J_K: float = field(metadata={"exclusive_minimum": 0.0})
+        r_jc_K_W: float = field(metadata={"exclusive_minimum": 0.0})
+        c_c_J_K: float = field(metadata={"exclusive_minimum": 0.0})
+        r_ca_K_W: float = field(metadata={"exclusive_minimum": 0.0})
+        ambient_K: float = field(default=298.15, metadata={"exclusive_minimum": 0.0})
+        initial_K: float = field(default=298.15, metadata={"exclusive_minimum": 0.0})
         heat_source: str | None = field(default=None, metadata={"runtime": False})
         current_source: str | None = field(default=None, metadata={"runtime": False})
         switching_source: str | None = field(default=None, metadata={"runtime": False})
         switching_devices: tuple[str, ...] = field(default=(), metadata={"runtime": False})
-        conduction_voltage_V: float | None = None
-        turn_on_energy_J: float | None = None
-        turn_off_energy_J: float | None = None
-        reverse_recovery_energy_J: float | None = None
+        conduction_voltage_V: float | None = field(default=None, metadata={"minimum": 0.0})
+        turn_on_energy_J: float | None = field(default=None, metadata={"minimum": 0.0})
+        turn_off_energy_J: float | None = field(default=None, metadata={"minimum": 0.0})
+        reverse_recovery_energy_J: float | None = field(default=None, metadata={"minimum": 0.0})
         turn_on_includes_reverse_recovery: bool = False
-        type: str = "electrothermal"
-
-        def __post_init__(self):
-            try:
-                for name in ("c_j_J_K", "r_jc_K_W", "c_c_J_K", "r_ca_K_W",
-                             "ambient_K", "initial_K"):
-                    _positive(getattr(self, name), name)
-            except ValueError as exc:
-                raise ConfigError(str(exc)) from None
-            if self.conduction_voltage_V is not None:
-                if (not math.isfinite(self.conduction_voltage_V)
-                        or self.conduction_voltage_V < 0):
-                    raise ConfigError("conduction_voltage_V must be nonnegative")
-            if self.heat_source is not None and self.current_source is not None:
-                raise ConfigError("heat_source and current_source are mutually exclusive")
-            if (self.heat_source is None and self.current_source is None
-                    and self.switching_source is None):
-                raise ConfigError(
-                    "electrothermal requires a heat, current or switching source"
-                )
-            if (self.heat_source is not None and
-                    self.conduction_voltage_V is not None):
-                raise ConfigError(
-                    "electrically accounted and estimated conduction must not overlap"
-                )
-            if (self.current_source is not None and self.conduction_voltage_V is None):
-                raise ConfigError("current_source requires a conduction voltage estimate")
-            energies = (
-                self.turn_on_energy_J,
-                self.turn_off_energy_J,
-                self.reverse_recovery_energy_J,
-            )
-            if self.switching_source is None and (
-                    any(value is not None for value in energies)
-                    or self.switching_devices or self.turn_on_includes_reverse_recovery):
-                raise ConfigError("switching-loss fields require switching_source")
-            if self.switching_source is not None and not any(
-                    value is not None for value in energies):
-                raise ConfigError("switching_source requires at least one transition energy")
-            for name, value in zip((
-                    "turn_on_energy_J", "turn_off_energy_J", "reverse_recovery_energy_J"
-            ), energies):
-                if value is not None and (not math.isfinite(value) or value < 0.0):
-                    raise ConfigError(f"{name} must be finite and nonnegative")
-            if type(self.turn_on_includes_reverse_recovery) is not bool:
-                raise ConfigError("turn_on_includes_reverse_recovery must be bool")
-            if (len(set(self.switching_devices)) != len(self.switching_devices)
-                    or any(not name or any(
-                        not part.isidentifier() for part in name.split(".")
-                    ) for name in self.switching_devices)):
-                raise ConfigError("switching_devices must contain unique device paths")
 
     type = "electrothermal"
 
     def __init__(self, name: str, cfg: Any, buses: dict, p: Any) -> None:
+        self._validate_config(cfg)
         self.name, self.cfg = name, cfg
         self.model = self._new_model(cfg)
+
+    @staticmethod
+    def _validate_config(cfg: Any) -> None:
+        if cfg.heat_source is not None and cfg.current_source is not None:
+            raise ConfigError("heat_source and current_source are mutually exclusive")
+        if cfg.heat_source is None and cfg.current_source is None and cfg.switching_source is None:
+            raise ConfigError("electrothermal requires a heat, current or switching source")
+        if cfg.heat_source is not None and cfg.conduction_voltage_V is not None:
+            raise ConfigError("electrically accounted and estimated conduction must not overlap")
+        if cfg.current_source is not None and cfg.conduction_voltage_V is None:
+            raise ConfigError("current_source requires a conduction voltage estimate")
+        energies = (cfg.turn_on_energy_J, cfg.turn_off_energy_J,
+                    cfg.reverse_recovery_energy_J)
+        if cfg.switching_source is None and (
+                any(value is not None for value in energies)
+                or cfg.switching_devices or cfg.turn_on_includes_reverse_recovery):
+            raise ConfigError("switching-loss fields require switching_source")
+        if cfg.switching_source is not None and not any(
+                value is not None for value in energies):
+            raise ConfigError("switching_source requires at least one transition energy")
+        if (len(set(cfg.switching_devices)) != len(cfg.switching_devices)
+                or any(not name or any(not part.isidentifier() for part in name.split("."))
+                       for name in cfg.switching_devices)):
+            raise ConfigError("switching_devices must contain unique device paths")
 
     @staticmethod
     def _new_model(cfg: Any) -> ElectroThermalModel:

@@ -1,5 +1,7 @@
 """The refactored power-circuit and converter-hardware components."""
 
+from dataclasses import fields
+
 import numpy as np
 import pytest
 
@@ -29,6 +31,25 @@ from peslite.components import (
 )
 from peslite.assembly.elements import ELEMENT_TYPES
 
+
+def test_registered_parameter_fields_are_the_single_component_schema():
+    for definition in ELEMENT_TYPES.values():
+        schema = definition.params
+        declared = {item.name: item for item in fields(schema)}
+        assert declared["type"].metadata["structural"]
+        assert "__post_init__" not in schema.__dict__
+        for legacy in ("_quantities", "_input_aliases", "_choices"):
+            assert not hasattr(schema, legacy)
+
+    for component in (Element, SeriesRLC, ParallelRLC, Capacitor, Resistor, RLBranch, Bus):
+        assert "parameter_fields" not in component.__dict__
+        assert "structural_parameters" not in component.__dict__
+
+    assert set(SeriesRLC.parameter_targets()) == {"r", "l", "c"}
+    assert set(Bus.parameter_targets()) == {"c", "r_d"}
+    assert "series" not in {item.name for item in fields(SeriesRLC.Params)}
+    assert "series" not in {item.name for item in fields(Resistor.Params)}
+
 def test_builtin_element_configuration_uses_the_shared_assembly_boundary():
     physical_types = {
         "series_rlc": SeriesRLC,
@@ -40,20 +61,19 @@ def test_builtin_element_configuration_uses_the_shared_assembly_boundary():
 
     for name, physical_type in physical_types.items():
         definition = ELEMENT_TYPES[name]
-        assert definition.params.__module__ == "peslite.assembly.syntax"
+        assert definition.params is physical_type.Params
         assert definition.default is not None
         assert not definition.models
         assert definition.selector is None
-        assert definition.default.constructor.__module__ == "peslite.assembly.elements"
-        assert "Params" not in physical_type.__dict__
+        assert definition.default.constructor.__self__ is physical_type
 
     onnx = ELEMENT_TYPES["onnx"]
-    assert onnx.params.__module__ == "peslite.assembly.syntax"
+    assert onnx.params is ONNXModel.Params
     assert onnx.default is not None
-    assert onnx.default.constructor.__module__ == "peslite.assembly.elements"
+    assert onnx.default.constructor.__self__ is ONNXModel
 
     cable = ELEMENT_TYPES["cable"]
-    assert cable.params.__module__ == "peslite.assembly.syntax"
+    assert cable.params.__module__ == "peslite.components.cable"
     assert cable.default is None
     assert cable.selector == "model"
     assert set(cable.models) == {"bergeron", "lumped"}

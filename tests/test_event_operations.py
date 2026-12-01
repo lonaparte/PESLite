@@ -1,6 +1,6 @@
 """Component switching, retuning and registered circuit elements."""
 
-from dataclasses import dataclass
+from dataclasses import field
 
 import numpy as np
 import pytest
@@ -8,8 +8,8 @@ import pytest
 import peslite
 from conftest import EXAMPLES
 from peslite.assembly.syntax import ConfigError, from_dict, read_tree, to_dict
-from peslite.components import RLBranch, SeriesRLC, register_component_type
-from peslite.assembly.elements import Element
+from peslite.components import RLBranch, SeriesRLC
+from peslite.assembly.elements import ELEMENT_TYPES, Element
 from peslite.control import Measurement
 from peslite.solver import netlist as nl
 
@@ -37,19 +37,13 @@ def _measurement(p, t):
     return Measurement(t, 0j, 0j, p.unit("vsc").dclink.vdc_ref, np.zeros(3))
 
 
-@register_component_type
 class _PassiveShunt(Element):
     """Test element without switching or retuning support."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_passive_shunt"
-        bus: str
-        r: float
-        l: float
-
-        _quantities = {"r": "resistance", "l": "inductance"}
-        _input_aliases = {"x_pu": "l_pu"}
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        r: float = field(metadata={"quantity": "resistance"})
+        l: float = field(metadata={"quantity": "inductance", "aliases": ("x_pu",)})
 
     type = "test_passive_shunt"
 
@@ -75,7 +69,7 @@ def test_builtin_load_is_typed_scaled_built_and_written(tmp_path):
     )
     assert to_dict(p)["elements"]["load"]["type"] == "series_rlc"
     assert from_dict(to_dict(p)).elements == p.elements
-    assert peslite.register_component_type is register_component_type
+    assert not hasattr(peslite, "register_component_type")
 
     system = peslite.System(p)
     branch = system.named_elements["load"]
@@ -96,10 +90,10 @@ def test_builtin_load_is_typed_scaled_built_and_written(tmp_path):
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"type": "unknown"}, "Register a custom component type"),
+        ({"type": "unknown"}, "Define it in an imported component module"),
         ({"bus": "nowhere"}, "elements.load.bus: unknown bus"),
-        ({"x_pu": -0.1}, "l must be finite and >= 0"),
-        ({"r_pu": float("inf")}, "elements.load.r must be finite"),
+        ({"x_pu": -0.1}, "elements.load.l: must be >= 0"),
+        ({"r_pu": float("inf")}, "elements.load.r: must be a finite number"),
     ],
 )
 def test_builtin_element_parameters_are_checked(change, message):
@@ -120,14 +114,14 @@ def test_element_names_are_section_scoped_and_registrations_are_checked():
     assert {"pcc.u", "pcc.i"} <= set(signals)
 
     class NoType(Element):
-        @dataclass(frozen=True)
         class Params:
-            bus: str
+            bus: str = field(metadata={"connection": True, "runtime": False})
 
-    with pytest.raises(TypeError, match="needs a name"):
-        register_component_type(NoType)
+    assert "NoType" not in ELEMENT_TYPES
     with pytest.raises(ValueError, match="already registered"):
-        register_component_type(_PassiveShunt)
+        class DuplicatePassiveShunt(Element):
+            type = _PassiveShunt.type
+            Params = _PassiveShunt.Params
 
 
 def test_system_checks_optional_custom_element_operations():

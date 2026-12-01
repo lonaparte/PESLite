@@ -13,12 +13,13 @@ Time is in s, angles in rad, grid angular frequencies in rad/s and modulation fr
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, is_dataclass, make_dataclass
-from typing import Any, ClassVar, Mapping, Optional
+from dataclasses import dataclass, field, make_dataclass
+from typing import Any, ClassVar, Literal, Mapping, Optional
 
 import numpy as np
 
-from ..solver.model import ConfigError, _complex, _real, assign, gather, join, scatter
+from ..solver.model import (ConfigError, _complex, _parameter_type, _real, assign,
+                            gather, join, scatter)
 from .blocks import Filter, OutputLimit, PI, complex_power, peak_abs
 from .modulation import OutputStage
 
@@ -86,8 +87,9 @@ ROLES = ("pll", "sync", "current", "dc_voltage", "impedance", "admittance",
 class Loop:
     """A control loop with typed ports, built as ``cls(cfg, unit, startup)``.
 
-    A loop type sets ``type`` (its internal registry name), ``Params`` (a frozen dataclass with
-    ``type`` and ``period`` fields; its ``_quantities`` name the fields given in SI or pu),
+    A loop type sets ``type`` (its internal registry name), ``Params`` (a parameter declaration;
+    registration adds ``type``, while ``period`` selects its clock and field metadata names
+    quantities accepted in SI or pu),
     ``inputs`` / ``outputs`` (port name -> :class:`SignalType`) and ``role`` (one of
     :data:`ROLES`, or ``None``: wired only by ``ctrl.connections``). With ``outputs_from_state``
     its held outputs are set from its states (``initial_outputs()``) when states are loaded.
@@ -352,9 +354,10 @@ def register_loop_type(cls: type) -> type:
         raise ValueError(f"loop type {name!r} is already registered")
     if any(registered.__name__ == cls.__name__ for registered in LOOP_TYPES.values()):
         raise ValueError(f"loop class name {cls.__name__!r} is already registered")
-    params = getattr(cls, "Params", None)
-    if not is_dataclass(params) or not {"type", "period"} <= set(params.__dataclass_fields__):
-        raise TypeError(f"loop type {name!r}: Params must be a dataclass with type and period")
+    params = _parameter_type(getattr(cls, "Params", None), type_name=name)
+    cls.Params = params
+    if not {"type", "period"} <= set(params.__dataclass_fields__):
+        raise TypeError(f"loop type {name!r}: Params must define type and period")
     if params.__dataclass_fields__["type"].default != name:
         raise TypeError(f"loop type {name!r}: Params.type must default to {name!r}")
     if cls.role is not None and cls.role not in ROLES:
@@ -374,29 +377,23 @@ def _into(frame: float):
     return np.exp(-1j * frame)
 
 
-@dataclass(frozen=True)
 class PowerFilterParams:
     """Optional first-order low-pass filter on measured active and reactive power."""
 
     enable: bool = field(default=False, metadata={"runtime": False})  # switches filter states
-    bandwidth: Optional[float] = None  # Hz
-
-    def __post_init__(self) -> None:
-        if self.bandwidth is not None and (
-                not math.isfinite(self.bandwidth) or self.bandwidth <= 0.0):
-            raise ConfigError("power-filter bandwidth must be finite and positive")
-        if self.enable and self.bandwidth is None:
-            raise ConfigError("enabled power filter needs a bandwidth")
+    bandwidth: Optional[float] = field(default=None, metadata={"exclusive_minimum": 0.0})  # Hz
 
 
-@dataclass(frozen=True)
+def _validate_power_filter(cfg: PowerFilterParams) -> None:
+    if cfg.enable and cfg.bandwidth is None:
+        raise ConfigError("enabled power filter needs a bandwidth")
+
+
 class CurrentLimitParams:
     """Optional current-reference magnitude limit."""
 
     enable: bool = False
-    limit_pu: Optional[float] = None
-
-    _quantities = {"limit_pu": "current"}
+    limit_pu: Optional[float] = field(default=None, metadata={"quantity": "current"})
 
 
 # ------------------------------------------------------------------ grid following
@@ -410,31 +407,18 @@ class SRFPLL(Loop):
     Named states: ``theta`` (rad, unwrapped), ``integral`` (pu*s), ``u_g`` (pu, amplitude only).
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        kp_pu: Optional[float] = None
-        ki_pu: Optional[float] = None
-        bandwidth: Optional[float] = None
-        normalisation: str = field(default="rated", metadata={"runtime": False})
-        period: Optional[float] = None
-        type: str = "srf_pll"
-
-        _choices = {"normalisation": ("rated", "amplitude")}
-        _quantities = {"kp_pu": "1/voltage", "ki_pu": "1/voltage"}
-
-        def __post_init__(self):
-            gains = self.kp_pu is not None or self.ki_pu is not None
-            if (self.kp_pu is None) != (self.ki_pu is None):
-                raise ConfigError("SRFPLL requires both kp_pu and ki_pu")
-            if gains == (self.bandwidth is not None):
-                raise ConfigError("SRFPLL requires either bandwidth or kp_pu and ki_pu")
-            values = (("kp_pu", self.kp_pu), ("ki_pu", self.ki_pu),
-                      ("bandwidth", self.bandwidth))
-            for name, value in values:
-                if value is not None and (
-                    isinstance(value, bool) or not math.isfinite(value) or value <= 0.0
-                ):
-                    raise ConfigError(f"SRFPLL {name} must be finite and positive")
+        kp_pu: Optional[float] = field(
+            default=None, metadata={"quantity": "1/voltage", "exclusive_minimum": 0.0},
+        )
+        ki_pu: Optional[float] = field(
+            default=None, metadata={"quantity": "1/voltage", "exclusive_minimum": 0.0},
+        )
+        bandwidth: Optional[float] = field(default=None, metadata={"exclusive_minimum": 0.0})
+        normalisation: Literal["rated", "amplitude"] = field(
+            default="rated", metadata={"runtime": False},
+        )
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "srf_pll"
     role = "pll"
@@ -445,6 +429,11 @@ class SRFPLL(Loop):
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
+        gains = cfg.kp_pu is not None or cfg.ki_pu is not None
+        if (cfg.kp_pu is None) != (cfg.ki_pu is None):
+            raise ConfigError("SRFPLL requires both kp_pu and ki_pu")
+        if gains == (cfg.bandwidth is not None):
+            raise ConfigError("SRFPLL requires either bandwidth or kp_pu and ki_pu")
         if cfg.bandwidth is None:
             self.kp, self.ki = cfg.kp_pu, cfg.ki_pu
         else:
@@ -511,18 +500,18 @@ class CurrentLoop(Loop):
     ``integral_pu`` (complex dq, pu*s).
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         bandwidth: float  # Hz
-        kp_pu: Optional[float] = None  # pu voltage / pu current
-        ki_pu: Optional[float] = None  # pu voltage / (pu current * s)
+        kp_pu: Optional[float] = field(
+            default=None, metadata={"quantity": "resistance"},
+        )  # pu voltage / pu current
+        ki_pu: Optional[float] = field(
+            default=None, metadata={"quantity": "resistance"},
+        )  # pu voltage / (pu current * s)
         decoupling: bool = True
         feedforward: bool = True
         antiwindup: bool = True
-        period: Optional[float] = None
-        type: str = "dq_current_pi"
-
-        _quantities = {"kp_pu": "resistance", "ki_pu": "resistance"}
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "dq_current_pi"
     role = "current"
@@ -624,19 +613,15 @@ class DCVoltageControl(Loop):
     the common converter start-up ramp.
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         kp: float
         ki: float
         minimum: float
         maximum: float
         feedforward: float = 0.0
-        output_polarity: float = 1.0
+        output_polarity: Literal[-1.0, 1.0] = 1.0
         antiwindup: bool = True
-        period: Optional[float] = None
-        type: str = "dc_voltage_control"
-
-        _choices = {"output_polarity": (-1.0, 1.0)}
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "dc_voltage_control"
     role = "dc_voltage"
@@ -709,11 +694,10 @@ class DCVoltageControl(Loop):
 # ------------------------------------------------------------------ grid forming
 
 
-@dataclass(frozen=True, kw_only=True)
 class SyncLawParams:
     """Parameters shared by grid-forming synchronization laws."""
 
-    period: Optional[float] = None
+    period: Optional[float] = field(default=None, metadata={"structural": True})
     power_filter: PowerFilterParams = field(default_factory=PowerFilterParams)
 
 
@@ -749,6 +733,8 @@ class SyncLaw(Loop):
         self.theta, self.omega = 0.0, self.w0
         self.v_mag = unit.ctrl.references.v_ref_pu
         power_filter = getattr(cfg, "power_filter", None)
+        if power_filter is not None:
+            _validate_power_filter(power_filter)
         if power_filter is not None and power_filter.enable:
             pole = 2.0 * math.pi * power_filter.bandwidth
             self.lpf_p = self.state_block(
@@ -857,14 +843,10 @@ class PSC(SyncLaw):
     Named states: ``theta`` (rad), ``v_int`` (pu*s).
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(SyncLawParams):
-        k_p_pu: float  # rad/s per pu
+        k_p_pu: float = field(metadata={"quantity": "1/power"})  # rad/s per pu
         k_v: float = 0.0  # AVR proportional gain, pu/pu (0: open-loop magnitude)
         k_vi: float = 0.0  # AVR integral gain, 1/s
-        type: str = "psc"
-
-        _quantities = {"k_p_pu": "1/power"}
 
     type = "psc"
     state_names = {"theta": "theta", "v_int_pu": "v_int"}
@@ -914,13 +896,9 @@ class PSC(SyncLaw):
 class Droop(SyncLaw):
     """P-f / Q-V droop control. Named state: ``theta`` (rad)."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(SyncLawParams):
-        m_p_pu: float  # rad/s per pu (P-f droop)
-        n_q_pu: float  # pu/pu (Q-V droop)
-        type: str = "droop"
-
-        _quantities = {"m_p_pu": "1/power", "n_q_pu": "voltage/power"}
+        m_p_pu: float = field(metadata={"quantity": "1/power"})  # rad/s per pu (P-f droop)
+        n_q_pu: float = field(metadata={"quantity": "voltage/power"})  # pu/pu (Q-V droop)
 
     type = "droop"
 
@@ -942,15 +920,11 @@ class VSG(SyncLaw):
     Named states: ``theta`` (rad), ``dw_pu`` and, if ``t_q > 0``, ``v_mag`` (pu).
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(SyncLawParams):
         h: float  # inertia constant, s
-        d_p_pu: float  # damping, pu power per pu speed deviation
-        k_q_pu: float  # Q-V droop, pu/pu
+        d_p_pu: float = field(metadata={"quantity": "power/frequency"})
+        k_q_pu: float = field(metadata={"quantity": "voltage/power"})
         t_q: float = 0.0  # voltage-magnitude lag time constant, s (0: none)
-        type: str = "vsg"
-
-        _quantities = {"d_p_pu": "power/frequency", "k_q_pu": "voltage/power"}
 
     type = "vsg"
 
@@ -995,14 +969,10 @@ class DVOC(SyncLaw):
     with oscillator voltage ``v`` and current ``i`` in pu. Named states: ``theta`` (rad), ``v_mag`` (pu).
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(SyncLawParams):
-        eta_pu: float  # rad/s
-        alpha_pu: float  # magnitude regulation gain
+        eta_pu: float = field(metadata={"quantity": "resistance"})  # rad/s
+        alpha_pu: float = field(metadata={"quantity": "1/resistance"})
         kappa: float  # rotation of the current error, rad
-        type: str = "dvoc"
-
-        _quantities = {"eta_pu": "resistance", "alpha_pu": "1/resistance"}
 
     type = "dvoc"
     state_names = {"theta": "theta", "v_mag_pu": "v_mag"}
@@ -1029,13 +999,11 @@ class Matching(SyncLaw):
     Named state: ``theta`` (rad).
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(SyncLawParams):
-        k_theta_pu: Optional[float] = None  # rad/s per pu dc voltage (dc base)
-        k_q_pu: float = 0.0  # Q-V droop, pu/pu
-        type: str = "matching"
-
-        _quantities = {"k_theta_pu": "1/dc_voltage", "k_q_pu": "voltage/power"}
+        k_theta_pu: Optional[float] = field(
+            default=None, metadata={"quantity": "1/dc_voltage"},
+        )  # rad/s per pu dc voltage (dc base)
+        k_q_pu: float = field(default=0.0, metadata={"quantity": "voltage/power"})
 
     type = "matching"
 
@@ -1066,15 +1034,11 @@ class VirtualImpedance(Loop):
     Without a ``period`` it runs whenever the loops before it update.
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        r_v_pu: float = 0.0
-        x_v_pu: float = 0.0
+        r_v_pu: float = field(default=0.0, metadata={"quantity": "resistance"})
+        x_v_pu: float = field(default=0.0, metadata={"quantity": "resistance"})
         # period None: runs on upstream updates
-        period: Optional[float] = None
-        type: str = "virtual_impedance"
-
-        _quantities = {"r_v_pu": "resistance", "x_v_pu": "resistance"}
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "virtual_impedance"
     role = "impedance"
@@ -1103,19 +1067,11 @@ class VirtualAdmittance(Loop):
     """Current reference from ``x_pu/w0 di/dt = v_ref - v - (r_pu + j omega/w0 x_pu) i``,
     optionally magnitude-limited. Named state: ``i_ref_pu`` (dq, pu)."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: Optional[float] = None
-        x_v_pu: float
-        r_v_pu: float = 0.0
+        period: Optional[float] = field(default=None, metadata={"structural": True})
+        x_v_pu: float = field(metadata={"quantity": "resistance", "exclusive_minimum": 0.0})
+        r_v_pu: float = field(default=0.0, metadata={"quantity": "resistance", "minimum": 0.0})
         current_limit: CurrentLimitParams = field(default_factory=CurrentLimitParams)
-        type: str = "virtual_admittance"
-
-        _quantities = {"r_v_pu": "resistance", "x_v_pu": "resistance"}
-
-        def __post_init__(self) -> None:
-            if not self.x_v_pu > 0.0:
-                raise ConfigError("x_v_pu must be positive")
 
     type = "virtual_admittance"
     role = "admittance"
@@ -1179,14 +1135,10 @@ class ActiveDamping(Loop):
     Named state: ``hpf_pu`` (the low-passed current, pu; starts at zero).
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: Optional[float] = None
-        r_a_pu: float
+        period: Optional[float] = field(default=None, metadata={"structural": True})
+        r_a_pu: float = field(metadata={"quantity": "resistance"})
         alpha_d: float
-        type: str = "active_damping"
-
-        _quantities = {"r_a_pu": "resistance"}
 
     type = "active_damping"
     role = "damping"
@@ -1220,13 +1172,12 @@ HERTZ = SignalType("Hz")
 ENABLE = SignalType("1", "enable")
 
 
-@dataclass(frozen=True, kw_only=True)
 class _ScalarPIParams:
     kp: float
     ki: float
     minimum: float
     maximum: float
-    period: Optional[float] = None
+    period: Optional[float] = field(default=None, metadata={"structural": True})
 
 
 class _LimitedScalarPI(Loop):
@@ -1256,9 +1207,8 @@ class _LimitedScalarPI(Loop):
 class InductorCurrentControl(_LimitedScalarPI):
     """Topology-independent inductor-current PI with an external duty feedforward."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(_ScalarPIParams):
-        type: str = "inductor_current_control"
+        pass
 
     type = "inductor_current_control"
     role = "current"
@@ -1290,6 +1240,7 @@ class _FeedbackControl(_LimitedScalarPI):
         super().__init__(cfg, unit, startup)
         name = f"{self.measured}_filter"
         settings = getattr(cfg, name)
+        _validate_power_filter(settings)
         filtered = None
         if settings.enable:
             pole = 2.0 * math.pi * settings.bandwidth
@@ -1398,10 +1349,8 @@ class ThreePhaseModulation(Loop):
     and drive the same ``d_a``, ``d_b`` and ``d_c`` controller outputs directly.
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: Optional[float] = None
-        type: str = "three_phase_modulation"
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "three_phase_modulation"
     role = "modulation"
@@ -1457,10 +1406,8 @@ class ResonantModulation(Loop):
     the same typed inputs without changing the converter or its modulation implementation.
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: Optional[float] = None
-        type: str = "resonant_modulation"
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "resonant_modulation"
     role = "modulation"
@@ -1504,10 +1451,8 @@ class PhaseShiftModulation(Loop):
     the same typed inputs.
     """
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: Optional[float] = None
-        type: str = "phase_shift_modulation"
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "phase_shift_modulation"
     role = "modulation"
@@ -1531,10 +1476,8 @@ class PhaseShiftModulation(Loop):
 class DutyModulation(Loop):
     """Apply the common start-up ramp and [0, 1] limit to an open-loop duty command."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: Optional[float] = None
-        type: str = "duty_modulation"
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "duty_modulation"
     role = "modulation"

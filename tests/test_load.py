@@ -130,12 +130,11 @@ def test_empty_bus_without_capacitance_has_no_model_or_signal(case):
     assert "unused.u" not in system.signals(0.0)
 
 
-def test_bus_damping_resistance_requires_capacitance(case):
+def test_bus_damping_resistance_without_capacitance_is_inactive(case):
     tree = case()
     tree["buses"]["pcc"] = {"r_d": 1.0}
-
-    with pytest.raises(ConfigError, match=r"buses\.pcc\.r_d requires c"):
-        from_dict(tree)
+    system = peslite.System(from_dict(tree))
+    assert system.buses["pcc"].C is None
 
 
 def test_bus_capacitance_cannot_be_added_during_a_run(case):

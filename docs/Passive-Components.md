@@ -53,9 +53,9 @@ elements:
 
 | `type` | Values | Connection |
 |---|---|---|
-| `resistor` | positive `r` | `bus` or `bus1` and `bus2`; `series: true` is supported with `bus` |
+| `resistor` | positive `r` | `bus` or `bus1` and `bus2` |
 | `capacitor` | positive `c` with optional series `r` | `bus1` to `bus2` |
-| `series_rlc` | `r`, `l` and `c` in series; at least one must be present and nonzero | `bus` or `bus1` and `bus2`; `series: true` is supported with `bus` |
+| `series_rlc` | `r`, `l` and `c` in series; at least one must be present and nonzero | `bus` or `bus1` and `bus2` |
 | `parallel_rlc` | any nonempty parallel combination of `r`, `l` and `c` | `bus` to ground or `bus1` to `bus2` |
 
 Use `r_pu`, `l_pu` or `x_pu`, and `c_pu` for system-base per-unit values. Resistances are
@@ -64,9 +64,8 @@ Inductances and capacitances are positive when present. Every RLC element expose
 `<element>.i`, `<element>.voltage` and `<element>.power`; energy accounting includes its storage
 and resistive loss.
 
-With `bus`, an element is normally connected between that point and `ground`. For `resistor` and
-`series_rlc`, `series: true` instead places it in the connection path. Use `bus1` and `bus2` for
-an explicit two-terminal connection.
+With `bus`, an element is connected between that point and `ground`. Use `bus1` and `bus2` for an
+explicit two-terminal connection.
 
 ## Cables
 
@@ -102,7 +101,7 @@ elements:
   grounded_capacitor: {type: capacitor, bus1: output, bus2: ground, c: 1e-3}
 ```
 
-An element using `bus` without `series: true` does not need a separate `bus2: ground`. A network
+An element using `bus` does not need a separate `bus2: ground`. A network
 with no connection to `ground` remains floating. PESLite may select a numerical voltage reference
 to solve it, but that reference does not add a physical ground branch. `ground` denotes ideal zero
 voltage, not a neutral conductor or protective earth. The three-phase space-vector representation

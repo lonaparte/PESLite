@@ -3,7 +3,6 @@
 import copy
 import math
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -589,9 +588,8 @@ def test_converter_protection_remains_effective_during_optimizer_fallback(monkey
 
 @register_loop_type
 class _DeadbeatMPC(PredictiveCurrentControl):
-    @dataclass(frozen=True, kw_only=True)
     class Params(PredictiveCurrentControl.Params):
-        type: str = "test_deadbeat_mpc"
+        pass
 
     type = "test_deadbeat_mpc"
 

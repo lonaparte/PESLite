@@ -347,7 +347,7 @@ def _timing_parameters(units, runtime):
     return {path for paths in dependencies.values() for path in paths}
 
 
-def _clock_bindings(units, config, timing):
+def _clock_bindings(units, config, timing, defaults):
     """Resolve automatic or explicit clock IDs into one hardware frequency table."""
     mode = config.get("clock_mode", "auto")
     if mode not in ("auto", "manual"):
@@ -360,7 +360,7 @@ def _clock_bindings(units, config, timing):
         for field, value in _unit_periods(unit.cfg).items():
             path = prefix + field
             assigned[path] = 0
-            if value is not None and field not in unit.cfg.derived_defaults:
+            if value is not None and prefix + field not in defaults:
                 required.add(path)
         carriers[prefix + "pwm.f_sw"] = unit.cfg.pwm.f_sw
     requested = config.get("clocks", {})
@@ -406,8 +406,10 @@ def _bindings(simulation, config, model, *, events=None):
         if unit.cfg.pwm.pattern_sync == "pulse":
             raise TypeError(f"{name}: the Imperix hardware PWM adapter does not implement "
                             "complete-pulse updates")
-        explicit_control_offset = (unit.cfg.ctrl.offset is not None
-                                   and "ctrl.offset" not in unit.cfg.derived_defaults)
+        explicit_control_offset = (
+            unit.cfg.ctrl.offset is not None
+            and f"units.{name}.ctrl.offset" not in simulation.p.derived_defaults
+        )
         if explicit_control_offset or unit.cfg.meas.offset is not None:
             raise ValueError(f"{name}: hardware timing comes from imperix.sampling_phase on the CLK0 "
                              "grid; configured clock offsets (ctrl.offset, meas.offset) have no "
@@ -422,7 +424,9 @@ def _bindings(simulation, config, model, *, events=None):
     phase = _positive(config.get("sampling_phase", 0.5), "sampling_phase", zero=True)
     if phase >= 1.0:
         raise ValueError("sampling_phase must be in [0, 1)")
-    clocks, assigned = _clock_bindings(units, config, timing)
+    clocks, assigned = _clock_bindings(
+        units, config, timing, simulation.p.derived_defaults,
+    )
     adc, pwm, normalized = {}, set(), {}
     for name, unit in units.items():
         cfg, binding = unit.cfg, bindings[name]

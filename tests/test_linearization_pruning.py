@@ -154,11 +154,9 @@ def test_nested_wpt_with_independent_full_bridges_matches_exhaustive_maps(exhaus
 class _HeldMemory(Loop):
     """A custom sampled block with genuine internal memory and an unused output."""
 
-    @dataclasses.dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float
+        period: float = dataclasses.field(metadata={"structural": True})
         gain: float = 0.1
-        type: str = "test_pruning_memory"
 
     type = "test_pruning_memory"
     inputs = {"value": DUTY_RATIO}

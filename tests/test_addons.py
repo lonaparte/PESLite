@@ -1,6 +1,7 @@
 """Addon manifest, assembly and registration boundaries."""
 
 import importlib
+from dataclasses import field
 from pathlib import Path
 
 import peslite
@@ -22,15 +23,14 @@ def test_control_addon_path_registers_loops(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     (path / "test_controller_addon.py").write_text(
-        """from dataclasses import dataclass
+            """from dataclasses import field
+
 from peslite.control import Loop, register_loop_type
 
 @register_loop_type
 class AddonLoop(Loop):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float | None = None
-        type: str = "addon_test_loop"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "addon_test_loop"
 """,
@@ -51,15 +51,15 @@ def test_component_addon_path_registers_elements(tmp_path, monkeypatch):
     path = tmp_path / "components"
     path.mkdir()
     (path / "test_component_addon.py").write_text(
-        """from dataclasses import dataclass
-from peslite.components import register_component_type
+        """from dataclasses import field
+from peslite.components import Element
 from peslite.solver import netlist as nl
 
-@register_component_type
-@dataclass(frozen=True, kw_only=True)
-class AddonElement:
-    bus: str
-    type: str = "addon_test_element"
+class AddonElement(Element):
+    class Params:
+        bus: str = field(metadata={"connection": True, "runtime": False})
+
+    type = "addon_test_element"
 
     def network(self, n):
         n.add(nl.Resistor(n.bus, n.ground, 1.0))
@@ -161,18 +161,16 @@ def test_pesaddons_beside_simulation_file_merges_project_paths(examples, tmp_pat
     functions.mkdir()
     (control / "project_local_pll.py").write_text(
         """import cmath
-from dataclasses import dataclass
+from dataclasses import field
 from peslite.control import (ANGLE, FREQUENCY, V_AB, Integrator, Loop,
                              register_loop_type)
 
 @register_loop_type
 class ProjectLocalPLL(Loop):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         kp_pu: float
         ki_pu: float
-        period: float | None = None
-        type: str = "project_local_pll"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "project_local_pll"
     role = "pll"
@@ -200,17 +198,17 @@ class ProjectLocalPLL(Loop):
         encoding="utf-8",
     )
     (components / "project_local_element.py").write_text(
-        """from dataclasses import dataclass
-from peslite.components import register_component_type
+        """from dataclasses import field
+from peslite.components import Element
 from peslite.solver import netlist as nl
 
-@register_component_type
-@dataclass(frozen=True, kw_only=True)
-class ProjectLocalElement:
-    bus: str
-    l: float
-    r: float
-    type: str = "project_local_element"
+class ProjectLocalElement(Element):
+    class Params:
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        l: float
+        r: float
+
+    type = "project_local_element"
 
     def network(self, n):
         middle = n.internal()

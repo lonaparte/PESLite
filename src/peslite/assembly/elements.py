@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import inspect
+import math
 from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace, UnionType
 from typing import Any, Callable, Mapping, Optional, Union, get_args, get_origin, get_type_hints
 
 from ..solver.energy import Port, StoragePort
-from ..solver.model import ConfigError, Empty, _complex, _real, _record_fields
+from ..solver.model import (ConfigError, Empty, _complex, _parameter_type, _real,
+                            _record_fields)
 
 __all__ = [
     "Port", "ElectricalEndpoint", "Element",
     "element_buses", "resolve_endpoints", "GROUND",
     "ComponentModel", "ComponentDefinition", "ELEMENT_TYPES",
-    "register_component", "register_component_type",
+    "register_component", "retune_element",
     "TOPOLOGY_TYPES", "register_topology", "topology_type",
     "MODULATOR_TYPES", "register_modulator_type",
 ]
@@ -90,20 +92,36 @@ class Element:
 
     domain_transparent = False
     signal_fields: Mapping[str, str] = {}
-    parameter_fields: Mapping[str, str] = {}
-    structural_parameters: frozenset[str] = frozenset()
     equation_fields: Mapping[str, str] = {}
     infer_netlist_storage = False
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Register concrete element declarations from their local type and Params."""
+        super().__init_subclass__(**kwargs)
+        if "type" in cls.__dict__ and "Params" in cls.__dict__:
+            _register_element_class(cls)
+
+    @classmethod
+    def parameter_targets(cls) -> dict[str, Any]:
+        """Return runtime-bound fields from this element's sole parameter declaration."""
+        params = getattr(cls, "Params", None)
+        if params is None:
+            return {}
+        return {
+            item.name: item for item in fields(_parameter_type(params))
+            if item.metadata.get("bind") is not None
+        }
+
     def set_parameters(self, **values: Any) -> bool:
         """Update declared netlist coefficients without changing its primitive structure."""
-        unknown = set(values) - set(self.parameter_fields)
+        parameters = self.parameter_targets()
+        unknown = set(values) - set(parameters)
         if unknown:
             raise ValueError(f"unknown component parameters: {sorted(unknown)}")
-        attributes = {name: self.parameter_fields[name] for name in values}
+        attributes = {name: parameters[name].metadata["bind"] for name in values}
         old = {name: getattr(self, attribute) for name, attribute in attributes.items()}
         if any((old[name] is None) != (values[name] is None)
-               for name in self.structural_parameters & values.keys()):
+               for name in values if parameters[name].metadata.get("presence_structural")):
             raise ValueError("netlist elements cannot be added or removed after assembly")
         for name, attribute in attributes.items():
             setattr(self, attribute, values[name])
@@ -111,9 +129,9 @@ class Element:
 
     def parameter_bindings(self) -> dict[str, tuple[Any, str]]:
         return {
-            name: (self, attribute)
-            for name, attribute in self.parameter_fields.items()
-            if getattr(self, attribute) is not None
+            name: (self, item.metadata["bind"])
+            for name, item in self.parameter_targets().items()
+            if getattr(self, item.metadata["bind"]) is not None
         }
 
     def equation_state_bindings(self) -> dict[str, tuple[Any, str]]:
@@ -157,7 +175,7 @@ class Element:
     @classmethod
     def from_config(cls, name: str, cfg: Any, buses: dict, params: Any) -> "Element":
         """Build an element from its resolved configuration and assembly context."""
-        return cls(name, cfg, buses, params)
+        return _construct_element(cls, name, cfg, buses, params)
 
     def subsystems(self) -> dict[str, Any]:
         """Expose the ordinary one-model element under its configured name."""
@@ -201,12 +219,10 @@ def _phase_convention(phases: int, initial: complex | float = 0.0):
 
 
 def element_buses(cfg: Any) -> dict[str, str]:
-    """Return flat bus fields and additional declared element buses."""
+    """Return electrical connections declared by one parameter schema."""
     buses = {f.name: value for f in fields(cfg)
-             if (value := getattr(cfg, f.name)) is not None
-             if f.init and (f.name == "bus"
-                            or (f.name.startswith("bus") and f.name[3:].isdigit()
-                                and int(f.name[3:]) > 0))}
+             if f.init and f.metadata.get("connection")
+             if (value := getattr(cfg, f.name)) is not None and value != ""}
     additional = getattr(cfg, "connection_buses", None)
     if additional is not None:
         buses.update(additional())
@@ -344,9 +360,11 @@ class _ConfiguredComponent(Element):
     outputs_need_inputs = False
     infer_netlist_storage = True
 
-    def __init__(self, name: str, cfg: Any, buses: dict, _params: Any) -> None:
+    def __init__(self, definition: type, name: str, cfg: Any,
+                 buses: dict, _params: Any) -> None:
+        self.definition = definition
         self.name, self.cfg, self.model = name, cfg, self
-        self.domain_transparent = bool(getattr(type(cfg), "domain_transparent", False))
+        self.domain_transparent = bool(getattr(definition, "domain_transparent", False))
         self.state = SimpleNamespace()
         self.input = Empty()
         self.output = SimpleNamespace()
@@ -388,7 +406,7 @@ class _ConfiguredComponent(Element):
 
     def network(self, builder):
         network = _ComponentNetwork(self, builder)
-        return self.cfg.network(network)
+        return self.definition.network(self.cfg, network)
 
     def signals(self) -> dict[str, complex | float]:
         outputs = {
@@ -473,8 +491,6 @@ def _component_model(name: str, model: Any,
     if isinstance(model, ComponentModel):
         return model
     if isinstance(model, type):
-        if retuner is not None:
-            raise TypeError(f"component type {name!r}: model classes update through their instance")
         model = getattr(model, "from_config", None)
         if not callable(model):
             raise TypeError(f"component type {name!r}: model class needs from_config()")
@@ -524,7 +540,8 @@ def register_component(params: type,
                        constructor: Callable | Mapping[str, type | ComponentModel],
                        retuner: Callable | None = None, *, selector: str | None = None) -> None:
     """Register one fixed model or a set of assembly-time selectable models."""
-    type_field = getattr(params, "__dataclass_fields__", {}).get("type")
+    params = _parameter_type(params)
+    type_field = params.__dataclass_fields__.get("type")
     name = None if type_field is None else type_field.default
     if isinstance(constructor, Mapping):
         implementation = {
@@ -536,25 +553,21 @@ def register_component(params: type,
     _register_component(name, params, implementation, selector)
 
 
-def register_component_type(cls: type) -> type:
-    """Register a declarative component or a complete ``Element`` adapter."""
-    if isinstance(cls, type) and issubclass(cls, Element):
-        _register_component(
-            getattr(cls, "type", None), getattr(cls, "Params", None),
-            _component_model(getattr(cls, "type", None), cls),
+def _register_element_class(cls: type) -> None:
+    """Register one concrete Element from its class-owned parameter declaration."""
+    name = cls.__dict__["type"]
+    params = _parameter_type(cls.__dict__["Params"], type_name=name)
+    cls.Params = params
+    if cls.__dict__.get("__init__") is None and "network" in cls.__dict__:
+        constructor = lambda element_name, cfg, buses, all_params: _ConfiguredComponent(
+            cls, element_name, cfg, buses, all_params,
         )
-        return cls
-    if is_dataclass(cls):
-        if not cls.__dataclass_params__.frozen:
-            raise TypeError("a declarative component parameter dataclass must be frozen")
-        if not callable(getattr(cls, "network", None)):
-            raise TypeError("a declarative component type needs network(builder)")
-        _register_component(
-            getattr(cls, "type", None), cls,
-            _component_model(getattr(cls, "type", None), _ConfiguredComponent),
-        )
-        return cls
-    raise TypeError("a component type must be a frozen parameter dataclass or Element adapter")
+        register_component(params, constructor)
+        return
+    retuner = (retune_element if (cls.parameter_targets()
+                                  or cls.set_parameters is not Element.set_parameters)
+               else None)
+    register_component(params, cls, retuner)
 
 
 def register_topology(cls: type) -> type:
@@ -592,8 +605,11 @@ def _arguments(target: Any, cfg: Any,
     hints = get_type_hints(callable_target)
     names = tuple(getattr(cfg, "__dataclass_fields__", ()))
     folded = {name.casefold(): name for name in names}
-    quantities = getattr(type(cfg), "_quantities", {})
-    by_quantity = {quantity.casefold(): name for name, quantity in quantities.items()}
+    by_quantity = {
+        quantity.casefold(): item.name
+        for item in fields(cfg)
+        if (quantity := item.metadata.get("quantity")) is not None
+    }
     values: dict[str, Any] = {}
     for name, parameter in signature.parameters.items():
         if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
@@ -634,12 +650,6 @@ def _ordinary_connections(element: Any, name: str, cfg: Any, endpoints: dict) ->
             port.grounded = True
         else:
             port.electrical_domain = endpoint.electrical_domain
-    bus = getattr(cfg, "bus", None)
-    if bus is not None and getattr(cfg, "series", False):
-        inlet = f"{name}.bus.in"
-        element.assembled_series_connections = {bus: inlet}
-        element.assembled_port_bindings = ((inlet, ports[0]), (bus, ports[1]))
-        return
     element.assembled_series_connections = {}
     element.assembled_port_bindings = tuple(
         (endpoint.name, by_field[field])
@@ -653,16 +663,28 @@ def _construct_element(model: type, name: str, cfg: Any, buses: dict, params: An
     """Construct an ordinary registered element through its public model interface."""
     if model.from_config.__func__ is not Element.from_config.__func__:
         return model.from_config(name, cfg, buses, params)
-    endpoints = resolve_endpoints(
-        element_buses(cfg), buses, f"elements.{name}", same_phases=True,
-    )
-    phases = next(iter(endpoints.values())).phases
+    connections = element_buses(cfg)
+    endpoints = (resolve_endpoints(
+        connections, buses, f"elements.{name}", same_phases=True,
+    ) if connections else {})
     path = f"elements.{name}.connected"
     breakable = bool(getattr(model, "equation_fields", {}).get("breaker_open")) and any(
         path in change.connections for change in getattr(params, "changes", ())
     )
+    context = {
+        "name": name,
+        "cfg": cfg,
+        "buses": buses,
+        "_buses": buses,
+        "params": params,
+        "_params": params,
+        "p": params,
+        "breakable": breakable,
+    }
+    if endpoints:
+        context["phases"] = next(iter(endpoints.values())).phases
     element = model(**_arguments(
-        model, cfg, {"phases": phases, "breakable": breakable},
+        model, cfg, context,
     ))
     element.name, element.cfg = name, cfg
     if not hasattr(element, "model"):
@@ -671,28 +693,22 @@ def _construct_element(model: type, name: str, cfg: Any, buses: dict, params: An
         setattr(element, field, endpoint.name)
     if hasattr(element, "breakable"):
         element.breakers = [element] if element.breakable else []
-    _ordinary_connections(element, name, cfg, endpoints)
+    if endpoints:
+        _ordinary_connections(element, name, cfg, endpoints)
     return element
 
 
-def _retune_element(element: Any, cfg: Any) -> bool:
+def retune_element(element: Any, cfg: Any) -> bool:
+    """Apply one element's declared runtime parameters through its ordinary setter."""
     signature = inspect.signature(element.set_parameters)
     if any(parameter.kind is parameter.VAR_KEYWORD
            for parameter in signature.parameters.values()):
         values = {
             parameter: getattr(cfg, parameter)
-            for parameter in element.parameter_fields if hasattr(cfg, parameter)
+            for parameter in element.parameter_targets() if hasattr(cfg, parameter)
         }
     else:
         values = _arguments(element.set_parameters, cfg)
     changed = element.set_parameters(**values)
     element.cfg = cfg
     return changed
-
-
-def _register_element(params: type, model: type, *, retunable: bool = True) -> None:
-    """Register one ordinary model through the common construction path."""
-    def construct(name: str, cfg: Any, buses: dict, all_params: Any) -> Any:
-        return _construct_element(model, name, cfg, buses, all_params)
-
-    register_component(params, construct, _retune_element if retunable else None)

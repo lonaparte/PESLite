@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from .elements import ELEMENT_TYPES, GROUND, Element, Port, resolve_endpoints
+from .elements import (ELEMENT_TYPES, GROUND, Element, Port, resolve_endpoints,
+                       retune_element)
 from ..components.passive import Bus, RLBranch
 from ..components.source import ACVoltageSource
 from ..components.adc import PortMeasurement
@@ -771,13 +772,9 @@ class System:
                 if (section, name) in done:
                     continue
                 done.add((section, name))
-                if section == "buses":
-                    network_changed |= self.buses[name].set_parameters(
-                        c=p.buses[name].c, r_d=p.buses[name].r_d,
-                    )
-                elif section == "branches":
-                    network_changed |= self.branches[name].set_parameters(
-                        l=p.branches[name].l, r=p.branches[name].r,
+                if section in ("buses", "branches"):
+                    network_changed |= retune_element(
+                        getattr(self, section)[name], getattr(p, section)[name],
                     )
                 elif section == "sources":
                     network_changed |= set_source_parameters(

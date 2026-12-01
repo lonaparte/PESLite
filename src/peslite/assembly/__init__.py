@@ -6,29 +6,11 @@
 one model.
 """
 
-from . import elements as _elements
 from .syntax import (BaseValues, ConfigError, ControlParams, Params, UnitParams,
-                     CableParams, CapacitorParams, ONNXParams, ParallelRLCParams,
-                     ResistorParams, SeriesRLCParams, VoltageSourceParams,
                      dump, dumps, from_dict, load, register_unit_type,
                      read_initial, to_dict, SimulationFileError,
                      parse_simulation_text, read_simulation_file,
                      register_simulation_reader)
-from ..components.cable import CABLE_MODELS
-from ..components.onnx import ONNXModel
-from ..components.passive import Capacitor, ParallelRLC, Resistor, SeriesRLC
-from ..components.source import DCVoltageSource
-
-for _params, _model in (
-    (SeriesRLCParams, SeriesRLC),
-    (CapacitorParams, Capacitor),
-    (ResistorParams, Resistor),
-    (ParallelRLCParams, ParallelRLC),
-    (VoltageSourceParams, DCVoltageSource),
-):
-    _elements._register_element(_params, _model)
-_elements._register_element(ONNXParams, ONNXModel, retunable=False)
-_elements.register_component(CableParams, CABLE_MODELS, selector="model")
 
 from .events import (EVENT_TYPES, Event, Scenario, SourceScenario,
                      register_event_type)

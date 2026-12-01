@@ -9,7 +9,8 @@ import numpy as np
 from peslite.addons.functions.online_analysis import small_signal, small_signal_report
 from peslite.solver.commutation import Commutation
 from peslite.assembly.cpp import _CppGenerator
-from peslite.assembly.syntax import OutputParams, PWMParams, SolverParams
+from peslite.assembly.syntax import OutputParams, SolverParams
+from peslite.components.pwm import PWM
 from peslite.components.pwm import (CarrierComparison, PhaseShiftModulator,
                                     SynchronousCarrier, carrier)
 from peslite.control.controller import ControlGraph
@@ -123,7 +124,7 @@ def test_shared_execution_defaults_are_selected_by_their_owners():
 
 
 def test_shared_pwm_and_linearization_defaults_are_explicit_parameters():
-    pwm = {item.name: item.default for item in fields(PWMParams)}
+    pwm = {item.name: item.default for item in fields(PWM.Params)}
 
     assert pwm["carrier_phase"] == DEFAULT_PWM_CARRIER_PHASE
     assert pwm["alignment"] == DEFAULT_PWM_ALIGNMENT

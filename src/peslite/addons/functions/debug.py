@@ -452,7 +452,7 @@ def _replace_units(units: Mapping[str, Any], overlays: Mapping[str, ControlGraph
             changes.update(_replace_units(children, overlays, path))
         if changes:
             updated = replace(unit, **changes)
-            for attribute in ("base", "derived_defaults", "events"):
+            for attribute in ("base", "events"):
                 object.__setattr__(updated, attribute, getattr(unit, attribute))
             result[name] = updated
         else:

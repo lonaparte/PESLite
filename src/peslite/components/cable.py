@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import math
+from dataclasses import field
 from typing import Any, ClassVar
 
-from ..assembly.elements import Element
+from ..assembly.elements import Element, register_component
 from ..solver import Bag, Empty, Port, StoragePort
 from ..solver.history import AcceptedSignal, DelayedSignal, DelayHistory
 from ..solver.model import ConfigError, record_type
 
-__all__ = ["BergeronCableModel", "LumpedCableModel"]
+__all__ = ["CableModel", "BergeronCableModel", "LumpedCableModel"]
 
 
 def _state_record(sections: int) -> type[Bag]:
@@ -20,8 +21,20 @@ def _state_record(sections: int) -> type[Bag]:
     return record_type(f"_LumpedCableState{sections}", names)
 
 
-class _CableModel(Element):
+class CableModel(Element):
     """Common two-port boundary of every cable formulation."""
+
+    class Params:
+        type: str = field(default="cable", metadata={"structural": True})
+        bus1: str = field(metadata={"connection": True, "runtime": False})
+        bus2: str = field(metadata={"connection": True, "runtime": False})
+        length_km: float = field(metadata={"exclusive_minimum": 0.0})
+        r_per_km: float = field(metadata={"minimum": 0.0})
+        l_per_km: float = field(metadata={"exclusive_minimum": 0.0})
+        c_per_km: float = field(metadata={"exclusive_minimum": 0.0})
+        g_per_km: float = field(default=0.0, metadata={"minimum": 0.0})
+        model: str = field(default="bergeron", metadata={"structural": True})
+        sections: int = field(default=4, metadata={"structural": True, "minimum": 1})
 
     Output = record_type("CableOutput", ("i1", "i2"))
     configuration_fields: ClassVar[tuple[str, ...]] = ()
@@ -46,7 +59,7 @@ class _CableModel(Element):
         self.ports = (self.port1, self.port2)
 
     @classmethod
-    def from_config(cls, name: str, cfg: Any, _buses: dict, params: Any) -> "_CableModel":
+    def from_config(cls, name: str, cfg: Any, _buses: dict, params: Any) -> "CableModel":
         """Construct and connect one selected cable model."""
         for field in cls.zero_fields:
             if getattr(cfg, field) != 0.0:
@@ -80,7 +93,7 @@ class _CableModel(Element):
         return bool(changed)
 
 
-class LumpedCableModel(_CableModel):
+class LumpedCableModel(CableModel):
     """Segmented two-port R-L/G-C cable; both currents are positive into the cable."""
 
     configuration_fields = (
@@ -165,7 +178,7 @@ class LumpedCableModel(_CableModel):
         nb.losses(self)
 
 
-class BergeronCableModel(_CableModel):
+class BergeronCableModel(CableModel):
     """PSCAD-style Bergeron line: distributed LC delay with lumped series resistance."""
 
     configuration_fields = ("length_km", "r_per_km", "l_per_km", "c_per_km")
@@ -290,3 +303,5 @@ CABLE_MODELS = {
     "bergeron": BergeronCableModel,
     "lumped": LumpedCableModel,
 }
+
+register_component(CableModel.Params, CABLE_MODELS, selector="model")
