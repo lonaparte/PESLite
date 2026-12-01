@@ -1,11 +1,13 @@
 """The refactored power-circuit and converter-hardware components."""
 
 from dataclasses import fields
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import peslite
+import peslite.components.onnx as onnx_component
 from conftest import EXAMPLES
 from peslite.components import (
     ADC,
@@ -77,10 +79,44 @@ def test_builtin_element_configuration_uses_the_shared_assembly_boundary():
     assert cable.default is None
     assert cable.selector == "model"
     assert set(cable.models) == {"bergeron", "lumped"}
-    assert all(model.constructor.__module__ == "peslite.components.cable"
+    assert {model.constructor.__self__ for model in cable.models.values()} == {
+        BergeronCableModel, LumpedCableModel,
+    }
+    assert all(model.constructor.__func__ is Element.from_config.__func__
                for model in cable.models.values())
     assert all("Params" not in model.__dict__
                for model in (BergeronCableModel, LumpedCableModel))
+
+
+def test_onnx_uses_the_general_element_assembly_boundary(monkeypatch):
+    class Runtime:
+        external = (SimpleNamespace(dtype=np.dtype(float), size=1),)
+        public = (SimpleNamespace(dtype=np.dtype(float), size=1),)
+
+        def __init__(self, _cfg):
+            pass
+
+        @staticmethod
+        def run(inputs, _hidden=()):
+            return [2.0 * inputs[0]], []
+
+    monkeypatch.setattr(onnx_component, "_ONNXInference", Runtime)
+    cfg = ONNXModel.Params(
+        model="unused.onnx",
+        inputs={"input": ["plant.signal"]},
+        outputs={"output": ["estimate"]},
+    )
+    element = ELEMENT_TYPES["onnx"]("estimator", cfg, {}, None)
+    ((target, port), source), = element.connections().items()
+
+    assert type(element) is ONNXModel
+    assert target is element.model
+    assert port == "input_0"
+    assert source == "plant.signal"
+
+    element.model.input.input_0 = 1.5
+    element.model.set_outputs(0.0)
+    assert element.signals() == {"estimator.estimate": 3.0}
 
 
 def test_passive_elements_share_the_general_element_boundary():

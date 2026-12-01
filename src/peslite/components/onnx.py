@@ -262,7 +262,7 @@ class ONNXModel(Element):
                 (tensor for tensor in runtime.public for _ in range(tensor.size)),
             )
         }
-        self._sources = dict(zip(input_names, source_paths))
+        self.signal_fields = {name: name for name in output_names}
 
         if cfg.period is None:
             self.model = BlackBoxSubsystem(
@@ -272,45 +272,36 @@ class ONNXModel(Element):
                 cpp_export=False,
                 observer=True,
             )
-            return
+        else:
+            hidden_initial = [value for state in cfg.state.values() for value in state.initial]
+            held_initial = list(output_initial.values())
+            hidden_size = len(hidden_initial)
+            state = {
+                **{f"state_{index}": value for index, value in enumerate(hidden_initial)},
+                **{f"output_{index}": value for index, value in enumerate(held_initial)},
+            }
 
-        hidden_initial = [value for state in cfg.state.values() for value in state.initial]
-        held_initial = list(output_initial.values())
-        hidden_size = len(hidden_initial)
-        state = {
-            **{f"state_{index}": value for index, value in enumerate(hidden_initial)},
-            **{f"output_{index}": value for index, value in enumerate(held_initial)},
-        }
+            def output(_t, values, _inputs):
+                return values[hidden_size:]
 
-        def output(_t, values, _inputs):
-            return values[hidden_size:]
+            def update(_t, values, inputs):
+                public, hidden = runtime.run(inputs, values[:hidden_size])
+                return (*hidden, *public)
 
-        def update(_t, values, inputs):
-            public, hidden = runtime.run(inputs, values[:hidden_size])
-            return (*hidden, *public)
+            self.model = BlackBoxSubsystem(
+                output,
+                inputs=input_initial,
+                outputs=output_initial,
+                state=state,
+                update=update,
+                period=cfg.period,
+                offset=cfg.offset,
+                feedthrough=(),
+                cpp_export=False,
+                observer=True,
+            )
 
-        self.model = BlackBoxSubsystem(
-            output,
-            inputs=input_initial,
-            outputs=output_initial,
-            state=state,
-            update=update,
-            period=cfg.period,
-            offset=cfg.offset,
-            feedthrough=(),
-            cpp_export=False,
-            observer=True,
-        )
-
-    @classmethod
-    def from_config(cls, name: str, cfg: Any, _buses: dict, _params: Any) -> "ONNXModel":
-        return cls(name, cfg)
-
-    def connections(self) -> dict:
-        return {(self.model, name): source for name, source in self._sources.items()}
-
-    def signals(self) -> dict[str, Any]:
-        return {
-            f"{self.name}.{name}": getattr(self.model.output, name)
-            for name in self.model.output_names
+        self.assembled_connections = {
+            (self.model, port): source
+            for port, source in zip(input_names, source_paths)
         }

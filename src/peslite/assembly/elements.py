@@ -181,9 +181,9 @@ class Element:
         """Expose the ordinary one-model element under its configured name."""
         return {self.name: self.model}
 
-    @staticmethod
-    def connections() -> dict:
-        return {}
+    def connections(self) -> dict:
+        """Return signal connections declared while this element was constructed."""
+        return getattr(self, "assembled_connections", {})
 
     def port_bindings(self) -> tuple[tuple[str, Port], ...]:
         return getattr(self, "assembled_port_bindings", ())
@@ -462,12 +462,16 @@ class ComponentDefinition:
         return self.model(cfg).constructor(name, cfg, buses, params)
 
     def retune(self, element: Any, cfg: Any) -> bool:
-        if self.default is not None and self.default.retuner is not None:
-            return self.default.retuner(element, cfg)
-        return element.retune(cfg)
+        model = self.model(cfg)
+        if model.retuner is not None:
+            return model.retuner(element, cfg)
+        retune = getattr(element, "retune", None)
+        if callable(retune):
+            return retune(cfg)
+        raise ConfigError(f"component type {self.type!r} does not support parameter updates")
 
     def supports_retune(self, element: Any) -> bool:
-        return ((self.default is not None and self.default.retuner is not None)
+        return (self.model(element.cfg).retuner is not None
                 or callable(getattr(element, "retune", None)))
 
 
@@ -491,6 +495,9 @@ def _component_model(name: str, model: Any,
     if isinstance(model, ComponentModel):
         return model
     if isinstance(model, type):
+        if retuner is None and (model.parameter_targets()
+                                or model.set_parameters is not Element.set_parameters):
+            retuner = retune_element
         model = getattr(model, "from_config", None)
         if not callable(model):
             raise TypeError(f"component type {name!r}: model class needs from_config()")
@@ -517,10 +524,6 @@ def _register_component(name: str, params: type,
         for model_name in models:
             if not isinstance(model_name, str) or not model_name:
                 raise TypeError(f"component type {name!r}: model names must be nonempty strings")
-        if any(model.retuner is not None for model in models.values()):
-            raise TypeError(
-                f"component type {name!r}: selectable models update through their instance"
-            )
         if selector not in params.__dataclass_fields__:
             raise TypeError(f"component type {name!r}: unknown model selector {selector!r}")
         selected = params.__dataclass_fields__[selector].default
@@ -564,10 +567,7 @@ def _register_element_class(cls: type) -> None:
         )
         register_component(params, constructor)
         return
-    retuner = (retune_element if (cls.parameter_targets()
-                                  or cls.set_parameters is not Element.set_parameters)
-               else None)
-    register_component(params, cls, retuner)
+    register_component(params, cls)
 
 
 def register_topology(cls: type) -> type:
@@ -681,6 +681,8 @@ def _construct_element(model: type, name: str, cfg: Any, buses: dict, params: An
         "p": params,
         "breakable": breakable,
     }
+    if (base := getattr(params, "base", None)) is not None:
+        context["base"] = base
     if endpoints:
         context["phases"] = next(iter(endpoints.values())).phases
     element = model(**_arguments(

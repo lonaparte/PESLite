@@ -23,7 +23,7 @@ def test_cable_model_has_two_inward_ports_and_closes_its_power_balance():
         g_per_km=2.0e-7,
         c_per_km=0.3e-6,
         sections=2,
-        voltage0=0j,
+        base=SimpleNamespace(v_phase_peak=0j),
     )
     cable.port1.voltage = 8000.0 + 200.0j
     cable.port2.voltage = 7600.0 - 100.0j
@@ -90,7 +90,11 @@ def test_cable_defaults_to_bergeron_and_rejects_unsupported_shunt_loss():
     assert CableModel.Params(**values).model == "bergeron"
     with pytest.raises(ConfigError, match="requires g_per_km=0"):
         ELEMENT_TYPES["cable"](
-            "line", CableModel.Params(**values, g_per_km=1.0e-8), {},
+            "line", CableModel.Params(**values, g_per_km=1.0e-8),
+            {
+                "left": SimpleNamespace(phases=3, electrical_domain="ac"),
+                "right": SimpleNamespace(phases=3, electrical_domain="ac"),
+            },
             SimpleNamespace(base=SimpleNamespace(v_phase_peak=1.0)),
         )
     with pytest.raises(ConfigError, match="cable.model: unknown model 'unknown'"):

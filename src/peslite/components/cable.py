@@ -37,9 +37,6 @@ class CableModel(Element):
         sections: int = field(default=4, metadata={"structural": True, "minimum": 1})
 
     Output = record_type("CableOutput", ("i1", "i2"))
-    configuration_fields: ClassVar[tuple[str, ...]] = ()
-    retunable_fields: ClassVar[tuple[str, ...]] = ()
-    zero_fields: ClassVar[tuple[str, ...]] = ()
     outputs_need_inputs: ClassVar[bool] = False
     domain_transparent = True
     signal_fields = {"i1": "i1", "i2": "i2"}
@@ -58,59 +55,19 @@ class CableModel(Element):
         )
         self.ports = (self.port1, self.port2)
 
-    @classmethod
-    def from_config(cls, name: str, cfg: Any, _buses: dict, params: Any) -> "CableModel":
-        """Construct and connect one selected cable model."""
-        for field in cls.zero_fields:
-            if getattr(cfg, field) != 0.0:
-                raise ConfigError(
-                    f"model={cfg.model!r} requires {field}=0 because that branch "
-                    "is not represented by the selected cable model"
-                )
-        values = {field: getattr(cfg, field) for field in cls.configuration_fields}
-        cable = cls(**values, voltage0=complex(params.base.v_phase_peak))
-        cable.name, cable.cfg, cable.model = name, cfg, cable
-        cable.assembled_port_bindings = ((cfg.bus1, cable.port1), (cfg.bus2, cable.port2))
-        return cable
-
-    def retune(self, cfg: Any) -> bool:
-        """Update coefficients without reselecting or rebuilding the cable model."""
-        changed = tuple(
-            field for field in self.configuration_fields
-            if getattr(self.cfg, field) != getattr(cfg, field)
-        )
-        fixed = tuple(field for field in changed if field not in self.retunable_fields)
-        if fixed:
-            raise ConfigError(
-                f"{type(self).__name__} parameters {', '.join(fixed)} "
-                "cannot change during a run"
-            )
-        if changed:
-            self.set_parameters(**{
-                field: getattr(cfg, field) for field in self.retunable_fields
-            })
-        self.cfg = cfg
-        return bool(changed)
-
 
 class LumpedCableModel(CableModel):
     """Segmented two-port R-L/G-C cable; both currents are positive into the cable."""
 
-    configuration_fields = (
-        "length_km", "r_per_km", "l_per_km", "g_per_km", "c_per_km", "sections",
-    )
-    retunable_fields = (
-        "length_km", "r_per_km", "l_per_km", "g_per_km", "c_per_km",
-    )
-
     def __init__(self, *, length_km: float, r_per_km: float, l_per_km: float,
                  g_per_km: float, c_per_km: float, sections: int,
-                 voltage0: complex) -> None:
+                 base: Any) -> None:
         self.sections = sections
         state_type = _state_record(sections)
         self.state_names = state_type.__slots__
         self.state_dimensions = dict.fromkeys(self.state_names, 2)
         initial = {name: 0j for name in self.state_names}
+        voltage0 = complex(base.v_phase_peak)
         initial.update({f"uC{k}": complex(voltage0) for k in range(1, sections + 1)})
         self.state = state_type(**initial)
         super().__init__(self.Output(i1=0j, i2=0j), voltage0)
@@ -123,8 +80,18 @@ class LumpedCableModel(CableModel):
         )
 
     def set_parameters(self, *, length_km: float, r_per_km: float, l_per_km: float,
-                       g_per_km: float, c_per_km: float) -> None:
+                       g_per_km: float, c_per_km: float) -> bool:
         """Set the segmented values and their stored-energy declarations."""
+        values = {
+            "length_km": length_km,
+            "r_per_km": r_per_km,
+            "l_per_km": l_per_km,
+            "g_per_km": g_per_km,
+            "c_per_km": c_per_km,
+        }
+        changed = any(getattr(self, name, None) != value for name, value in values.items())
+        for name, value in values.items():
+            setattr(self, name, value)
         cell = length_km / self.sections
         end = 0.5 * cell
         lengths = (end, *(cell for _ in range(self.sections - 1)), end)
@@ -144,6 +111,7 @@ class LumpedCableModel(CableModel):
             StoragePort(f"uC{k + 1}", self.shunt_c, 1.5, kind="capacitor")
             for k in range(self.sections)
         )
+        return changed
 
     def network(self, nb):
         """Declare the segmented R-L/G-C network."""
@@ -180,9 +148,6 @@ class LumpedCableModel(CableModel):
 
 class BergeronCableModel(CableModel):
     """PSCAD-style Bergeron line: distributed LC delay with lumped series resistance."""
-
-    configuration_fields = ("length_km", "r_per_km", "l_per_km", "c_per_km")
-    zero_fields = ("g_per_km",)
     Output = record_type(
         "BergeronCableOutput",
         ("i1", "i2", "i_mid", "wave_1_left", "wave_1_right",
@@ -192,8 +157,13 @@ class BergeronCableModel(CableModel):
     energy_states: ClassVar[tuple[str, ...]] = ()
 
     def __init__(self, *, length_km: float, r_per_km: float, l_per_km: float,
-                 c_per_km: float, voltage0: complex) -> None:
+                 c_per_km: float, g_per_km: float, base: Any) -> None:
+        if g_per_km != 0.0:
+            raise ConfigError(
+                "model='bergeron' requires g_per_km=0 because shunt loss is not represented"
+            )
         self.state = Empty()
+        voltage0 = complex(base.v_phase_peak)
         initial = complex(voltage0)
         super().__init__(self.Output(
             i1=0j, i2=0j, i_mid=0j,
