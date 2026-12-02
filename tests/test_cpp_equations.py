@@ -118,13 +118,13 @@ class _ConditionalRHS:
         return (np.where(x > 0.0, common + common / x, 0.0),)
 
 
-def test_generated_rhs_force_inlines_guarded_shared_expressions_only_on_request():
+def test_generated_rhs_caches_guarded_shared_expressions_without_closures():
     generator = _generator(Model({"component": _ConditionalRHS()}, {}))
-    ordinary = "\n".join(generator.body())
-    numerical = "\n".join(generator.body(inline_lambdas=True))
-    assert "[&]() -> double" in ordinary
-    assert "PESLITE_INLINE_LAMBDA" not in ordinary
-    assert "[&]() PESLITE_INLINE_LAMBDA -> double" in numerical
+    body = "\n".join(generator.body())
+    assert "_ready = false;" in body
+    assert "_ready ?" in body
+    assert "_ready = true" in body
+    assert "[&]() -> double" not in body
 
 
 @pytest.mark.parametrize("value", [-1.0, 0.0, 2.0])

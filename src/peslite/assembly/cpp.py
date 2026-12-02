@@ -72,8 +72,6 @@ _ZERO_COEFFICIENTS: ContextVar[dict | None] = ContextVar("peslite_cpp_zero_coeff
 _CONDITIONAL_DEPENDENCIES: ContextVar[tuple | None] = ContextVar(
     "peslite_cpp_conditional_dependencies", default=None)
 _SCALAR_TERMS: ContextVar[tuple | None] = ContextVar("peslite_cpp_scalar_terms", default=None)
-_INLINE_EXPRESSION_LAMBDAS: ContextVar[bool] = ContextVar(
-    "peslite_cpp_inline_expression_lambdas", default=False)
 _UNSET = object()
 # Keep generated expression nesting below the default depth accepted by common C++ compilers.
 _TERM_BRACKETS = 128
@@ -2912,9 +2910,7 @@ class _ModelGenerator:
 
     @staticmethod
     def _term_declarations(prefix, terms, lines):
-        """Place shared expressions in the narrowest scope that contains their uses."""
-        inline_lambda = (" PESLITE_INLINE_LAMBDA"
-                         if _INLINE_EXPRESSION_LAMBDAS.get() else "")
+        """Emit shared expressions with lazy values evaluated directly at their first use."""
         references = re.compile(rf"\b{prefix}\d+\b")
         guarded = re.compile(r"\?|&&|\|\||\b(?:if|for|while|switch)\s*\(")
         # name -> (scope evaluating the use, certain in that scope, held by another term)
@@ -2971,9 +2967,9 @@ class _ModelGenerator:
                 uses.setdefault(dependency, []).append((inside, certain, True))
             retained[name] = code, kind
 
-        members: dict[str | None, list[str]] = {}
-        for name in reversed(retained):
-            members.setdefault(scope[name], []).append(name)
+        ordered = tuple(reversed(retained))
+        eager_root = {name for name in eager if scope[name] is None}
+        cached = set(retained).difference(eager_root, inline)
         calls = re.compile(rf"\b({prefix}\d+)\(\)")
 
         def result(kind):
@@ -2983,42 +2979,27 @@ class _ModelGenerator:
 
         def written(match):
             name = match[1]
-            if name in eager:
+            if name in eager_root:
                 return name
-            if name not in inline:
-                return match[0]
-            code, kind = retained[name]
-            inner = "".join(f"{line} " for line in declare(name))
+            code, _kind = retained[name]
             code = bind(code)
-            return (f"([&](){inline_lambda} -> {result(kind)} {{ "
-                    f"{inner}return {code}; }}())"
-                    if inner else f"({code})")
+            if name in inline:
+                return f"({code})"
+            return (f"({name}_ready ? {name}_value : "
+                    f"({name}_value = {code}, {name}_ready = true, {name}_value))")
 
         def bind(code):
             return calls.sub(written, code)
 
-        def declare(owner):
-            declarations = []
-            for name in members.get(owner, ()):
-                if name in inline:
-                    continue
-                code, kind = retained[name]
-                if name in eager:
-                    declarations.append(f"const auto {name} = {bind(code)};")
-                    continue
-                scalar = result(kind)
-                returned = f"const {scalar}&" if kind.startswith("array:") else scalar
-                inner = "".join(f"{line} " for line in declare(name))
-                declarations.append(
-                    f"bool {name}_ready = false; {scalar} {name}_value{{}}; "
-                    f"const auto {name} = [&](){inline_lambda} -> {returned} {{ "
-                    f"if (!{name}_ready) {{ {inner}{name}_value = {bind(code)}; "
-                    f"{name}_ready = true; }} "
-                    f"return {name}_value; }};"
-                )
-            return declarations
-
-        return [*declare(None), *(bind(line) for line in lines)]
+        declarations = [
+            f"bool {name}_ready = false; {result(retained[name][1])} {name}_value{{}};"
+            for name in ordered if name in cached
+        ]
+        declarations.extend(
+            f"const auto {name} = {bind(retained[name][0])};"
+            for name in ordered if name in eager_root
+        )
+        return [*declarations, *(bind(line) for line in lines)]
 
     def trace_outputs(self, method: Any,
                       attributes: dict[str, _Expression] | None = None) -> list[str]:
@@ -5363,46 +5344,41 @@ class _ModelGenerator:
 
     def body(self, derivatives: bool = True, *,
              direct_guards: dict[int, str] | None = None, all_outputs: bool = False,
-             after_rhs: Callable[[], list[str]] | None = None,
-             inline_lambdas: bool = False) -> list[str]:
+             after_rhs: Callable[[], list[str]] | None = None) -> list[str]:
         """Emit shared equations, optionally collecting prerequisites for direct-only paths."""
-        token = _INLINE_EXPRESSION_LAMBDAS.set(inline_lambdas)
-        try:
-            lines = []
-            for operation, rhs_required in zip(self.model._plan, self.model._plan_rhs):
-                if derivatives and not rhs_required and not all_outputs:
-                    continue
-                lines.extend(self._operation(operation, direct_guards=direct_guards))
-            assignments = []
-            with self._shared_terms() as (prefix, terms):
-                for sub, entries in (self.model._rhs_layout if derivatives else ()):
-                    expressions = self._rhs(sub)
-                    if len(expressions) != len(entries):
-                        raise RuntimeError(
-                            f"C++ export: {self.subsystem_name[id(sub)]} emitted "
-                            f"{len(expressions)} derivatives for {len(entries)} states"
-                        )
-                    for expression, (index, is_complex) in zip(expressions, entries):
-                        if is_complex:
-                            temp = f"d_{self.prefix[id(sub)]}_{index}"
-                            assignments += [f"const Complex {temp} = {expression};",
-                                            f"dy[{index}] = std::real({temp});",
-                                            f"dy[{index + 1}] = std::imag({temp});"]
-                        else:
-                            assignments.append(f"dy[{index}] = {expression};")
-                if after_rhs is not None:
-                    assignments.extend(after_rhs())
-            lines.extend(self._term_declarations(prefix, terms, assignments))
-            persistent_fields = None
-            if direct_guards is not None:
-                # A proven DAG needs no warm-start memory. Keep seeds only for actual feedback.
-                persistent_fields = {(id(record), name) for loop in self.model.algebraic_loops
-                                     if id(loop) not in direct_guards
-                                     for record, name in self._algebraic_seeds(loop)}
-                persistent_fields.intersection_update(self._algebraic_fields)
-            return self.declarations(persistent_fields) + lines
-        finally:
-            _INLINE_EXPRESSION_LAMBDAS.reset(token)
+        lines = []
+        for operation, rhs_required in zip(self.model._plan, self.model._plan_rhs):
+            if derivatives and not rhs_required and not all_outputs:
+                continue
+            lines.extend(self._operation(operation, direct_guards=direct_guards))
+        assignments = []
+        with self._shared_terms() as (prefix, terms):
+            for sub, entries in (self.model._rhs_layout if derivatives else ()):
+                expressions = self._rhs(sub)
+                if len(expressions) != len(entries):
+                    raise RuntimeError(
+                        f"C++ export: {self.subsystem_name[id(sub)]} emitted "
+                        f"{len(expressions)} derivatives for {len(entries)} states"
+                    )
+                for expression, (index, is_complex) in zip(expressions, entries):
+                    if is_complex:
+                        temp = f"d_{self.prefix[id(sub)]}_{index}"
+                        assignments += [f"const Complex {temp} = {expression};",
+                                        f"dy[{index}] = std::real({temp});",
+                                        f"dy[{index + 1}] = std::imag({temp});"]
+                    else:
+                        assignments.append(f"dy[{index}] = {expression};")
+            if after_rhs is not None:
+                assignments.extend(after_rhs())
+        lines.extend(self._term_declarations(prefix, terms, assignments))
+        persistent_fields = None
+        if direct_guards is not None:
+            # A proven DAG needs no warm-start memory. Keep seeds only for actual feedback.
+            persistent_fields = {(id(record), name) for loop in self.model.algebraic_loops
+                                 if id(loop) not in direct_guards
+                                 for record, name in self._algebraic_seeds(loop)}
+            persistent_fields.intersection_update(self._algebraic_fields)
+        return self.declarations(persistent_fields) + lines
 
     def runtime_network_methods(self) -> list[str]:
         """Render one data-driven evaluator shared by every compiled structural mode."""
@@ -9126,14 +9102,12 @@ class _CppGenerator:
         for generator in generators.values():
             member_lines.extend(generator.reference_members())
         direct_guards = {}
-        rhs = "\n        ".join(model.body(
-            direct_guards=direct_guards, inline_lambdas=True,
-        ))
+        rhs = "\n        ".join(model.body(direct_guards=direct_guards))
         fallback_method = ""
         if direct_guards:
             # Dispatch before declaring equation locals: capturing them in a per-loop fallback
             # forces stack stores even when the direct path never needs an iterative solve.
-            fallback_rhs = "\n        ".join(model.body(inline_lambdas=True))
+            fallback_rhs = "\n        ".join(model.body())
             fallback_method = ("    PESLITE_NOINLINE void evaluate_feedback(double t, "
                                "const State& y, State& dy) {\n        "
                                + fallback_rhs + "\n    }\n")
