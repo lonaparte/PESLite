@@ -14,7 +14,7 @@ from numpy.typing import NDArray
 
 from ..control.blocks import A120, phases
 from ..solver.energy import Port, StoragePort
-from ..solver.model import (Bag, ConfigError, Empty, LocatedZero, OutputMethod, _real,
+from ..solver.model import (ConfigError, Empty, LocatedZero, OutputMethod, _real,
                             _record_fields, record_type)
 from ..solver.timing import TIME_EPS, PeriodicClock
 from ..assembly.elements import Element, register_topology, topology_type
@@ -25,29 +25,6 @@ __all__ = ["ThreePhaseBridge", "SwitchingModel", "PWMAveragingModel", "Averaging
            "BridgeModel",
            "HalfBridge", "FullBridge", "HalfBridgeDiodeConduction",
            "make_topology", "make_bridge"]
-
-class _BridgeInput(Bag):
-    __slots__ = ("q", "u_dc", "i_c")
-
-
-class _BridgeOutput(Bag):
-    __slots__ = ("u_c", "i_dc")
-
-
-class _HalfBridgeInput(Bag):
-    __slots__ = (
-        "q", "upper_current_ratio", "lower_current_ratio",
-        "u_dc", "u_lower", "i_c", "loss_factor",
-    )
-
-
-class _HalfBridgeOutput(Bag):
-    __slots__ = ("u_c", "i_dc", "i_lower")
-
-
-class _BridgeCapacitorState(Bag):
-    __slots__ = ("u_C",)
-
 
 class _SwitchingTransition(NamedTuple):
     time_s: float
@@ -87,6 +64,8 @@ class _BridgeTopology:
     """Common physical conversion-ratio range of an affine bridge switching law."""
 
     __slots__ = ()
+    input_type = record_type("BridgeInput", ("q", "u_dc", "i_c"))
+    output_type = record_type("BridgeOutput", ("u_c", "i_dc"))
 
     @classmethod
     def from_config(cls, cfg: Any):
@@ -188,6 +167,8 @@ class BridgeModel(Element):
             return topology_type(self.type).neutral_duty
 
     state_prefix = "bridge"
+    description = "ideal averaging, continuous control"
+    capacitor_state_type = record_type("BridgeCapacitorState", ("u_C",))
 
     state_names: ClassVar[tuple[str, ...]] = ()
     storage: ClassVar[tuple[StoragePort, ...]] = ()
@@ -210,9 +191,8 @@ class BridgeModel(Element):
         self.topology = topology if topology is not None else ThreePhaseBridge()
         self.state = Empty()
         zero = self.topology.zero
-        self.input = getattr(self.topology, "input_type", _BridgeInput)(
-            q=zero, u_dc=0.0, i_c=zero)
-        self.output = getattr(self.topology, "output_type", _BridgeOutput)(u_c=zero, i_dc=0.0)
+        self.input = self.topology.input_type(q=zero, u_dc=0.0, i_c=zero)
+        self.output = self.topology.output_type(u_c=zero, i_dc=0.0)
         self.output_stages = getattr(self.topology, "output_stages", type(self).output_stages)
         self.dc_port = Port(
             self, "dc", voltage=0.0, current=0.0,
@@ -228,6 +208,7 @@ class BridgeModel(Element):
         self.modulator = None
         self.state_owner = self
         self._netlist_devices = None
+        self._conduction = None
         self.continuous = True
         self.enabled = False
         self._current_transfer = False
@@ -253,7 +234,7 @@ class BridgeModel(Element):
                 )
             self._switching_poles = switching
             self._leg_gates = _LegGates(self)
-            self.state = _BridgeCapacitorState(u_C=self.topology.zero)
+            self.state = self.capacitor_state_type(u_C=self.topology.zero)
             self.state_names = ("u_C",)
             self.storage = (
                 StoragePort("u_C", self.parallel_capacitance, self.topology.power_scale),
@@ -390,7 +371,7 @@ class BridgeModel(Element):
             high, low = nb.internal(), nb.internal()
             nb.add(nl.Transformer(high, low, dc, None, ((1.0,),)))
             devices = (*leg(ac, high, low, 0), *leg(None, high, low, 1))
-            if getattr(self, "_current", None) is not None:
+            if self._conduction is not None:
                 nb.commutation(self, after=self._mirror_netlist_conduction, diodes=devices)
         else:
             high = nb.internal()
@@ -537,16 +518,16 @@ class BridgeModel(Element):
         return []
 
     def describe(self) -> str:
-        return getattr(self, "description", "ideal averaging, continuous control")
+        return self.description
 
     def get_state(self) -> dict[str, Any]:
-        current = getattr(self, "_current", None)
-        return ({} if current is None else
-                {"direction": _real(current.sign), "i_ref": _real(current.residual)})
+        return ({} if self._conduction is None else {
+            "direction": _real(self._conduction.sign),
+            "i_ref": _real(self._conduction.residual),
+        })
 
     def set_state(self, values: Mapping[str, Any]) -> None:
-        current = getattr(self, "_current", None)
-        if current is None:
+        if self._conduction is None:
             if values:
                 raise KeyError(f"unclocked model has no states, got {sorted(values)}")
             return
@@ -557,39 +538,33 @@ class BridgeModel(Element):
             direction = float(values["direction"])
             if direction not in (-1.0, 0.0, 1.0):
                 raise ValueError(f"diode bridge direction must be -1, 0 or 1, got {direction}")
-            current.sign = direction
+            self._conduction.sign = direction
         if "i_ref" in values:
-            current.residual = float(values["i_ref"])
+            self._conduction.residual = float(values["i_ref"])
         if self._netlist_devices is not None:
             netlist, devices = self._netlist_devices
-            sign, residual = current.sign, current.residual
-            states = (sign < 0.0, sign > 0.0, sign > 0.0, sign < 0.0)
-            currents = (-residual, residual, residual, -residual)
+            states, currents = self.topology.restore_conduction(
+                self._conduction.sign, self._conduction.residual,
+            )
             for device, conducting, value in zip(devices, states, currents):
                 netlist.set_conducting(device, conducting, value if conducting else 0.0)
 
     def equation_state_bindings(self) -> dict[str, tuple[Any, str]]:
         """Mutable rectifier memory retained by generated backends when present."""
-        current = getattr(self, "_current", None)
-        if current is None:
+        if self._conduction is None:
             return super().equation_state_bindings()
         return {
-            "direction": (current, "sign"),
-            "i_ref": (current, "residual"),
+            "direction": (self._conduction, "sign"),
+            "i_ref": (self._conduction, "residual"),
             "commutations": (self, "commutations"),
         }
 
     def _mirror_netlist_conduction(self, t: float, before: Mapping[str, Any]) -> None:
         """Mirror the rectifier diodes into its public discrete state."""
-        netlist, devices = self._netlist_devices
-        (c1, r1), (c2, r2), (c3, _), (c4, _) = (
-            netlist.conduction(device) for device in devices
-        )
-        positive, negative = c2 and c3, c1 and c4
-        sign = 1.0 if positive and not negative else -1.0 if negative and not positive else 0.0
-        if sign != self._current.sign:
+        sign, residual = self.topology.read_conduction(*self._netlist_devices)
+        if sign != self._conduction.sign:
             self.commutations += 1
-        self._current.locate(r2 if sign > 0.0 else -r1 if sign < 0.0 else 0.0, sign)
+        self._conduction.locate(residual, sign)
 
 
 class _SampledModel(PWM, BridgeModel):
@@ -768,8 +743,11 @@ class HalfBridge(_BridgeTopology):
     diode-assisted and fully controlled legs.
     """
 
-    input_type = _HalfBridgeInput
-    output_type = _HalfBridgeOutput
+    input_type = record_type("HalfBridgeInput", (
+        "q", "upper_current_ratio", "lower_current_ratio",
+        "u_dc", "u_lower", "i_c", "loss_factor",
+    ))
+    output_type = record_type("HalfBridgeOutput", ("u_c", "i_dc", "i_lower"))
     output_stages: ClassVar[tuple[OutputMethod, ...]] = (
         OutputMethod(
             "set_dc_current", inputs=("q", "i_c"), outputs=("i_dc", "i_lower")
@@ -869,25 +847,6 @@ class HalfBridge(_BridgeTopology):
             feedforward = voltage / supply if supply > 0.0 else 0.0
         return current, voltage, supply, feedforward
 
-class _DiodeConductionResult(NamedTuple):
-    controlled: Any
-    diode: Any
-    total: Any
-    resistance_factor: Any
-    derivative: Any
-    in_dcm: Any
-    upper_current_ratio: Any
-    lower_current_ratio: Any
-
-
-class _ConductionInput(Bag):
-    __slots__ = ("current", "q", "upper", "lower", "reference")
-
-
-class _ConductionOutput(Bag):
-    __slots__ = (*_DiodeConductionResult._fields, "maximum_step")
-
-
 class _AveragedHalfBridgeFilter(RLBranch):
     """Filter current state driven by a unilateral half bridge's averaged conduction law."""
 
@@ -937,9 +896,25 @@ class HalfBridgeDiodeConduction:
     state_names: ClassVar[tuple[str, ...]] = ()
     outputs_need_inputs: ClassVar[bool] = True
     observer: ClassVar[bool] = True
+    Input = record_type(
+        "HalfBridgeDiodeConductionInput", ("current", "q", "upper", "lower", "reference")
+    )
+
+    class Result(NamedTuple):
+        controlled: Any
+        diode: Any
+        total: Any
+        resistance_factor: Any
+        derivative: Any
+        in_dcm: Any
+        upper_current_ratio: Any
+        lower_current_ratio: Any
+
+    Output = record_type(
+        "HalfBridgeDiodeConductionOutput", (*Result._fields, "maximum_step")
+    )
     output_stages: ClassVar[tuple[OutputMethod, ...]] = (
-        OutputMethod("set_outputs", inputs=_ConductionInput.__slots__,
-                     outputs=_ConductionOutput.__slots__),
+        OutputMethod("set_outputs", inputs=Input.__slots__, outputs=Output.__slots__),
     )
 
     def __init__(self, switching_period: float, inductance: float, resistance: float,
@@ -951,12 +926,13 @@ class HalfBridgeDiodeConduction:
         if not isinstance(self.topology, HalfBridge) or not self.topology.unilateral:
             raise TypeError("diode conduction requires a unilateral half-bridge topology")
         self.state = Empty()
-        self.input = _ConductionInput()
-        self.output = _ConductionOutput(total=1.0, resistance_factor=1.0, in_dcm=False,
-                                  maximum_step=math.inf)
+        self.input = self.Input()
+        self.output = self.Output(
+            total=1.0, resistance_factor=1.0, in_dcm=False, maximum_step=math.inf,
+        )
 
     def equations(self, current: Any, q: Any, upper: Any, lower: Any,
-                  reference: Any) -> _DiodeConductionResult:
+                  reference: Any) -> Result:
         """Evaluate conduction between explicit upper, lower and midpoint-reference rails."""
         current = max(0.0, current)
         reverse = self.topology.reverse_port
@@ -988,7 +964,7 @@ class HalfBridgeDiodeConduction:
         upper_current_ratio = diode if reverse else controlled
         lower_current_ratio = controlled if reverse else diode
         derivative = max(0.0, dcm_derivative) if current == 0.0 else dcm_derivative
-        return _DiodeConductionResult(
+        return self.Result(
             controlled, diode, total, resistance_factor, derivative, in_dcm,
             upper_current_ratio, lower_current_ratio,
         )
@@ -1076,13 +1052,32 @@ class FullBridge(_BridgeTopology):
         feedforward = 0.5 * (1.0 + voltage / supply) if supply > 0.0 else 0.5
         return current, voltage, supply, feedforward
 
+    @staticmethod
+    def restore_conduction(sign: float, residual: float):
+        """Return diode states and currents represented by one rectifier direction."""
+        return (
+            (sign < 0.0, sign > 0.0, sign > 0.0, sign < 0.0),
+            (-residual, residual, residual, -residual),
+        )
+
+    @staticmethod
+    def read_conduction(netlist, devices):
+        """Return the rectifier direction and located current from its four diodes."""
+        (c1, r1), (c2, r2), (c3, _), (c4, _) = (
+            netlist.conduction(device) for device in devices
+        )
+        positive, negative = c2 and c3, c1 and c4
+        sign = 1.0 if positive and not negative else -1.0 if negative and not positive else 0.0
+        residual = r2 if sign > 0.0 else -r1 if sign < 0.0 else 0.0
+        return sign, residual
+
     def initialize_model(self, model, parallel_capacitance: float) -> None:
         """Bind the configured full bridge's device equations to its execution model."""
         if self.controlled or parallel_capacitance > 0.0:
             return
         model.enabled = True
         model.dirac = False
-        model._current = LocatedZero()  # sign: the conducting direction, 0 while blocked
+        model._conduction = LocatedZero()  # sign: conducting direction, 0 while blocked
         model.commutations = 0
         model.description = (
             "diode full-bridge rectifier, exact commutation with discontinuous conduction"
