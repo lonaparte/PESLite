@@ -44,7 +44,8 @@ def _rectifier(v2, capacitance=0.0):
 def _tree(link, v2, t_end, capacitance=0.0, dt=20e-9):
     return {"base": {"s_base": 5000.0, "v_ll_rms": 400.0, "f0": 50.0},
             "units": {"charger": {"type": "wpt", "primary": _primary(),
-                                  "secondary": _rectifier(v2, capacitance), "link": link}},
+                                  "secondary": _rectifier(v2, capacitance),
+                                  "link": copy.deepcopy(link)}},
             "simulation": {"t_end": t_end,
                            "solver": {"type": "fixed", "method": "rk4", "dt": dt,
                                       "linearisations": 0},

@@ -9,13 +9,12 @@ import pytest
 import peslite
 import peslite.components.onnx as onnx_component
 from conftest import EXAMPLES
+from peslite.assembly import ADC, MeasurementPorts
 from peslite.components import (
-    ADC,
     AveragingModel,
     BergeronCableModel,
     Capacitor,
     DCVoltageSource,
-    MeasurementPorts,
     ONNXModel,
     PWM,
     PWMAveragingModel,

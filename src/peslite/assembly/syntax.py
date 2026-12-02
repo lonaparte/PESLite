@@ -30,13 +30,14 @@ from pathlib import Path
 from types import MappingProxyType, UnionType
 from typing import Any, Callable, Literal, Optional, Union, get_args, get_origin, get_type_hints
 
+import numpy as np
 import yaml
 from yaml.constructor import ConstructorError
 
 from .elements import ELEMENT_TYPES, element_buses
-from ..components.adc import ADC
+from .adc import ADC
 from ..components.cable import CableModel
-from ..components.converter import BridgeModel
+from ..components.bridge import BridgeModel
 from ..components.dclink import DCLink
 from ..components.onnx import ONNXModel
 from ..components.passive import Bus, Capacitor, ParallelRLC, Resistor, RLBranch, SeriesRLC
@@ -554,35 +555,35 @@ class BaseValues:
         return scales
 
 
-def _schema_fields(cls) -> dict[str, dataclasses.Field]:
-    """Return the fields of one parameter declaration by their stored names."""
+def _parameter_schema(
+        cls,
+) -> tuple[dict[str, dataclasses.Field], dict[str, str]]:
+    """Compile one parameter declaration into stored fields and accepted input names."""
     if (not isinstance(cls, type)
             or (not is_dataclass(cls) and not getattr(cls, "__annotations__", None))):
-        return {}
-    return {item.name: item for item in fields(_parameter_type(cls))}
-
-
-def _parameter_aliases(cls) -> dict[str, str]:
-    """Return input spelling aliases declared by their destination fields."""
-    return {
-        alias: item.name
-        for item in _schema_fields(cls).values()
-        for alias in item.metadata.get("aliases", ())
-    }
+        return {}, {}
+    schema = cls.__dict__.get("_peslite_parameter_schema")
+    if schema is not None:
+        return schema
+    cls = _parameter_type(cls)
+    parameters = {item.name: item for item in fields(cls)}
+    names = {name: name for name in parameters}
+    for target, item in parameters.items():
+        if "quantity" in item.metadata:
+            si = target.removesuffix("_pu")
+            names[si] = target
+            names[si + "_pu"] = target
+    for target, item in parameters.items():
+        for alias in item.metadata.get("aliases", ()):
+            names[alias] = target
+    schema = parameters, names
+    cls._peslite_parameter_schema = schema
+    return schema
 
 
 def quantity_name(cls, name: str) -> str:
     """Return the stored field name for the SI or ``_pu`` spelling of a parameter."""
-    aliased = _parameter_aliases(cls).get(name)
-    if aliased is not None:
-        return aliased
-    for target, item in _schema_fields(cls).items():
-        if "quantity" not in item.metadata:
-            continue
-        si = target.removesuffix("_pu")
-        if name in (si, si + "_pu"):
-            return target
-    return name
+    return _parameter_schema(cls)[1].get(name, name)
 
 
 def convert_quantities(data: dict, cls, scales: dict[str, float], where: str) -> dict:
@@ -590,7 +591,7 @@ def convert_quantities(data: dict, cls, scales: dict[str, float], where: str) ->
 
     Raises ConfigError if both the SI and the pu spelling of a parameter are given.
     """
-    parameters = _schema_fields(cls)
+    parameters = _parameter_schema(cls)[0]
     out, seen = {}, {}
     for name, value in data.items():
         spelling = name
@@ -659,9 +660,9 @@ class ControlParams:
     """
 
     type: Optional[str] = field(default=None, metadata={"structural": True})
-    period: Optional[float] = field(default=None, metadata={"structural": True})
-    offset: Optional[float] = field(default=None, metadata={"structural": True})
-    computation: Optional[float] = field(default=None, metadata={"structural": True})
+    period: Optional[float] = field(default=None, metadata={"runtime": False})
+    offset: Optional[float] = field(default=None, metadata={"runtime": False})
+    computation: Optional[float] = field(default=None, metadata={"runtime": False})
     loops: dict[str, Any] = field(default_factory=dict, metadata={"entries": "loop"})
     connections: dict = field(default_factory=dict)
     outputs: dict = field(default_factory=dict)
@@ -745,15 +746,13 @@ class UnitParams:
     """Common converter-unit parameters plus one ``type``-selected field set."""
 
     type: str = field(default="vsc", metadata={"structural": True})
-    pwm: Optional[PWM.Params] = field(default=None, metadata={"structural": True})
+    pwm: Optional[PWM.Params] = None
     ctrl: Optional[ControlParams] = None
     dclink: Optional[DCLink.Params] = None
     bus: Optional[str] = field(default=None, metadata={"connection": True, "runtime": False})
     connected: Optional[bool] = field(default=None, metadata={"runtime": False})
-    bridge: BridgeModel.Params = field(
-        default_factory=BridgeModel.Params, metadata={"structural": True},
-    )
-    meas: ADC.Params = field(default_factory=ADC.Params, metadata={"structural": True})
+    bridge: BridgeModel.Params = field(default_factory=BridgeModel.Params)
+    meas: ADC.Params = field(default_factory=ADC.Params)
     protection: ProtectionParams = field(default_factory=ProtectionParams)
     s_base: Optional[float] = field(default=None, metadata={"structural": True})
     _unit_fields: Any = field(repr=False, default=None)
@@ -1480,7 +1479,7 @@ def _build_control_params(data: Any, path: str, base: BaseValues,
     context = _REFERENCE_SIGNAL_CONTEXT.get()
     if context is not None:
         signals, initial_t = context
-        parameters = _schema_fields(spec.references)
+        parameters = _parameter_schema(spec.references)[0]
         for input_name, value in tuple(references.items()):
             if not isinstance(value, str) or not value.startswith("signals."):
                 continue
@@ -1563,7 +1562,7 @@ def _build_unit_params(data: Any, path: str, base: BaseValues) -> UnitParams:
             raise ConfigError(
                 f"{path}.bridge.type: required when no devices are controlled"
             )
-        from ..components.converter import make_topology
+        from ..components.bridge import make_topology
         topology = make_topology(common["bridge"])
         if not callable(getattr(topology, "initialize_model", None)):
             raise ConfigError(f"{path}.bridge: the selected topology has no natural-conduction model")
@@ -1753,7 +1752,7 @@ def _validate_field_constraints(value: Any, path: str) -> None:
         if current is None or not (item.metadata.get("finite") or bounds):
             continue
         if isinstance(current, bool) or not isinstance(current, (int, float)) \
-                or not math.isfinite(current):
+                or not np.isfinite(current):
             raise ConfigError(f"{where}: must be a finite number")
         if "minimum" in item.metadata and current < item.metadata["minimum"]:
             raise ConfigError(f"{where}: must be >= {item.metadata['minimum']}")
@@ -1763,6 +1762,25 @@ def _validate_field_constraints(value: Any, path: str) -> None:
             raise ConfigError(f"{where}: must be <= {item.metadata['maximum']}")
         if "exclusive_maximum" in item.metadata and current >= item.metadata["exclusive_maximum"]:
             raise ConfigError(f"{where}: must be < {item.metadata['exclusive_maximum']}")
+
+
+def _validate_parameter_tree(value: Any, path: str = "") -> None:
+    """Apply every field schema to an already constructed parameter tree."""
+    if isinstance(value, UnitParams):
+        _validate_parameter_tree(value._unit_fields, path)
+    if is_dataclass(value) and not isinstance(value, type):
+        _validate_field_constraints(value, path)
+        for item in fields(value):
+            if not item.init or item.name.startswith("_") or item.metadata.get("internal"):
+                continue
+            child = getattr(value, item.name)
+            _validate_parameter_tree(child, f"{path}.{item.name}" if path else item.name)
+    elif isinstance(value, dict):
+        for name, child in value.items():
+            _validate_parameter_tree(child, f"{path}.{name}" if path else str(name))
+    elif isinstance(value, (tuple, list)):
+        for index, child in enumerate(value):
+            _validate_parameter_tree(child, f"{path}.{index}" if path else str(index))
 
 
 def _build(cls, data: Any, path: str, base: Any, scales: Optional[dict]):
@@ -1937,7 +1955,7 @@ def runtime_changeable(path: str, p: Params) -> bool:
                 return False
             owner = owner[key]
             continue
-        schema = _schema_fields(type(owner))
+        schema = _parameter_schema(type(owner))[0]
         item = schema.get(key)
         if item is None:
             return False

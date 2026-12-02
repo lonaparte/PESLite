@@ -16,7 +16,7 @@ from motulator.common.model import CarrierComparison as MotulatorCarrier
 from motulator.common.model import ZOH as MotulatorZOH
 from motulator.common.utils import abc2complex as motulator_abc2complex
 
-from peslite.components.converter import PWMAveragingModel, ThreePhaseBridge
+from peslite.components.bridge import PWMAveragingModel, ThreePhaseBridge
 from peslite.components.pwm import CarrierComparison, _DeadTimeSequence, ZOH
 from peslite.control.blocks import abc2complex
 

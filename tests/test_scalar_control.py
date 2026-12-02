@@ -7,7 +7,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 import peslite.control
-from peslite.components.converter import BridgeModel
+from peslite.components.bridge import BridgeModel
 from peslite.control import (
     DUTY_RATIO,
     LOOP_TYPES,
@@ -144,7 +144,7 @@ def test_scalar_output_alias_and_named_commands_share_one_value():
     ("full_bridge", 0.5),
 ])
 def test_open_loop_startup_ramps_from_the_topology_neutral_duty(bridge, neutral):
-    from peslite.components.converter import BridgeModel
+    from peslite.components.bridge import BridgeModel
 
     startup = SimpleNamespace(value=0.0)
     unit = SimpleNamespace(
@@ -164,7 +164,7 @@ def test_registered_carrier_keeps_its_own_topology_capabilities(monkeypatch):
     import peslite
     from conftest import EXAMPLES
     from peslite.assembly.control import make_control_modulator
-    from peslite.components.converter import HalfBridge, make_bridge
+    from peslite.components.bridge import HalfBridge, make_bridge
     from peslite.components.pwm import CarrierComparison, validate_modulator
     from peslite.assembly.elements import MODULATOR_TYPES
     from peslite.assembly.control import CONTROL_TYPES

@@ -15,7 +15,7 @@ from scipy.linalg import expm
 
 from conftest import EXAMPLES
 from peslite.addons.functions.online_analysis import small_signal, small_signal_report
-from peslite.components.adc import ADC, MeasurementPorts
+from peslite.assembly.adc import ADC, MeasurementPorts
 from peslite.defaults import DEFAULT_LINEARIZATION_RELATIVE_STEP
 from peslite.solver.linearization import (LoopMap, active_coordinates, coordinate_difference,
                                          linearize_loop)

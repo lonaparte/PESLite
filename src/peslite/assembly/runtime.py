@@ -1,9 +1,9 @@
-"""A converter unit: power stage, sensing, controller and protection.
+"""Assembly-owned runtime coordination for converter Units.
 
 Switching and PWM-period averaging use an ADC and a closed sampled controller. Ideal averaging
 runs loops with continuous equations in the plant ODE and sampled-only loops through the same ADC,
-interrupt and held-command path. All protection decisions, their single trip latch, breakers and
-gates belong to the unit.
+interrupt and held-command path. Assembly coordinates these parts without making sensing,
+control, PWM or the DC-link network part of the physical Unit definition.
 """
 
 from __future__ import annotations
@@ -17,12 +17,14 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 import numpy as np
 
-from ..components.adc import ADC, ADCSample, MeasurementPorts, PortMeasurement
-from ..components.converter import HalfBridgeDiodeConduction, make_bridge, make_topology
-from ..components.dclink import make_dclink
+from .adc import ADC, ADCSample, MeasurementPorts, PortMeasurement
+from ..components.bridge import HalfBridgeDiodeConduction, make_bridge, make_topology
 from .elements import Element, Port
 from ..components.passive import RLBranch
 from ..components.pwm import Modulator
+from ..components.converter import (Converter as ConverterComponent,
+                                    DCConverter as DCConverterComponent,
+                                    VSC as VSCComponent)
 from ..control.blocks import phases
 from ..control.controller import (Controller, ConverterMeasurement,
                                   Measurement, continuous_control)
@@ -30,9 +32,34 @@ from ..solver.timing import TIME_EPS, PeriodicClock, resolve_clock_offset
 from .events import Scenario
 from .control import control_profile, make_control_modulator, make_controller
 from .syntax import SimulationParams, UnitParams, _parameterized, unit_type
-from .protection import Protection, ProtectionSample
+from ..control.protection import Protection, ProtectionSample
 
-__all__ = ["Plant", "Unit", "VSC", "DCConverter"]
+__all__ = ["Plant", "ConverterRuntime", "VSC", "DCConverter"]
+
+
+def _sampling_clock(cfg: UnitParams, sim: SimulationParams, continuous: bool) -> PeriodicClock:
+    """Return the control or standalone measurement clock for one assembled converter."""
+    if not continuous and cfg.ctrl is not None:
+        return PeriodicClock(cfg.ctrl.period, cfg.ctrl.offset)
+    meas = cfg.meas
+    return PeriodicClock(
+        sim.output.period if meas.period is None else meas.period,
+        meas.offset if cfg.ctrl is None and meas.offset is not None else 0.0,
+    )
+
+
+def _make_protection(cfg: UnitParams, sim: SimulationParams, continuous: bool,
+                     current_base: Callable[[UnitParams], float]) -> Protection:
+    """Build protection beside the converter controller from the same timing boundary."""
+    return _parameterized(
+        lambda values: Protection(
+            values[0].protection,
+            _sampling_clock(values[0], values[1], continuous).period,
+            current_base(values[0]),
+            rms_available=bool(values[0].meas.rms),
+        ),
+        (cfg, sim),
+    )
 
 
 class Plant:
@@ -98,12 +125,15 @@ class Plant:
         self.inputs_changed = True
 
 
-class Unit(Element, ABC):
+class ConverterRuntime(ConverterComponent, ABC):
     """Common runtime interface and lifecycle mechanics for one converter unit."""
 
-    def __init__(self, name: str, cfg: UnitParams, bus: Any) -> None:
-        """Bind the identity, event scenario and DC link shared by converter units."""
-        self.name, self.cfg, self.bus = name, cfg, bus
+    def __init__(self, name: str, cfg: UnitParams, bus: Any, bridge: Any,
+                 dclink: Any, controller: Any, protection: Protection) -> None:
+        """Bind assembled hardware, electrical references and runtime state."""
+        super().__init__(name, bridge, bridge.dc_port, bridge.power_port)
+        self.cfg, self.bus = cfg, bus
+        self.dclink, self.ctrl, self.protection = dclink, controller, protection
         if bus is None:
             self._bus_voltage_field, self._bus_voltage = None, None
         else:
@@ -112,7 +142,6 @@ class Unit(Element, ABC):
         self._current_channel = unit_type(cfg.type).current_channel
         self._bind_control_semantics()
         self.scenario = Scenario(cfg.events, f"units.{name}", initial=cfg.connected)
-        self.dclink = _parameterized(lambda c: make_dclink(c.dclink), cfg)
         self.zoh = f"{name}.q"  # model label of the bridge's held switching state
 
     def _bind_control_semantics(self) -> None:
@@ -137,27 +166,13 @@ class Unit(Element, ABC):
         self,
         sim: SimulationParams,
         channel_zeros: Mapping[str, complex | float],
-        current_base: Callable[[UnitParams], float],
     ) -> None:
-        """Build the sensing, protection and lifecycle state shared by converter units."""
-        def sampling_clock(values):
-            """Control interrupts, or a continuous unit's own protection/measurement clock."""
-            cfg, simulation = values
-            if not self.continuous:
-                return PeriodicClock(
-                    cfg.ctrl.period,
-                    cfg.ctrl.offset,
-                )
-            meas = cfg.meas
-            return PeriodicClock(
-                simulation.output.period if meas.period is None else meas.period,
-                meas.offset if cfg.ctrl is None and meas.offset is not None else 0.0)
-
-        self.clock = _parameterized(sampling_clock, (self.cfg, sim))
+        """Build sensing and lifecycle state around the injected control chain."""
+        self.clock = _parameterized(
+            lambda values: _sampling_clock(values[0], values[1], self.continuous),
+            (self.cfg, sim),
+        )
         self._clock_index = 0
-        self.protection = _parameterized(lambda values: Protection(
-            values[0].protection, sampling_clock(values).period, current_base(values[0]),
-            rms_available=bool(values[0].meas.rms)), (self.cfg, sim))
         self._trip_due = False
         self._track_due = False
         self._write_due: Optional[tuple[float, Any, Any]] = None
@@ -175,7 +190,7 @@ class Unit(Element, ABC):
             return
         def make_adc(values):
             cfg = values[0]
-            control = sampling_clock(values)
+            control = _sampling_clock(values[0], values[1], self.continuous)
             period = control.period
             sample_period = cfg.meas.period if cfg.meas.period is not None else period
             window = cfg.meas.window if cfg.meas.window is not None else period
@@ -231,7 +246,6 @@ class Unit(Element, ABC):
     ) -> tuple[tuple[str, Port], ...]:
         """Bind the DC rail and power ports through the common named-bus contract."""
         bindings = [
-            (self.dc_bus, self.dclink.port),
             (self.dc_bus, self.bridge.dc_port),
             (self.power_bus, self.bridge.power_port),
         ]
@@ -298,7 +312,8 @@ class Unit(Element, ABC):
         return {
             "tripped": self.tripped,
             "fault": self.protection.fault,
-            **{f"prot.{name}": value for name, value in self.protection.get_state().items()},
+            **{f"prot.{name}": value
+               for name, value in self.protection.get_state().items()},
         }
 
     @property
@@ -342,7 +357,8 @@ class Unit(Element, ABC):
             network_changed = self.dclink.set_source_parameters(
                 source.i, source.k, source.v, source.r
             )
-        rest = [path for path in paths if not path.startswith(("dclink.", "protection."))]
+        rest = [path for path in paths
+                if not path.startswith(("dclink.", "protection."))]
         if rest:
             if self.ctrl is None:
                 raise ValueError(f"{self.name}: no controller to retune")
@@ -703,7 +719,7 @@ class Unit(Element, ABC):
         return tripped_now
 
 
-class VSC(Unit):
+class VSC(VSCComponent, ConverterRuntime):
     """One converter unit built from its parameter section, connected to ``bus``.
 
     ``ctrl`` and ``modulator`` replace the parts built from the section. The unit samples with
@@ -712,23 +728,28 @@ class VSC(Unit):
     """
 
     def __init__(self, name: str, cfg: UnitParams, sim: SimulationParams, bus: Any,
+                 dclink: Any, *,
                  ctrl: Optional[Controller] = None, modulator: Optional[Modulator] = None) -> None:
-        super().__init__(name, cfg, bus)
-
-        # ------------------------------------------------------------ power
+        controller = ctrl if ctrl is not None else _parameterized(make_controller, cfg)
+        continuous = continuous_control(cfg)
+        protection = _make_protection(cfg, sim, continuous, lambda c: c.base.i_phase_peak)
         try:
-            self.bridge = _parameterized(
+            bridge = _parameterized(
                 lambda c: make_bridge(
                     c,
                     modulator if modulator is not None else (
                         None if continuous_control(c) else make_control_modulator(c)
                     ),
                     continuous=continuous_control(c),
+                    control=controller,
                 ),
                 cfg,
             )
         except ValueError as exc:
             raise ValueError(f"{name}: {exc}") from None
+        super().__init__(name, cfg, bus, bridge, dclink, controller, protection)
+
+        # ------------------------------------------------------------ power
         self.continuous = self.bridge.continuous
         self.branch_f = _parameterized(lambda c: RLBranch(L=c.l_f, R=c.r_f), cfg.ac_filter)
         self._diodes_warned = False
@@ -741,22 +762,15 @@ class VSC(Unit):
                 "u_dc": lambda: self.dclink.output.u,
             }
         )
-        self._configure_runtime(
-            sim,
-            {"u_g": 0j, "i_c": 0j, "u_dc": 0.0},
-            lambda c: c.base.i_phase_peak,
-        )
+        self._configure_runtime(sim, {"u_g": 0j, "i_c": 0j, "u_dc": 0.0})
 
-        # ------------------------------------------------------------ control
-        self.ctrl = ctrl if ctrl is not None else _parameterized(make_controller, cfg)
         self._check_parts()
 
     # ---------------------------------------------------------------- assembly
     def subsystems(self) -> dict[str, Any]:
         """Return this unit's blocks keyed by namespaced name."""
         parts = {f"{self.name}.branch_f": self.branch_f,
-                 f"{self.name}.bridge": self.bridge,
-                 f"{self.name}.dclink": self.dclink}
+                 f"{self.name}.bridge": self.bridge}
         if self.continuous:
             parts[f"{self.name}.ctrl"] = self.ctrl
         return parts
@@ -857,20 +871,26 @@ class VSC(Unit):
         )
 
 
-class DCConverter(Unit):
+class DCConverter(DCConverterComponent, ConverterRuntime):
     """Open DC converter unit with the same network boundary as :class:`VSC`.
 
-    The unit owns its DC link, selected half/full bridge, controller and optional series filter.
-    Every power connection, including a composite unit's internal connection, is assembled through
-    the same named-bus contract.
+    Its selected bridge and optional series filter form the Unit. The ordinary DC-link component
+    is injected by system assembly and attached to the same named electrical boundary.
     """
 
     def __init__(self, name: str, cfg: UnitParams, sim: SimulationParams,
-                 bus: Any = None, *,
+                 bus: Any, dclink: Any, *,
                  ctrl: Optional[Any] = None, modulator: Optional[Modulator] = None) -> None:
-        super().__init__(name, cfg, bus)
         topology = make_topology(cfg.bridge)
-        self.bridge = _parameterized(
+        controlled = topology.controlled
+        if not controlled and ctrl is not None:
+            raise TypeError(f"{name}: a diode full-bridge rectifier takes no controller part")
+        controller = None if not controlled else ctrl if ctrl is not None else _parameterized(
+            lambda c: make_controller(c, topology=topology), cfg,
+        )
+        continuous = continuous_control(cfg)
+        protection = _make_protection(cfg, sim, continuous, lambda c: c.dc_base.i)
+        bridge = _parameterized(
             lambda c: make_bridge(
                 c,
                 modulator if modulator is not None else (
@@ -878,14 +898,15 @@ class DCConverter(Unit):
                 ),
                 topology=topology,
                 continuous=continuous_control(c),
+                control=controller,
             ),
             cfg,
         )
+        super().__init__(name, cfg, bus, bridge, dclink, controller, protection)
         self.continuous = self.bridge.continuous
         self.branch_f = None if cfg.filter is None else _parameterized(
             lambda c: self.bridge.filter_branch(c.l_f, c.r_f), cfg.filter,
         )
-        controlled = topology.controlled
         self._blocked_warned = False
         self._external_lower_rail = getattr(topology, "external_port", None) == "lower_rail"
         if self._external_lower_rail and self.branch_f is not None:
@@ -909,10 +930,6 @@ class DCConverter(Unit):
             ), cfg)
             self.conduction.local_step_state = self.branch_f
             self.bridge.use_current_transfer_ratios()
-        if not controlled and ctrl is not None:
-            raise TypeError(f"{name}: a diode full-bridge rectifier takes no controller part")
-        self.ctrl = None if not controlled else ctrl if ctrl is not None else _parameterized(
-            lambda c: make_controller(c, topology=topology), cfg)
         self._check_parts()
         self.ports = MeasurementPorts({
             "current": self._current,
@@ -949,11 +966,7 @@ class DCConverter(Unit):
             self._protection_current_value = self.branch_f.state, "i", 1.0
             self._current_feedback = (self.branch_f, "i")
             self._current_dependencies = ()
-        self._configure_runtime(
-            sim,
-            channel_zeros,
-            lambda c: c.dc_base.i,
-        )
+        self._configure_runtime(sim, channel_zeros)
 
     def _before_sampled_control(self, t: float, measurement: ConverterMeasurement) -> None:
         """Report once when gated-off devices would conduct through their diodes.
@@ -976,7 +989,6 @@ class DCConverter(Unit):
     def subsystems(self) -> dict[str, Any]:
         parts = {
             f"{self.name}.bridge": self.bridge,
-            f"{self.name}.dclink": self.dclink,
         }
         if self.branch_f is not None:
             parts[f"{self.name}.branch_f"] = self.branch_f

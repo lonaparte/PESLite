@@ -13,14 +13,16 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from .elements import (ELEMENT_TYPES, GROUND, Element, Port, resolve_endpoints,
                        retune_element)
 from ..components.passive import Bus, RLBranch
+from ..components.dclink import make_dclink
 from ..components.source import ACVoltageSource
-from ..components.adc import PortMeasurement
+from .adc import PortMeasurement
 from ..solver.energy import spec_of
 from ..solver.model import ConfigError, Model, gather, scatter
 from .events import SWITCHABLE, Scenario, SourceScenario
 from .syntax import (Change, Params, _parameterized, _split_path, _unit_leaves, _unit_path,
                      unit_type)
-from .unit import DCConverter, Unit, VSC
+from ..components.unit import Unit
+from .runtime import DCConverter, VSC
 
 __all__ = ["System"]
 
@@ -87,6 +89,7 @@ class _UnitAssembly:
     """One configuration node expanded into runtime leaf units and shared subsystems."""
 
     units: dict[str, Unit] = field(default_factory=dict)
+    components: tuple[Element, ...] = ()
     subsystems: dict[str, Any] = field(default_factory=dict)
     signal_sources: tuple[Any, ...] = ()
     attached_ports: tuple[tuple[str, Port], ...] = ()
@@ -120,6 +123,7 @@ class _UnitAssembly:
         _check_unique(self.units, other.units, "assembled unit name")
         _check_unique(self.subsystems, other.subsystems, "assembled subsystem name")
         self.units.update(other.units)
+        self.components += other.components
         self.subsystems.update(other.subsystems)
         self.signal_sources += other.signal_sources
         self.attached_ports += other.attached_ports
@@ -254,13 +258,26 @@ def _part(parts: Mapping[str, Any], name: str, suffix: str = "") -> Any:
     return parts.get(key)
 
 
+def _assemble_dclink(name: str, cfg: Any, parts: Mapping[str, Any]) -> Any:
+    """Construct the ordinary DC-link component attached to a Unit's DC port."""
+    link = _part(parts, name, "dclink") or _parameterized(
+        lambda c: make_dclink(c.dclink), cfg,
+    )
+    link.name, link.cfg, link.model = f"{name}.dclink", cfg.dclink, link
+    link.assembled_port_bindings = ((f"{name}.bus.dc", link.port),)
+    link.assembled_series_connections = {}
+    return link
+
+
 def _assemble_vsc(name: str, cfg: Any, system: "System",
                   parts: Mapping[str, Any]) -> _UnitAssembly:
+    dclink = _assemble_dclink(name, cfg, parts)
     unit = _part(parts, name) or VSC(
         name,
         cfg,
         system.p.simulation,
         system.buses[cfg.bus],
+        dclink,
         ctrl=_part(parts, name, "ctrl"),
         modulator=_part(parts, name, "modulator"),
     )
@@ -270,6 +287,7 @@ def _assemble_vsc(name: str, cfg: Any, system: "System",
     }
     return _UnitAssembly(
         units={name: unit},
+        components=(dclink,),
         ports=ports,
         default_port=unit_type(cfg.type).default_port,
         unit_port_bindings={
@@ -283,11 +301,13 @@ def _assemble_vsc(name: str, cfg: Any, system: "System",
 
 def _assemble_dc_converter(name: str, cfg: Any, system: "System",
                            parts: Mapping[str, Any]) -> _UnitAssembly:
+    dclink = _assemble_dclink(name, cfg, parts)
     unit = _part(parts, name) or DCConverter(
         name,
         cfg,
         system.p.simulation,
         system.buses[cfg.bus] if cfg.bus is not None else None,
+        dclink,
         ctrl=_part(parts, name, "ctrl"),
         modulator=_part(parts, name, "modulator"),
     )
@@ -306,6 +326,7 @@ def _assemble_dc_converter(name: str, cfg: Any, system: "System",
         bindings[f"{name}.conduction"] = (ports["power"],)
     return _UnitAssembly(
         units={name: unit},
+        components=(dclink,),
         ports=ports,
         default_port=unit_type(cfg.type).default_port,
         unit_port_bindings=bindings,
@@ -427,6 +448,7 @@ class System:
             *(("branches", element) for element in self.branch_elements),
             *(("sources", element) for element in self.sources.values()),
             *(("units", element) for element in self.units.values()),
+            *(("units", element) for element in assembled.components),
             *(("elements", element) for element in self.named_elements.values()),
         )
         elements = tuple(element for _section, element in scoped_elements)

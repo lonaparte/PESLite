@@ -43,7 +43,7 @@ class VoltageSource(Element):
     def set_parameters(self, *, voltage: float,
                        r: float, l: float | None) -> bool:
         """Apply source voltage and impedance through the shared parameter path."""
-        self.voltage = float(voltage)
+        self.voltage = voltage
         return self.branch.set_parameters(r=r, l=l)
 
     def declare(self, nb, node, value=None):
@@ -166,7 +166,7 @@ class DCVoltageSource(VoltageSource):
 
     @voltage.setter
     def voltage(self, value: float) -> None:
-        self.output.voltage = float(value)
+        self.output.voltage = value
 
 
 class CurrentSource(Element):
@@ -194,7 +194,7 @@ class CurrentSource(Element):
     def set_parameters(self, *, current: float) -> bool:
         """Apply the commanded source current."""
         previous = self.current
-        self.current = float(current)
+        self.current = current
         return previous != self.current
 
     def declare(self, nb, node, value=None):
@@ -262,4 +262,4 @@ class DCCurrentSource(CurrentSource):
 
     @current.setter
     def current(self, value: float) -> None:
-        self.output.current = float(value)
+        self.output.current = value

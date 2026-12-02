@@ -463,9 +463,12 @@ def compile_network(sub: Any) -> Optional[NetworkPlan]:
             if (len(names) != 1 or not np.allclose(matrix, np.diag(diagonal))
                     or not np.allclose(diagonal, diagonal[0])):
                 continue
+            declared = primitive._coefficients[attribute]
+            declared_array = np.asarray(declared, dtype=object)
+            coefficient = declared_array.item() if declared_array.ndim == 0 else diagonal[0]
             nodes = [node for port in primitive.ports for node in port if node is not None]
             storage.append(StoragePort(
-                names[0], float(diagonal[0]), nodes[0].scale if nodes else 1.0,
+                names[0], coefficient, nodes[0].scale if nodes else 1.0,
                 kind="inductor" if attribute == "L" else "capacitor",
             ))
         sub.storage = tuple(storage)
@@ -2084,6 +2087,10 @@ class NetworkView:
         for stage in self.output_stages or ():
             getattr(self, stage.method)(t)
 
+    def cpp_output_stage(self, _generator: Any, method: Any):
+        """The view's fallback stage only dispatches stages already lowered separately."""
+        return [] if getattr(method, "__func__", method) is NetworkView.set_outputs else None
+
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") or name in ("component", "_loss", "_supply") or name in NetworkView._HIDDEN:
             raise AttributeError(name)
@@ -2343,7 +2350,8 @@ def bind_device(name: str, component: Any, declaration: NetworkPlan,
         )
         circuit.port_values.append((port, group, voltage_key, current_key))
     circuit.standalone_ports = tuple(
-        port for port in _ports(component) if port.standalone is not None
+        port for port in _ports(component)
+        if port.standalone is not None and not port.grounded
     )
     for field in _public_fields(component.input):
         key = circuit.key(f"{name}.{field}", getattr(component.input, field), output=False)

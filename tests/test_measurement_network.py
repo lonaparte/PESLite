@@ -10,8 +10,8 @@ import pytest
 import peslite
 from conftest import EXAMPLES
 from peslite.assembly.syntax import ConfigError, from_dict, read_tree
-from peslite.components import ADC, MeasurementPorts
-from peslite.components.adc import PortMeasurement
+from peslite.assembly import ADC, MeasurementPorts
+from peslite.assembly.adc import PortMeasurement
 from peslite.solver.energy import Port
 
 
@@ -121,7 +121,7 @@ def test_rms_integrates_square_before_sampling_and_preserves_window_state():
 
 def test_rms_value_is_cached_until_the_window_changes_or_state_is_restored(monkeypatch):
     sqrt = Mock(wraps=math.sqrt)
-    monkeypatch.setattr("peslite.components.adc.math.sqrt", sqrt)
+    monkeypatch.setattr("peslite.assembly.adc.math.sqrt", sqrt)
     adc = ADC(MeasurementPorts({"current": lambda: 2.0}), 1.0, 1.0,
               rms={"current": 2.0})
     window = adc.rms["current"]
@@ -247,7 +247,7 @@ def test_unused_rms_has_no_window_allocation_and_invalid_sources_fail_at_assembl
 
 
 def test_instantaneous_measurement_has_no_duplicate_raw_conversion(monkeypatch):
-    import peslite.assembly.unit as unit_module
+    import peslite.assembly.runtime as unit_module
 
     sim = peslite.Simulation(from_dict(load_case()))
     sim.system.model.sync(0.0, sim.system.model.get_initial_values())

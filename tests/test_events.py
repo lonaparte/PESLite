@@ -147,7 +147,8 @@ def test_set_events_are_applied_and_validated_in_order():
     )
     changes = [change for change in p.changes if not change.connections]
     assert [change.event for change in changes] == ["enable", "retune"]
-    assert [change.params.unit("vsc").protection.frequency.limit for change in changes] == [0.5, 0.8]
+    assert [change.params.unit("vsc").protection.frequency.limit
+            for change in changes] == [0.5, 0.8]
     assert changes[0].touches("units.vsc.") == [
         "protection.frequency.enable", "protection.frequency.limit"]
     # A connection command in the same event is switched, not retuned.

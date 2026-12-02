@@ -58,6 +58,8 @@ def _parameter_type(cls: type, *, type_name: str | None = None) -> type:
     """
     if not isinstance(cls, type):
         raise TypeError("parameters must be declared by a class")
+    if cls.__dict__.get("_peslite_parameter_type", False):
+        return cls
     parameters = cls.__dict__.get("__dataclass_params__")
     if parameters is not None:
         if not parameters.frozen:
@@ -92,9 +94,10 @@ def _parameter_type(cls: type, *, type_name: str | None = None) -> type:
         localns.update(vars(base))
     for annotation in get_type_hints(cls, globalns=namespace, localns=localns).values():
         visit(annotation)
-    if parameters is not None:
-        return cls
-    return dataclass(frozen=True, kw_only=True)(cls)
+    if parameters is None:
+        cls = dataclass(frozen=True, kw_only=True)(cls)
+    cls._peslite_parameter_type = True
+    return cls
 
 
 def commutation_tolerance(t: float) -> float:
@@ -120,10 +123,9 @@ class LocatedZero:
         return value - self.residual
 
     def margin(self, value: float, tolerance: float = 0.0) -> float:
-        """Nonnegative while ``value`` keeps ``sign``, or (sign 0) stays within ``tolerance`` of
-        its located zero."""
+        """Nonnegative while ``value`` remains within ``tolerance`` of its valid half-line."""
         offset = value - self.residual
-        return self.sign * offset if self.sign else tolerance - abs(offset)
+        return tolerance + self.sign * offset if self.sign else tolerance - abs(offset)
 
     def locate(self, value: float, sign: float) -> None:
         """Record a located zero with residual ``value``; the signal continues with ``sign``."""

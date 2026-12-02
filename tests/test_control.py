@@ -362,7 +362,7 @@ def test_loop_registration_and_loop_owned_validation():
 
 
 def test_adc_sample_and_controller_measurement_have_distinct_scopes():
-    from peslite.components.adc import ADCSample
+    from peslite.assembly.adc import ADCSample
 
     assert peslite.ADCSample is ADCSample
     assert Measurement.__module__ == "peslite.control.controller"

@@ -7,8 +7,8 @@ import pytest
 
 import peslite
 from peslite.assembly.syntax import ConfigError
-from peslite.assembly.unit import Plant
-from peslite.components.converter import PWMAveragingModel, ThreePhaseBridge
+from peslite.assembly.runtime import Plant
+from peslite.components.bridge import PWMAveragingModel, ThreePhaseBridge
 from peslite.components.pwm import ZOH, carrier_position
 from peslite.solver.model import Bag, Model
 from peslite.solver.timing import resolve_clock_offset

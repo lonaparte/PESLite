@@ -10,11 +10,11 @@ from . import solver, control, components, assembly
 from .solver import (AdaptiveSolver, BlackBoxSubsystem, DormandPrince45, FixedStepSolver, Model,
                      MultirateSolver, make_solver)
 from .control import OutputStage, VSCController, register_loop_type
-from .components import (ADC, ADCSample, Element, Passive, PWM, PWMAveragingModel, ZOH, AveragingModel, SwitchingModel,
-                         ThreePhaseBridge, CarrierComparison, FullBridge, HalfBridge,
-                         MeasurementPorts, make_bridge,
+from .components import (Element, Passive, PWM, PWMAveragingModel, ZOH, AveragingModel, SwitchingModel,
+                         ThreePhaseBridge, CarrierComparison, FullBridge, HalfBridge, make_bridge,
                          make_modulator)
-from .assembly import (DCConverter, Params, Protection, ProtectionSample,
+from .assembly import (ADC, ADCSample, DCConverter, MeasurementPorts, Params,
+                       Protection, ProtectionSample,
                        SourceScenario, System, Unit, VSC,
                        dump, dumps, load, register_event_type)
 from .assembly.control import make_controller

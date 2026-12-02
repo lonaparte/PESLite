@@ -406,7 +406,7 @@ def test_body_diode_conducts_outside_the_two_gate_overlap():
 
 
 def test_clock_and_carried_commands_do_not_depend_on_phase_shift_modulation():
-    from peslite.components.converter import HalfBridge, SwitchingModel
+    from peslite.components.bridge import HalfBridge, SwitchingModel
     from peslite.components.pwm import CarrierComparison
     from peslite.control.controller import BridgeControlOutput
 

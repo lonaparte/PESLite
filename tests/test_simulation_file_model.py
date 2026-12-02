@@ -2,14 +2,69 @@
 
 import math
 import re
+from dataclasses import field
 
 import pytest
 import yaml
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.syntax import ConfigError, dumps, from_dict, read_tree, to_dict
+from peslite.assembly.syntax import (ConfigError, _parameter_schema, convert_quantities, dumps,
+                                    from_dict, read_tree, to_dict)
 from peslite.assembly.syntax import parse_native_text
+from peslite.solver.model import _parameter_type
+
+
+def test_parameter_schema_is_compiled_once_per_declaration():
+    class Params:
+        gain: float = 1.0
+        current_pu: float = field(
+            default=0.0,
+            metadata={"quantity": "current", "aliases": ("i",)},
+        )
+
+    parameter_type = _parameter_type(Params)
+    first = _parameter_schema(parameter_type)
+    second = _parameter_schema(parameter_type)
+
+    assert first is second
+    assert parameter_type.__dict__["_peslite_parameter_schema"] is first
+    assert first[1] == {
+        "gain": "gain", "current_pu": "current_pu",
+        "current": "current_pu", "i": "current_pu",
+    }
+    assert parameter_type(gain=2.0).gain == 2.0
+    assert parameter_type(gain=3.0).gain == 3.0
+
+
+def test_parameter_subclasses_and_dynamic_declarations_compile_independently():
+    class Base:
+        gain: float = 1.0
+
+    Base = _parameter_type(Base)
+
+    class Derived(Base):
+        offset: float = 0.0
+
+    Derived = _parameter_type(Derived)
+    dynamic = type(
+        "Params", (), {
+            "__annotations__": {"voltage_pu": float},
+            "voltage_pu": field(default=0.0, metadata={"quantity": "voltage"}),
+        },
+    )
+
+    base_schema = _parameter_schema(Base)
+    derived_schema = _parameter_schema(Derived)
+    dynamic_schema = _parameter_schema(dynamic)
+
+    assert base_schema is not derived_schema
+    assert tuple(base_schema[0]) == ("gain",)
+    assert tuple(derived_schema[0]) == ("gain", "offset")
+    assert dynamic_schema[1]["voltage"] == "voltage_pu"
+    assert convert_quantities(
+        {"voltage": 400.0}, dynamic, {"voltage": 200.0}, "addon",
+    ) == {"voltage_pu": 2.0}
 
 
 @pytest.mark.parametrize("filename", [

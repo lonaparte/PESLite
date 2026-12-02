@@ -13,7 +13,7 @@ from dataclasses import fields, is_dataclass, replace
 
 from typing import TYPE_CHECKING, Optional
 
-from ..components.converter import make_topology
+from ..components.bridge import make_topology
 from ..components.pwm import validate_modulator
 from .elements import GROUND, element_buses
 from ..control.controller import continuous_control
@@ -25,7 +25,7 @@ from ..solver.multirate import own_schedule, parse_step
 from ..solver.timing import TIME_EPS, PeriodicClock
 from .events import NAMED, SWITCHABLE, SWITCHING
 from .syntax import (_control_computation, _control_offset, _control_period,
-                     unit_type)
+                     _validate_parameter_tree, unit_type)
 
 if TYPE_CHECKING:
     from .syntax import Params
@@ -335,9 +335,11 @@ def _converter(u, base, where: str):
         criterion = getattr(protection, name)
         if not hasattr(criterion, "enable"):
             continue
-        if criterion.enable and u.ctrl is None:
-            raise ConfigError(f"{where}.protection.{name}: a diode full-bridge rectifier has no gates "
-                              "to block, so a trip could not act on it")
+        if criterion.enable and not topology.controlled:
+            raise ConfigError(
+                f"{where}.protection.{name}: the bridge has no gates to block, "
+                "so a trip could not act on it"
+            )
         _switched(criterion, f"{where}.protection.{name}")
         if criterion.enable and name not in spec.protection_criteria:
             raise ConfigError(
@@ -345,7 +347,9 @@ def _converter(u, base, where: str):
                 "the required signal"
             )
     if not math.isfinite(protection.hold) or protection.hold < 0:
-        raise ConfigError(f"{where}.protection.hold must be finite and >= 0, got {protection.hold}")
+        raise ConfigError(
+            f"{where}.protection.hold must be finite and >= 0, got {protection.hold}"
+        )
     if not math.isfinite(protection.rocof.window) or protection.rocof.window <= 0:
         raise ConfigError(f"{where}.protection.rocof.window must be finite and positive, "
                           f"got {protection.rocof.window}")
@@ -601,6 +605,7 @@ def _reference_signals(p: Params) -> None:
 
 def validate(p: Params) -> Params:
     """Check a :class:`Params` tree and return it unchanged; raise ConfigError if invalid."""
+    _validate_parameter_tree(p)
     _network(p)
     for name, unit in p.units.items():
         unit_type(unit.type, f"units.{name}.type").validator(unit, p.base, f"units.{name}")

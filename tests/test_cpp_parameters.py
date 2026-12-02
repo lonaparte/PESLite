@@ -461,7 +461,7 @@ def test_vsc_measurement_bases_remain_adjustable_after_export(tmp_path):
 def test_runtime_reuses_parameter_validation_instead_of_a_cpp_device_whitelist(tmp_path):
     p = _case("buck", "pwm_averaging")
     binary = _compile(p, tmp_path / "model")
-    for path, value in (("elements.load.r", 0), ("buses.output.c", -1),
+    for path, value in (("elements.load.r", -1), ("buses.output.c", -1),
                         ("units.converter.filter.l_f", 0), ("simulation.solver.dt", 0),
                         ("units.converter.ctrl.loops.DCVoltageControl.minimum", 100)):
         with pytest.raises(ValueError):

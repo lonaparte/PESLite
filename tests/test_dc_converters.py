@@ -8,6 +8,7 @@ import pytest
 import peslite
 from conftest import EXAMPLES
 from peslite.assembly.circuit import Circuit
+from peslite.assembly.runtime import ConverterRuntime
 from peslite.assembly.syntax import ConfigError, from_dict, to_dict
 from peslite.components import HalfBridge, HalfBridgeDiodeConduction, PWMAveragingModel
 from peslite.solver.commutation import Commutation
@@ -223,7 +224,7 @@ def test_dc_converter_is_an_open_unit_connected_through_the_common_terminal_api(
 
     assert isinstance(unit.bridge.topology, peslite.HalfBridge)
     assert unit.bus is simulation.system.buses["output"]
-    assert ("converter.bus.dc", unit.dclink.port) in unit.port_bindings()
+    assert unit.dclink not in unit.subsystems().values()
     assert ("converter.bus.dc", unit.bridge.dc_port) in unit.port_bindings()
     assert ("converter.bus.power", unit.bridge.power_port) in unit.port_bindings()
     assert ("output", unit.branch_f.port2) in unit.port_bindings()
@@ -748,7 +749,8 @@ def test_converter_families_share_one_unit_lifecycle_implementation():
         "connect", "start", "states_loaded", "begin", "sense", "actuate", "_set_gates",
     }
 
-    assert lifecycle <= set(peslite.Unit.__dict__)
+    assert lifecycle.isdisjoint(peslite.Unit.__dict__)
+    assert lifecycle <= set(ConverterRuntime.__dict__)
     assert lifecycle.isdisjoint(peslite.VSC.__dict__)
     assert lifecycle.isdisjoint(peslite.DCConverter.__dict__)
 

@@ -1,4 +1,4 @@
-"""Shared converter measurements: named SI samples, window means and optional RMS statistics."""
+"""ADC sampling and measurement binding between electrical Units and control."""
 
 from __future__ import annotations
 
@@ -147,9 +147,9 @@ class ADC:
 
     class Params:
         average: list[str] = field(default_factory=list)
-        window: float | None = None
-        period: float | None = None
-        offset: float | None = None
+        window: float | None = field(default=None, metadata={"runtime": False})
+        period: float | None = field(default=None, metadata={"runtime": False})
+        offset: float | None = field(default=None, metadata={"runtime": False})
         sources: dict[str, str] = field(default_factory=dict)
         rms: dict[str, float] = field(default_factory=dict)
 

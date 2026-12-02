@@ -462,7 +462,7 @@ def test_wpt_power_feedback_restart_preserves_filter_pi_and_adc_window(mode, tmp
 
 
 def test_power_measurement_is_optional_and_precedes_adc_channel_averaging():
-    from peslite.components.adc import ADC, MeasurementPorts
+    from peslite.assembly.adc import ADC, MeasurementPorts
 
     plain = peslite.System(from_dict(_tree())).units["charger.primary"]
     assert set(plain.ports.readers) == {"current", "voltage", "vin"}

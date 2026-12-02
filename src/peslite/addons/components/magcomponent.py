@@ -92,7 +92,9 @@ class LinearEnergyLaw:
             values = (primary, mutual, other_mutual, secondary)
             if (all(isinstance(value, (int, float, np.number)) for value in values)
                     and not any(hasattr(value, "_peslite_numeric_value") for value in values)):
-                self.inductance, self.modes, self.shapes = inductance_modes(inductance, 2)
+                self.inductance, _modes, _shapes = inductance_modes(inductance, 2)
+                modes, shapes = two_winding_modes(primary, secondary, mutual)
+                self.modes, self.shapes = np.asarray(modes), np.asarray(shapes)
             else:
                 modes, shapes = two_winding_modes(primary, secondary, mutual)
                 self.inductance = inductance
@@ -1081,7 +1083,7 @@ class SwitchControlledCapacitor:
                 direction = 1.0 if positive else -1.0
                 if self.zero.sign != direction:
                     return -1.0
-                margin = min(margin, self.zero.margin(current))
+                margin = min(margin, self.zero.margin(current, _CURRENT_TOL))
             return margin
         if positive and negative:
             return -1.0
@@ -1137,7 +1139,7 @@ class SwitchControlledCapacitor:
         if self.zero.sign == 0.0 or not self._tracks_current():
             if abs(current) > _CURRENT_TOL:
                 self.zero.sign = _real(np.copysign(1.0, current))
-        elif self.zero.margin(current) < 0.0:
+        elif self.zero.margin(current, _CURRENT_TOL) < 0.0:
             self.zero.locate(current, -self.zero.sign)
             if self.sync == "current":
                 if self.referenced:

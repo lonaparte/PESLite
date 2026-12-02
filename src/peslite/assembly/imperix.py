@@ -463,7 +463,8 @@ def _bindings(simulation, config, model, *, events=None):
                 f"{name}: complementary hardware PWM requires positive "
                 f"units.{name}.pwm.dead_time"
             )
-        if cfg.protection.overcurrent.enable and binding.get("hardware_overcurrent_configured") is not True:
+        if (cfg.protection.overcurrent.enable
+                and binding.get("hardware_overcurrent_configured") is not True):
             raise ValueError(f"{name}: enabled fast protection requires hardware_overcurrent_configured=true")
         default_ramp = next((event.ramp for event in (simulation.p.changes if events is None else events)
                              if event.values.get(f"units.{name}.connected") is True),

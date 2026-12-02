@@ -81,7 +81,7 @@ def test_every_system_element_uses_the_same_assembly_contract(case):
         ("pcc", source.branch.port2),
     )
     unit = system.units["vsc"]
-    assert ("vsc.bus.dc", unit.dclink.port) in unit.port_bindings()
+    assert unit.dclink not in unit.subsystems().values()
     assert ("vsc.bus.dc", unit.bridge.dc_port) in unit.port_bindings()
     assert ("vsc.bus.power", unit.bridge.power_port) in unit.port_bindings()
     assert ("pcc", unit.branch_f.port2) in unit.port_bindings()

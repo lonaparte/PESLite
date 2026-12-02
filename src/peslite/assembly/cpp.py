@@ -56,14 +56,14 @@ from ..solver.netlist import (Element as NetlistElement, Mode, Netlist, Topology
 from ..solver.timing import TIME_EPS
 from ..solver.commutation import Commutation
 from .circuit import _BoundValue, _NETWORK_DECLARATION, _mode_decomposition, compile_network
-from .protection import ProtectionStats
+from ..control.protection import ProtectionStats
 from .syntax import (ConfigError, PARAMETER_DOMAINS, UnitParams,
                      _PARAMETER_RECORDER, _event_assignments,
                      _native_text, _written_out, connection_defaults, dumps, parameter_leaves,
                      unit_type)
 from .exporter import ExportResult, _exporter, _signal_names
 from .system import _source_scenario
-from .unit import Plant
+from .runtime import Plant
 
 __all__ = []
 
@@ -72,6 +72,8 @@ _ZERO_COEFFICIENTS: ContextVar[dict | None] = ContextVar("peslite_cpp_zero_coeff
 _CONDITIONAL_DEPENDENCIES: ContextVar[tuple | None] = ContextVar(
     "peslite_cpp_conditional_dependencies", default=None)
 _SCALAR_TERMS: ContextVar[tuple | None] = ContextVar("peslite_cpp_scalar_terms", default=None)
+_INLINE_EXPRESSION_LAMBDAS: ContextVar[bool] = ContextVar(
+    "peslite_cpp_inline_expression_lambdas", default=False)
 _UNSET = object()
 # Keep generated expression nesting below the default depth accepted by common C++ compilers.
 _TERM_BRACKETS = 128
@@ -232,7 +234,7 @@ def _specialized_zero(value):
     return False
 
 
-_ALGEBRAIC_SOLVER = r'''
+_INLINE_ATTRIBUTES = r'''
 #if defined(_MSC_VER)
 #define PESLITE_FORCEINLINE __forceinline
 #define PESLITE_INLINE_LAMBDA
@@ -243,7 +245,9 @@ _ALGEBRAIC_SOLVER = r'''
 #define PESLITE_FORCEINLINE inline
 #define PESLITE_INLINE_LAMBDA
 #endif
+'''
 
+_ALGEBRAIC_SOLVER = _INLINE_ATTRIBUTES + r'''
 template <typename Value, typename Sweep>
 PESLITE_FORCEINLINE void solve_algebraic(Sweep sweep, Value& current, Value& inverse, bool& has_inverse,
                             int iterations, double rtol, double atol, double step_limit,
@@ -566,6 +570,17 @@ def _sequence_like(record: Any, values: Iterable[Any]) -> Any:
     """Rebuild a list, tuple or named tuple without losing its declared layout."""
     values = tuple(values)
     return type(record)(*values) if hasattr(type(record), "_fields") else type(record)(values)
+
+
+@cache
+def _constructor_parameters(cls: type) -> frozenset[str]:
+    """Names accepted by a class or any inherited constructor implementation."""
+    return frozenset(
+        name
+        for base in cls.__mro__
+        if (constructor := vars(base).get("__init__")) is not None
+        for name in inspect.signature(constructor).parameters
+    )
 
 
 def _complex(value: complex) -> str:
@@ -1873,7 +1888,7 @@ class _RuntimeParameters:
         self._contains_parameters = {}
         self.checking_layout = False
         self.base = getattr(p, "base", None)
-        self.derived_defaults = p.derived_defaults
+        self.derived_defaults = getattr(p, "derived_defaults", ())
         self.p = self.copy(p)
         if self.tracked:
             assignments, changes, before = {}, [], self.p
@@ -2073,14 +2088,14 @@ class _RuntimeParameters:
             return original
         seen.add(id(original))
         changes = self.object_updates.setdefault(id(original), {})
-        constructor_parameters = inspect.signature(type(original).__init__).parameters
         for name in _record_fields(original):
             if not hasattr(initialized, name):
                 continue
             left, right = getattr(original, name), getattr(initialized, name)
             if not self.contains_parameters(right):
                 continue
-            if (isinstance(right, _InitializationExpression) and name in constructor_parameters
+            if (isinstance(right, _InitializationExpression)
+                    and name in _constructor_parameters(type(original))
                     and isinstance(left, numbers.Number) and left != right.default):
                 if is_dataclass(original) and not original.__dataclass_params__.frozen:
                     # Mutable value records may now hold an initial observation, not the
@@ -2160,6 +2175,9 @@ class _RuntimeParameters:
                      if item.startswith(prefix)),
                     key=lambda key: (key.count("."), key),
                 )
+                if isinstance(clone, UnitParams):
+                    children = tuple(name + "." for name in unit_type(clone.type).children)
+                    defaults = [item for item in defaults if not item.startswith(children)]
                 base = self.copy(value.base if isinstance(value, UnitParams) else self.base)
                 # Event schedules are structural metadata. Their parameter writes are traced
                 # separately at root paths; copying snapshots here would bind them as unit fields.
@@ -2895,6 +2913,8 @@ class _ModelGenerator:
     @staticmethod
     def _term_declarations(prefix, terms, lines):
         """Place shared expressions in the narrowest scope that contains their uses."""
+        inline_lambda = (" PESLITE_INLINE_LAMBDA"
+                         if _INLINE_EXPRESSION_LAMBDAS.get() else "")
         references = re.compile(rf"\b{prefix}\d+\b")
         guarded = re.compile(r"\?|&&|\|\||\b(?:if|for|while|switch)\s*\(")
         # name -> (scope evaluating the use, certain in that scope, held by another term)
@@ -2970,7 +2990,8 @@ class _ModelGenerator:
             code, kind = retained[name]
             inner = "".join(f"{line} " for line in declare(name))
             code = bind(code)
-            return (f"([&]() -> {result(kind)} {{ {inner}return {code}; }}())"
+            return (f"([&](){inline_lambda} -> {result(kind)} {{ "
+                    f"{inner}return {code}; }}())"
                     if inner else f"({code})")
 
         def bind(code):
@@ -2990,7 +3011,7 @@ class _ModelGenerator:
                 inner = "".join(f"{line} " for line in declare(name))
                 declarations.append(
                     f"bool {name}_ready = false; {scalar} {name}_value{{}}; "
-                    f"const auto {name} = [&]() -> {returned} {{ "
+                    f"const auto {name} = [&](){inline_lambda} -> {returned} {{ "
                     f"if (!{name}_ready) {{ {inner}{name}_value = {bind(code)}; "
                     f"{name}_ready = true; }} "
                     f"return {name}_value; }};"
@@ -3294,7 +3315,7 @@ class _ModelGenerator:
                     elif (id(record), field) in self.zoh_fields:
                         initial = self.zoh_fields[id(record), field]
                     else:
-                        initial = _literal(getattr(record, field))
+                        initial = _literal(self.runtime.initial_value(record, field))
                     lines.append(f"{kind} {name} = {initial};")
         for generator in self.continuous_units.values():
             lines.extend(generator.declarations())
@@ -3408,17 +3429,14 @@ class _ModelGenerator:
             source.ramp = lambda t: _Expression(f"{ramp[2]}({t.code})", "real", pure=True)
         return source
 
-    def ramp_equation_members(self, owner: Any, source: Any, controllers=()) -> list[str]:
+    def ramp_equation_members(self, owner: Any, source: Any,
+                              control: Any | None = None) -> list[str]:
         """Render the optional native ramp state of one source-like equation value."""
         owner = getattr(owner, "equation_owner", owner)
         ramp = self.ramp_member_names(owner, source)
         if ramp is None:
             return []
         start, duration, law = ramp
-        control = next((
-            control for control in controllers
-            if any(part is owner for part in control.unit.subsystems().values())
-        ), None)
         expression = "1.0"
         lines = []
         if control is not None:
@@ -3598,14 +3616,18 @@ class _ModelGenerator:
                           and not isinstance(getattr(clone, name), Port)
                           and not inspect.isroutine(getattr(clone, name))
                           and getattr(clone, name) is not getattr(owner, name)}
+            original_storage = getattr(owner, "storage", None)
             try:
                 for name, value in attributes.items():
                     restored.append((name, getattr(owner, name)))
                     setattr(owner, name, value)
                 declaration = compile_network(owner)
+                declared_storage = getattr(owner, "storage", ())
             finally:
                 for name, value in reversed(restored):
                     setattr(owner, name, value)
+                if original_storage is not None:
+                    owner.storage = original_storage
             # Source callbacks close over the same component attributes as its declaration.
             # Overlay their parameter leaves while preserving every live graph/state identity.
             overlays(owner)
@@ -3614,6 +3636,11 @@ class _ModelGenerator:
                 raise TypeError("parameter initialization changes a component's netlist layout")
             if len(declaration.builder.transforms) != len(original.builder.transforms):
                 raise TypeError("parameter initialization changes the state-coordinate layout")
+            subsystem = self.component_subsystem.get(id(owner), owner)
+            self.storage_coefficients.update({
+                (id(subsystem.state), storage.state): storage.scale * storage.value
+                for storage in declared_storage
+            })
             for index, (_local, raw) in enumerate(declaration.builder.transforms):
                 values = np.asarray(raw, dtype=object)
                 if not any(isinstance(value, _Expression) for value in values.flat):
@@ -5336,41 +5363,46 @@ class _ModelGenerator:
 
     def body(self, derivatives: bool = True, *,
              direct_guards: dict[int, str] | None = None, all_outputs: bool = False,
-             after_rhs: Callable[[], list[str]] | None = None) -> list[str]:
+             after_rhs: Callable[[], list[str]] | None = None,
+             inline_lambdas: bool = False) -> list[str]:
         """Emit shared equations, optionally collecting prerequisites for direct-only paths."""
-        lines = []
-        for operation, rhs_required in zip(self.model._plan, self.model._plan_rhs):
-            if derivatives and not rhs_required and not all_outputs:
-                continue
-            lines.extend(self._operation(operation, direct_guards=direct_guards))
-        assignments = []
-        with self._shared_terms() as (prefix, terms):
-            for sub, entries in (self.model._rhs_layout if derivatives else ()):
-                expressions = self._rhs(sub)
-                if len(expressions) != len(entries):
-                    raise RuntimeError(
-                        f"C++ export: {self.subsystem_name[id(sub)]} emitted {len(expressions)} "
-                        f"derivatives for {len(entries)} states"
-                    )
-                for expression, (index, is_complex) in zip(expressions, entries):
-                    if is_complex:
-                        temp = f"d_{self.prefix[id(sub)]}_{index}"
-                        assignments += [f"const Complex {temp} = {expression};",
-                                        f"dy[{index}] = std::real({temp});",
-                                        f"dy[{index + 1}] = std::imag({temp});"]
-                    else:
-                        assignments.append(f"dy[{index}] = {expression};")
-            if after_rhs is not None:
-                assignments.extend(after_rhs())
-        lines.extend(self._term_declarations(prefix, terms, assignments))
-        persistent_fields = None
-        if direct_guards is not None:
-            # A proven DAG needs no warm-start memory. Keep seeds only for actual feedback.
-            persistent_fields = {(id(record), name) for loop in self.model.algebraic_loops
-                                 if id(loop) not in direct_guards
-                                 for record, name in self._algebraic_seeds(loop)}
-            persistent_fields.intersection_update(self._algebraic_fields)
-        return self.declarations(persistent_fields) + lines
+        token = _INLINE_EXPRESSION_LAMBDAS.set(inline_lambdas)
+        try:
+            lines = []
+            for operation, rhs_required in zip(self.model._plan, self.model._plan_rhs):
+                if derivatives and not rhs_required and not all_outputs:
+                    continue
+                lines.extend(self._operation(operation, direct_guards=direct_guards))
+            assignments = []
+            with self._shared_terms() as (prefix, terms):
+                for sub, entries in (self.model._rhs_layout if derivatives else ()):
+                    expressions = self._rhs(sub)
+                    if len(expressions) != len(entries):
+                        raise RuntimeError(
+                            f"C++ export: {self.subsystem_name[id(sub)]} emitted "
+                            f"{len(expressions)} derivatives for {len(entries)} states"
+                        )
+                    for expression, (index, is_complex) in zip(expressions, entries):
+                        if is_complex:
+                            temp = f"d_{self.prefix[id(sub)]}_{index}"
+                            assignments += [f"const Complex {temp} = {expression};",
+                                            f"dy[{index}] = std::real({temp});",
+                                            f"dy[{index + 1}] = std::imag({temp});"]
+                        else:
+                            assignments.append(f"dy[{index}] = {expression};")
+                if after_rhs is not None:
+                    assignments.extend(after_rhs())
+            lines.extend(self._term_declarations(prefix, terms, assignments))
+            persistent_fields = None
+            if direct_guards is not None:
+                # A proven DAG needs no warm-start memory. Keep seeds only for actual feedback.
+                persistent_fields = {(id(record), name) for loop in self.model.algebraic_loops
+                                     if id(loop) not in direct_guards
+                                     for record, name in self._algebraic_seeds(loop)}
+                persistent_fields.intersection_update(self._algebraic_fields)
+            return self.declarations(persistent_fields) + lines
+        finally:
+            _INLINE_EXPRESSION_LAMBDAS.reset(token)
 
     def runtime_network_methods(self) -> list[str]:
         """Render one data-driven evaluator shared by every compiled structural mode."""
@@ -5677,6 +5709,10 @@ class _ModelGenerator:
         return methods
 
     def members(self, controllers=()) -> list[str]:
+        connection_controls = {
+            id(getattr(control.unit.dclink, "equation_owner", control.unit.dclink)): control
+            for control in controllers
+        }
         persistent = {
             **self._algebraic_fields,
             **self._discrete_fields,
@@ -5706,7 +5742,10 @@ class _ModelGenerator:
             equation_objects = getattr(sub, "equation_objects", None)
             if equation_objects is not None:
                 for source in equation_objects().values():
-                    lines.extend(self.ramp_equation_members(sub, source, controllers))
+                    owner = getattr(sub, "equation_owner", sub)
+                    lines.extend(self.ramp_equation_members(
+                        sub, source, connection_controls.get(id(owner)),
+                    ))
         for generator in self.continuous_units.values():
             lines.extend(generator.members())
         return lines
@@ -9087,12 +9126,14 @@ class _CppGenerator:
         for generator in generators.values():
             member_lines.extend(generator.reference_members())
         direct_guards = {}
-        rhs = "\n        ".join(model.body(direct_guards=direct_guards))
+        rhs = "\n        ".join(model.body(
+            direct_guards=direct_guards, inline_lambdas=True,
+        ))
         fallback_method = ""
         if direct_guards:
             # Dispatch before declaring equation locals: capturing them in a per-loop fallback
             # forces stack stores even when the direct path never needs an iterative solve.
-            fallback_rhs = "\n        ".join(model.body())
+            fallback_rhs = "\n        ".join(model.body(inline_lambdas=True))
             fallback_method = ("    PESLITE_NOINLINE void evaluate_feedback(double t, "
                                "const State& y, State& dy) {\n        "
                                + fallback_rhs + "\n    }\n")
@@ -9618,7 +9659,8 @@ constexpr double time_eps = {_number(TIME_EPS)};
 
 {_DELAY_HISTORY if history_members else ""}
 
-{_ALGEBRAIC_SOLVER if any(len(loop.tears) == 1 for loop in self.model.algebraic_loops) else ""}
+{_ALGEBRAIC_SOLVER if any(len(loop.tears) == 1 for loop in self.model.algebraic_loops)
+ else _INLINE_ATTRIBUTES}
 
 {_MOVING_WINDOW}
 

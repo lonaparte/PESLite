@@ -32,7 +32,8 @@ from ..assembly.exporter import _signal_names
 from ..assembly.syntax import (Params, _connection_variable, _parameterized, _unit_at, _unit_items,
                                _unit_leaves, connection_defaults, dump, unit_type)
 from ..assembly.system import System, _start_connections
-from ..assembly.unit import Plant, Unit
+from ..components.unit import Unit
+from ..assembly.runtime import Plant
 from .timing import TIME_EPS, common_period
 from ..control.blocks import abc2complex, complex2abc
 from .commutation import Commutation

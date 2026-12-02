@@ -395,23 +395,32 @@ class PWM:
     """
 
     class Params:
-        f_sw: float
-        modulation_limit: float = 1.0
-        update: Literal["single", "double"] = "single"
+        f_sw: float = field(metadata={"runtime": False})
+        modulation_limit: float = field(default=1.0, metadata={"runtime": False})
+        update: Literal["single", "double"] = field(
+            default="single", metadata={"runtime": False},
+        )
         carrier_phase: float = field(
-            default=DEFAULT_PWM_CARRIER_PHASE, metadata={"modulator": True},
+            default=DEFAULT_PWM_CARRIER_PHASE,
+            metadata={"modulator": True, "runtime": False},
         )
         alignment: str = field(
             default=DEFAULT_PWM_ALIGNMENT,
-            metadata={"modulator": True, "choices": PWM_ALIGNMENTS},
+            metadata={"modulator": True, "choices": PWM_ALIGNMENTS, "runtime": False},
         )
-        method: Literal["spwm", "svpwm"] = "spwm"
+        method: Literal["spwm", "svpwm"] = field(
+            default="spwm", metadata={"runtime": False},
+        )
         sync: Literal["asynchronous", "synchronous"] = field(
-            default="asynchronous", metadata={"modulator": True},
+            default="asynchronous", metadata={"modulator": True, "runtime": False},
         )
-        pattern_sync: Literal["interval", "pulse"] = "interval"
-        dead_time: float = field(default=0.0, metadata={"structural": True})
-        dead_time_compensation: bool = False
+        pattern_sync: Literal["interval", "pulse"] = field(
+            default="interval", metadata={"runtime": False},
+        )
+        dead_time: float = field(
+            default=0.0, metadata={"structural": True, "runtime": False},
+        )
+        dead_time_compensation: bool = field(default=False, metadata={"runtime": False})
 
         @property
         def switching_period(self) -> float:
@@ -430,6 +439,7 @@ class PWM:
     def __init__(self, period: float, load_period: float, control_offset: float,
                  load_offset: float, computation: float,
                  carrier_period: float, modulator: Modulator, *,
+                 control: Any = None,
                  pattern_sync: str = "interval",
                  dead_time: float = 0.0,
                  dead_time_compensation: bool = False,
@@ -438,6 +448,7 @@ class PWM:
                  switching_state: Callable[[Any], Any]) -> None:
         if not math.isfinite(computation) or computation < 0.0:
             raise ValueError(f"the computation time must be finite and >= 0, got {computation}")
+        self.control = control
         self.control_clock = PeriodicClock(_real(period), _real(control_offset))
         self.load_clock = PeriodicClock(_real(load_period), _real(load_offset))
         self.period, self.load_period = self.control_clock.period, self.load_clock.period

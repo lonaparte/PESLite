@@ -14,10 +14,14 @@ __all__ = ["DCLink", "make_dclink"]
 
 
 class DCLink(Capacitor):
-    """Optional shunt capacitor supplied by a DC voltage or current source."""
+    """Ordinary one-terminal DC network containing an optional capacitor and source."""
 
     class Params:
         """Rated DC-link voltage with an optional capacitor and supply."""
+
+        bus: str | None = field(
+            default=None, metadata={"connection": True, "runtime": False},
+        )
 
         class Capacitor:
             c: float = field(metadata={"quantity": "dc_capacitance", "bind": "C",
@@ -35,10 +39,11 @@ class DCLink(Capacitor):
             v: float | None = field(default=None, metadata={"quantity": "dc_voltage"})
             r: float = field(default=0.0, metadata={"quantity": "dc_resistance"})
 
-        vdc_ref: float = field(metadata={"structural": True})
-        capacitor: Capacitor | None = field(default=None, metadata={"structural": True})
+        vdc_ref: float = field(metadata={"quantity": "voltage", "runtime": False})
+        capacitor: Capacitor | None = None
         source: Source = field(default_factory=Source)
 
+    type = "dc_link"
     Output = record_type("DCLinkOutput", ("i", "u"))
     equation_fields = {"tripped": "tripped"}
     output_stages = ()
@@ -65,12 +70,32 @@ class DCLink(Capacitor):
         self.port2.grounded = True
         self.port = self.port1
         self.source = source
-        self.k_dc = float(droop)
-        self.u_ref = float(voltage)
+        self.k_dc = droop
+        self.u_ref = voltage
         self.ramp = None
         self.current_profile = None if source is None or voltage_source else self
         self.has_source = source is not None
         self.tripped = False
+
+    @classmethod
+    def from_config(cls, name: str, cfg: Any, buses: dict, params: Any) -> "DCLink":
+        """Construct and attach a DC link through the ordinary element connection path."""
+        from ..assembly.elements import resolve_endpoints
+
+        link = make_dclink(cfg)
+        if cfg.bus is None:
+            raise ValueError(f"elements.{name}.bus: required value missing")
+        endpoint = resolve_endpoints(
+            {"bus": cfg.bus}, buses, f"elements.{name}", same_phases=True,
+        )["bus"]
+        if endpoint.phases != 1:
+            raise ValueError(f"elements.{name}.bus: a DC link requires a scalar endpoint")
+        link.name, link.cfg, link.model = name, cfg, link
+        link.bus = endpoint.name
+        link.port.electrical_domain = endpoint.electrical_domain
+        link.assembled_port_bindings = ((endpoint.name, link.port),)
+        link.assembled_series_connections = {}
+        return link
 
     def __call__(self, t: float, voltage: float) -> float:
         """Evaluate the configured current supply at ``t`` and sensed DC voltage."""
@@ -106,7 +131,7 @@ class DCLink(Capacitor):
             return source.set_parameters(voltage=v, r=r, l=None)
         if source is not None:
             source.set_parameters(current=i)
-            self.k_dc = float(k)
+            self.k_dc = k
         return False
 
     def network(self, nb) -> None:

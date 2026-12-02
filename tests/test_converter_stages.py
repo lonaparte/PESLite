@@ -27,7 +27,7 @@ def test_bridge_topologies_share_the_existing_converter_module():
     components = Path(peslite.components.__file__).parent
     structures = (HalfBridge, FullBridge, ThreePhaseBridge)
 
-    assert all(structure.__module__ == "peslite.components.converter" for structure in structures)
+    assert all(structure.__module__ == "peslite.components.bridge" for structure in structures)
     assert not hasattr(peslite, "Bridge")
     assert not (components / "semiconductors.py").exists()
     for obsolete in (
@@ -256,7 +256,7 @@ def test_half_bridge_fixes_device_placement_at_construction():
 
 
 def test_bridge_topologies_need_no_external_device_solver():
-    source = Path(__import__("peslite.components.converter", fromlist=["_"]).__file__)
+    source = Path(__import__("peslite.components.bridge", fromlist=["_"]).__file__)
     imports = set()
     for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):

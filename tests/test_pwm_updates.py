@@ -152,7 +152,7 @@ def test_dead_time_state_carries_a_delayed_turn_on_across_register_loads():
 
 
 def test_bridge_phase_clock_describes_the_applied_reference():
-    from peslite.components.converter import SwitchingModel, ThreePhaseBridge
+    from peslite.components.bridge import SwitchingModel, ThreePhaseBridge
 
     omega = 2 * math.pi * 100e3
     pwm = SwitchingModel(1e-5, 1e-5, 0.0, 0.0, 0.0, 1e-5, SynchronousCarrier(1), ThreePhaseBridge())
@@ -172,7 +172,7 @@ def test_bridge_phase_clock_describes_the_applied_reference():
     (("angle",), SynchronousCarrier(1), "conflict with timing states"),
 ])
 def test_pwm_register_layout_rejects_state_collisions(registers, modulator, match):
-    from peslite.components.converter import HalfBridge
+    from peslite.components.bridge import HalfBridge
     from peslite.components.pwm import PWM
 
     topology = HalfBridge()

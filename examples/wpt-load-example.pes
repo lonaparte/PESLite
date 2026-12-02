@@ -1,5 +1,5 @@
 # PESLite 0.6.0
-# Independent load, explicitly selected load-power feedback and local RMS protection.
+# Rectified DC load with explicitly selected load-power feedback and local RMS protection.
 # Measurement routing is explicit; no communication transport or phase-zero override is implied.
 
 @circuit
@@ -11,7 +11,7 @@ base:
   f0: 50.0
 
 elements:
-  load: {type: resistor, bus: charger.secondary.power, r: 5.0}
+  load: {type: resistor, bus: charger.secondary.dc, r: 5.0}
 
 units:
   charger:
@@ -54,23 +54,9 @@ units:
     secondary:
       type: dc_converter
       dclink:
-        vdc_ref: 300.0
-        source: {type: voltage}
-      pwm:
-        f_sw: 800.0e3
-      meas:
-        rms: {current: 200.0e-6}
-      protection:
-        rms_current: {enable: true, limit_pu: 2.0}
-        hold: 50.0e-6
-      ctrl:
-        type: resonant
-        computation: 0.0
-        loops:
-          ResonantModulation: {}
-        references:
-          modulation: 0.0
-          frequency: 85000.0
+        vdc_ref: 50.0
+        capacitor: {c: 100.0e-6}
+      bridge: {type: full_bridge, upper_controlled: false, lower_controlled: false}
 
     link:
       type: ss
@@ -101,5 +87,5 @@ simulation:
     signals: 1
 
 meta:
-  title: WPT independent load-power control
-  description: Shared power feedback regulates a separate load across a resistance step.
+  title: WPT DC load-power control
+  description: Shared power feedback regulates a rectified DC load across a resistance step.

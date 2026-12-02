@@ -13,7 +13,7 @@ import pytest
 import peslite
 from peslite.assembly import imperix
 from peslite.assembly.imperix import build_project
-from peslite.components.converter import make_topology
+from peslite.components.bridge import make_topology
 from peslite.control.blocks import phases
 from peslite.control.controller import Measurement, VSCController
 from peslite.cli import main

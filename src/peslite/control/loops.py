@@ -418,7 +418,7 @@ class SRFPLL(Loop):
         normalisation: Literal["rated", "amplitude"] = field(
             default="rated", metadata={"runtime": False},
         )
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
 
     type = "srf_pll"
     role = "pll"
@@ -511,7 +511,7 @@ class CurrentLoop(Loop):
         decoupling: bool = True
         feedforward: bool = True
         antiwindup: bool = True
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
 
     type = "dq_current_pi"
     role = "current"
@@ -621,7 +621,7 @@ class DCVoltageControl(Loop):
         feedforward: float = 0.0
         output_polarity: Literal[-1.0, 1.0] = 1.0
         antiwindup: bool = True
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
 
     type = "dc_voltage_control"
     role = "dc_voltage"
@@ -697,7 +697,7 @@ class DCVoltageControl(Loop):
 class SyncLawParams:
     """Parameters shared by grid-forming synchronization laws."""
 
-    period: Optional[float] = field(default=None, metadata={"structural": True})
+    period: Optional[float] = field(default=None, metadata={"runtime": False})
     power_filter: PowerFilterParams = field(default_factory=PowerFilterParams)
 
 
@@ -1038,7 +1038,7 @@ class VirtualImpedance(Loop):
         r_v_pu: float = field(default=0.0, metadata={"quantity": "resistance"})
         x_v_pu: float = field(default=0.0, metadata={"quantity": "resistance"})
         # period None: runs on upstream updates
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
 
     type = "virtual_impedance"
     role = "impedance"
@@ -1068,7 +1068,7 @@ class VirtualAdmittance(Loop):
     optionally magnitude-limited. Named state: ``i_ref_pu`` (dq, pu)."""
 
     class Params:
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
         x_v_pu: float = field(metadata={"quantity": "resistance", "exclusive_minimum": 0.0})
         r_v_pu: float = field(default=0.0, metadata={"quantity": "resistance", "minimum": 0.0})
         current_limit: CurrentLimitParams = field(default_factory=CurrentLimitParams)
@@ -1136,7 +1136,7 @@ class ActiveDamping(Loop):
     """
 
     class Params:
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
         r_a_pu: float = field(metadata={"quantity": "resistance"})
         alpha_d: float
 
@@ -1177,7 +1177,7 @@ class _ScalarPIParams:
     ki: float
     minimum: float
     maximum: float
-    period: Optional[float] = field(default=None, metadata={"structural": True})
+    period: Optional[float] = field(default=None, metadata={"runtime": False})
 
 
 class _LimitedScalarPI(Loop):
@@ -1350,7 +1350,7 @@ class ThreePhaseModulation(Loop):
     """
 
     class Params:
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
 
     type = "three_phase_modulation"
     role = "modulation"
@@ -1407,7 +1407,7 @@ class ResonantModulation(Loop):
     """
 
     class Params:
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
 
     type = "resonant_modulation"
     role = "modulation"
@@ -1452,7 +1452,7 @@ class PhaseShiftModulation(Loop):
     """
 
     class Params:
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
 
     type = "phase_shift_modulation"
     role = "modulation"
@@ -1477,7 +1477,7 @@ class DutyModulation(Loop):
     """Apply the common start-up ramp and [0, 1] limit to an open-loop duty command."""
 
     class Params:
-        period: Optional[float] = field(default=None, metadata={"structural": True})
+        period: Optional[float] = field(default=None, metadata={"runtime": False})
 
     type = "duty_modulation"
     role = "modulation"

@@ -99,6 +99,34 @@ class _RepeatedEquation:
         return (0.0,)
 
 
+class _ConditionalRHS:
+    state_names = ("x",)
+    outputs_need_inputs = False
+
+    def __init__(self):
+        self.state = _Input(x=1.0)
+        self.input = Empty()
+        self.output = _Output(value=0.0)
+
+    def set_outputs(self, t):
+        self.output.value = self.state.x
+
+    def rhs(self, t):
+        x = self.state.x
+        root = np.sqrt(x + 2.0)
+        common = (root + 1.25) * (root + 2.5) * (root + 3.75)
+        return (np.where(x > 0.0, common + common / x, 0.0),)
+
+
+def test_generated_rhs_force_inlines_guarded_shared_expressions_only_on_request():
+    generator = _generator(Model({"component": _ConditionalRHS()}, {}))
+    ordinary = "\n".join(generator.body())
+    numerical = "\n".join(generator.body(inline_lambdas=True))
+    assert "[&]() -> double" in ordinary
+    assert "PESLITE_INLINE_LAMBDA" not in ordinary
+    assert "[&]() PESLITE_INLINE_LAMBDA -> double" in numerical
+
+
 @pytest.mark.parametrize("value", [-1.0, 0.0, 2.0])
 def test_shared_expressions_preserve_guarded_division_and_square_root(value, tmp_path):
     component = _RepeatedEquation()
