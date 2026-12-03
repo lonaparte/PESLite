@@ -108,7 +108,7 @@ class _RMSWindow:
 
 @dataclass(frozen=True, slots=True)
 class ADCSample:
-    """One generic converter sample before its unit-specific control adaptation.
+    """One generic sample at a converter's controller boundary.
 
     ``values`` is the published control value. ``samples`` contains the instantaneous
     conversions in chronological order; its final entry is the conversion at ``t``. An

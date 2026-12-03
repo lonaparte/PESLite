@@ -128,7 +128,7 @@ class ThreePhaseBridge(_BridgeTopology):
 
     @staticmethod
     def command_duties(output):
-        return output.d_abc
+        return tuple(output.commands[name] for name in ThreePhaseBridge.duty_names)
 
 class BridgeModel(Element):
     """One bridge topology composed with one simulation form.
@@ -617,7 +617,7 @@ class _SampledModel(PWM, BridgeModel):
                                 else modulator.command_registers)
         if registers is None and carried:
             self.command_registers = lambda output: (*self.topology.command_duties(output),
-                                                       *(getattr(output, name) for name in carried))
+                                                       *(output.commands[name] for name in carried))
         self.neutral_registers = (
             tuple(modulator.neutral_registers()) if registers is not None
             else (self.topology.neutral_duty,) * len(self.topology.duty_names) + (0.0,) * len(carried)
@@ -799,7 +799,7 @@ class HalfBridge(_BridgeTopology):
 
     @staticmethod
     def command_duties(output):
-        return (output.duty,)
+        return (output.commands["duty"],)
 
     def __init__(self, *, upper_controlled: bool = True,
                  lower_controlled: bool = True,
@@ -1035,7 +1035,7 @@ class FullBridge(_BridgeTopology):
 
     @staticmethod
     def command_duties(output):
-        duty = output.duty
+        duty = output.commands["duty"]
         return duty, 1.0 - duty
 
     def state_from_duty(self, duty: float) -> float:

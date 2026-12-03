@@ -127,15 +127,13 @@ def test_scalar_control_uses_the_shared_control_package():
 
 
 def test_scalar_output_alias_and_named_commands_share_one_value():
-    from peslite.control.controller import BridgeControlOutput
+    from peslite.control.controller import ControlOutput
 
-    output = BridgeControlOutput(duty=0.25)
+    output = ControlOutput(commands={"duty": 0.25})
     output.commands["duty"] = 0.4
     assert output.duty == 0.4
     output.duty = 0.6
     assert output.commands == {"duty": 0.6}
-    with pytest.raises(ValueError, match="conflicting duty"):
-        BridgeControlOutput(duty=0.2, commands={"duty": 0.8})
 
 
 @pytest.mark.parametrize(("bridge", "neutral"), [
@@ -426,7 +424,6 @@ def test_phase_coordinate_translation_preserves_pi_tracking(mode, reference):
 def test_converter_control_entry_points_share_explicit_port_power():
     import peslite
     from conftest import EXAMPLES
-    from peslite.control import ConverterMeasurement
 
     params = peslite.load(EXAMPLES / "wpt-ss-example.pes")
     controllers = [peslite.System(params).units["charger.primary"].ctrl for _ in range(2)]
@@ -434,21 +431,25 @@ def test_converter_control_entry_points_share_explicit_port_power():
     for controller in controllers:
         controller.command(True)
     direct = controllers[0].sample(0.0, 5.0, 48.0, 24.0, power=0.0)
-    protocol = controllers[1](0.0, ConverterMeasurement(
-        current=5.0, voltage=48.0, vin=24.0, power=0.0,
-    ))
+    protocol = controllers[1](0.0, peslite.ADCSample(t=0.0, values={
+        "current": 5.0, "voltage": 48.0, "vin": 24.0, "power": 0.0,
+    }))
     assert direct == protocol
     assert all(controller._last_measurement is buffer
                for controller, buffer in zip(controllers, buffers))
     assert direct.log["power"] == 0.0
-    assert controllers[0].control_inputs(5.0, 48.0, 24.0, power=-120.0)["meas.power"] == -120.0
-    for measurement in (ConverterMeasurement(current=5.0, voltage=48.0, vin=24.0),
-                        SimpleNamespace(current=5.0, voltage=48.0, vin=24.0)):
-        with pytest.raises(ValueError, match="electrical-port power"):
-            controllers[0](0.0, measurement)
+    assert controllers[0].control_inputs({
+        "current": 5.0, "voltage": 48.0, "vin": 24.0, "power": -120.0,
+    })["meas.power"] == -120.0
+    with pytest.raises(ValueError, match="electrical-port power"):
+        controllers[0](0.0, peslite.ADCSample(t=0.0, values={
+            "current": 5.0, "voltage": 48.0, "vin": 24.0,
+        }))
     with pytest.raises(ValueError, match="electrical-port power"):
         controllers[0].sample(0.0, 5.0, 48.0, 24.0)
     open_loop = peslite.System(peslite.load(EXAMPLES / "wpt-example.pes")).units[
         "charger.primary"
     ].ctrl
-    open_loop(0.0, SimpleNamespace(current=5.0, voltage=48.0, vin=24.0))
+    open_loop(0.0, peslite.ADCSample(t=0.0, values={
+        "current": 5.0, "voltage": 48.0, "vin": 24.0,
+    }))

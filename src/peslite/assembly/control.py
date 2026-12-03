@@ -1270,7 +1270,6 @@ class ControlTypeSpec:
 
     name: str
     references: type | None = None
-    unit_types: frozenset[str] = field(default_factory=frozenset)
     interface: Any = None
     continuous_interface: Any = None
     wiring: Callable[..., Any] | None = None
@@ -1359,7 +1358,24 @@ def control_profile(control: Any) -> ControlTypeSpec:
 
 
 def control_profiles(unit_type: str) -> tuple[ControlTypeSpec, ...]:
-    return tuple(profile for profile in CONTROL_TYPES.values() if unit_type in profile.unit_types)
+    """Return profiles whose declared boundary fits one Unit's ports and bridge family."""
+    from .syntax import unit_type as resolve_unit_type
+
+    unit = resolve_unit_type(unit_type)
+    available = unit.measurement_channels
+    return tuple(
+        profile for profile in CONTROL_TYPES.values()
+        if (profile.default_bridge is None or profile.default_bridge in unit.bridge_types)
+        and all(
+            {
+                name[5:]
+                for name in set(interface.inputs) - set(interface.optional_inputs)
+                if name.startswith("meas.")
+            } <= available
+            for interface in (profile.interface, profile.continuous_interface)
+            if interface is not None
+        )
+    )
 
 
 def explicit_wiring(_cfg: Any, *, continuous: bool = False) -> tuple[dict, dict]:
@@ -1553,7 +1569,7 @@ def make_control_modulator(cfg: Any):
 
 for _control_name in ("gfl", "gfm"):
     register_control_type(
-        _control_name, references=ReferenceParams, unit_types=frozenset(("vsc",)),
+        _control_name, references=ReferenceParams,
         interface=SAMPLED_VSC_INTERFACE,
         continuous_interface=CONTROL_INTERFACE,
         wiring=lambda cfg, continuous=False, family=_control_name: default_wiring(
@@ -1566,14 +1582,14 @@ for _control_name in ("gfl", "gfm"):
     )
 register_control_type(
     "dc", references=ScalarVoltageReferenceParams,
-    unit_types=frozenset(("dc_converter",)), interface=DC_CONVERTER_INTERFACE,
+    interface=DC_CONVERTER_INTERFACE,
     wiring=_dc_converter_wiring, log_sources=_DC_LOG_SOURCES,
     default_bridge="half_bridge", controller_factory=GraphController,
     reference_validator=validate_scalar_voltage_references,
 )
 register_control_type(
     "current", references=ScalarCurrentReferenceParams,
-    unit_types=frozenset(("dc_converter",)), interface=CURRENT_CONVERTER_INTERFACE,
+    interface=CURRENT_CONVERTER_INTERFACE,
     wiring=_dc_converter_wiring,
     log_sources=_converter_log_sources(
         input_voltage="meas.vin", current_reference="references.current",
@@ -1582,7 +1598,7 @@ register_control_type(
 )
 register_control_type(
     "open_loop", references=DutyReferenceParams,
-    unit_types=frozenset(("dc_converter",)), interface=OPEN_LOOP_CONVERTER_INTERFACE,
+    interface=OPEN_LOOP_CONVERTER_INTERFACE,
     wiring=_modulation_wiring,
     log_sources=_converter_log_sources(
         input_voltage="meas.vin", duty_reference="references.duty",
@@ -1592,14 +1608,14 @@ register_control_type(
 )
 register_control_type(
     "phase_shift", references=PhaseShiftReferenceParams,
-    unit_types=frozenset(("dc_converter",)), interface=PHASE_SHIFT_CONVERTER_INTERFACE,
+    interface=PHASE_SHIFT_CONVERTER_INTERFACE,
     wiring=_modulation_wiring, log_sources=_PHASE_SHIFT_LOG_SOURCES,
     default_bridge="full_bridge", controller_factory=GraphController,
     reference_validator=validate_phase_shift_references, modulator="phase_shift",
 )
 register_control_type(
     "resonant", references=ResonantReferenceParams,
-    unit_types=frozenset(("dc_converter",)), interface=RESONANT_CONVERTER_INTERFACE,
+    interface=RESONANT_CONVERTER_INTERFACE,
     wiring=_modulation_wiring, log_sources=_RESONANT_LOG_SOURCES,
     default_bridge="full_bridge", controller_factory=GraphController,
     reference_validator=validate_resonant_references,

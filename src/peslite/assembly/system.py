@@ -269,6 +269,35 @@ def _assemble_dclink(name: str, cfg: Any, parts: Mapping[str, Any]) -> Any:
     return link
 
 
+def _converter_assembly(name: str, cfg: Any, unit: Unit, dclink: Any,
+                        power_components: tuple[str, ...]) -> _UnitAssembly:
+    """Finish the common public-port assembly around one physical converter."""
+    spec = unit_type(cfg.type)
+    power_bus = cfg.bus or unit.power_bus
+    ports = {
+        "dc": _UnitPort(unit.dc_bus, name, electrical_domain="dc"),
+        "power": _UnitPort(
+            power_bus,
+            name,
+            phases=spec.phases,
+            electrical_domain=spec.power_domain,
+        ),
+    }
+    bindings = {
+        unit.dc_bus: (ports["dc"],),
+        power_bus: (ports["power"],),
+        f"{name}.dclink": (ports["dc"],),
+        **{f"{name}.{part}": (ports["power"],) for part in power_components},
+    }
+    return _UnitAssembly(
+        units={name: unit},
+        components=(dclink,),
+        ports=ports,
+        default_port=spec.default_port,
+        unit_port_bindings=bindings,
+    )
+
+
 def _assemble_vsc(name: str, cfg: Any, system: "System",
                   parts: Mapping[str, Any]) -> _UnitAssembly:
     dclink = _assemble_dclink(name, cfg, parts)
@@ -281,22 +310,7 @@ def _assemble_vsc(name: str, cfg: Any, system: "System",
         ctrl=_part(parts, name, "ctrl"),
         modulator=_part(parts, name, "modulator"),
     )
-    ports = {
-        "dc": _UnitPort(unit.dc_bus, name, electrical_domain="dc"),
-        "power": _UnitPort(cfg.bus, name, phases=3, electrical_domain="ac"),
-    }
-    return _UnitAssembly(
-        units={name: unit},
-        components=(dclink,),
-        ports=ports,
-        default_port=unit_type(cfg.type).default_port,
-        unit_port_bindings={
-            unit.dc_bus: (ports["dc"],),
-            cfg.bus: (ports["power"],),
-            f"{name}.dclink": (ports["dc"],),
-            f"{name}.branch_f": (ports["power"],),
-        },
-    )
+    return _converter_assembly(name, cfg, unit, dclink, ("branch_f",))
 
 
 def _assemble_dc_converter(name: str, cfg: Any, system: "System",
@@ -311,26 +325,12 @@ def _assemble_dc_converter(name: str, cfg: Any, system: "System",
         ctrl=_part(parts, name, "ctrl"),
         modulator=_part(parts, name, "modulator"),
     )
-    ports = {
-        "dc": _UnitPort(unit.dc_bus, name, electrical_domain="dc"),
-        "power": _UnitPort(cfg.bus or unit.power_bus, name),
-    }
-    bindings = {
-        unit.dc_bus: (ports["dc"],),
-        ports["power"].bus: (ports["power"],),
-        f"{name}.dclink": (ports["dc"],),
-    }
+    power_components = []
     if unit.branch_f is not None:
-        bindings[f"{name}.branch_f"] = (ports["power"],)
+        power_components.append("branch_f")
     if unit.conduction is not None:
-        bindings[f"{name}.conduction"] = (ports["power"],)
-    return _UnitAssembly(
-        units={name: unit},
-        components=(dclink,),
-        ports=ports,
-        default_port=unit_type(cfg.type).default_port,
-        unit_port_bindings=bindings,
-    )
+        power_components.append("conduction")
+    return _converter_assembly(name, cfg, unit, dclink, tuple(power_components))
 
 def _assemble_unit(name: str, cfg: Any, system: "System",
                    parts: Mapping[str, Any]) -> _UnitAssembly:

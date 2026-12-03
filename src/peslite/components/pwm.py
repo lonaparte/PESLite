@@ -1109,7 +1109,7 @@ class PhaseShiftModulator:
     # -- registers -------------------------------------------------------------------------------
     def command_registers(self, output: Any) -> tuple[float, ...]:
         """The register word written by one controller output."""
-        return tuple(getattr(output, name) for name in self.registers)
+        return tuple(output.commands[name] for name in self.registers)
 
     def neutral_registers(self) -> tuple[float, ...]:
         """Registers before the first controller write: zero width at the nominal frequency."""

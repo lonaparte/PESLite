@@ -17,7 +17,7 @@ from .dclink import DCLink, make_dclink
 from .pwm import (ZOH, CarrierComparison, PWM, PhaseShiftModulator, SwitchingSequence,
                   SynchronousCarrier, make_modulator)
 from .unit import Unit
-from .converter import Converter, DCConverter, VSC
+from .converter import Converter
 from .onnx import ONNXModel
 from .cable import BergeronCableModel, CableModel, LumpedCableModel
 
@@ -34,4 +34,4 @@ __all__ = ["Port", "Element", "Passive", "VoltageSource",
            "FullBridge", "HalfBridgeDiodeConduction", "PWM", "SwitchingSequence",
            "CarrierComparison", "SynchronousCarrier", "ZOH", "PhaseShiftModulator", "make_modulator",
            "ONNXModel", "CableModel", "BergeronCableModel", "LumpedCableModel",
-           "Unit", "Converter", "VSC", "DCConverter"]
+           "Unit", "Converter"]

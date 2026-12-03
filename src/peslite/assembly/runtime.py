@@ -15,18 +15,14 @@ from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Callable, Iterator, Mapping, Optional
 
-import numpy as np
-
 from .adc import ADC, ADCSample, MeasurementPorts, PortMeasurement
 from ..components.bridge import HalfBridgeDiodeConduction, make_bridge, make_topology
 from .elements import Element, Port
 from ..components.passive import RLBranch
 from ..components.pwm import Modulator
-from ..components.converter import (Converter as ConverterComponent,
-                                    DCConverter as DCConverterComponent,
-                                    VSC as VSCComponent)
+from ..components.converter import Converter as ConverterComponent
 from ..control.blocks import phases
-from ..control.controller import Controller, ConverterMeasurement, Measurement
+from ..control.controller import Controller
 from ..solver.timing import TIME_EPS, PeriodicClock, resolve_clock_offset
 from .events import Scenario
 from .control import (continuous_control, control_profile, make_control_modulator,
@@ -481,7 +477,7 @@ class ConverterRuntime(ConverterComponent, ABC):
         if self.bridge.dead_time_compensation:
             registers = self.bridge.compensated(
                 registers,
-                getattr(measurement, self._current_channel),
+                measurement.values[self._current_channel],
             )
         self._write_due = (t, registers, output)
         return self.bridge.control_index, output
@@ -509,11 +505,11 @@ class ConverterRuntime(ConverterComponent, ABC):
         """Return instantaneous values at the controller graph's public input ports."""
         return self.control_inputs_from(self.ports.read())
 
-    @abstractmethod
     def control_inputs_from(
         self, values: Mapping[str, complex | float],
     ) -> dict[str, Any]:
-        """Adapt named physical measurements to the controller's public input ports."""
+        """Adapt named physical measurements through the controller's declared interface."""
+        return {} if self.ctrl is None else self.ctrl.control_inputs(values)
 
     def enabled_subsystems(self) -> tuple[Any, ...]:
         """Return subsystems whose equations are enabled and disabled with the unit gates."""
@@ -620,10 +616,6 @@ class ConverterRuntime(ConverterComponent, ABC):
         return ()
 
     @abstractmethod
-    def _control_measurement(self, sample: ADCSample) -> Any:
-        """Adapt a generic ADC sample to this controller family's input object."""
-
-    @abstractmethod
     def _protection_sample(self, measurement: Any, output: Any | None) -> ProtectionSample:
         """Adapt one controller-rate observation to common protection quantities."""
 
@@ -632,8 +624,18 @@ class ConverterRuntime(ConverterComponent, ABC):
         return ((self.ctrl is None or self.ctrl.startup.complete) if output is None
                 else getattr(output, "startup_complete", True))
 
+    def _frequency_deviation(self, output: Any | None) -> float | None:
+        """Read an optional synchronization frequency through the common control boundary."""
+        source = self.ctrl if output is None else output
+        omega = getattr(source, "omega", None)
+        if omega is None and self.protection.needs_frequency:
+            raise ValueError(
+                f"unit {self.name!r}: frequency protection requires the control graph's omega output"
+            )
+        return None if omega is None else (omega - self.cfg.base.w0) / (2.0 * math.pi)
+
     def _instantaneous_measurement(self, t: float) -> Any:
-        return self._control_measurement(ADCSample(t=t, values=self.ports.read()))
+        return ADCSample(t=t, values=self.ports.read())
 
     def _check_sampled_protection(self, t: float, measurement: Any,
                                   output: Any | None = None) -> None:
@@ -700,7 +702,7 @@ class ConverterRuntime(ConverterComponent, ABC):
             adc.convert(t)
         if oversample:
             adc.peek(t)
-        return self._control_measurement(adc.sample(t, held=adc.independent)) if control else None
+        return adc.sample(t, held=adc.independent) if control else None
 
     def _actuate_sampled(self, t: float, plant: Plant, enabled: bool) -> bool:
         """Apply a pending trip, bridge events and the next ADC window."""
@@ -719,7 +721,7 @@ class ConverterRuntime(ConverterComponent, ABC):
         return tripped_now
 
 
-class VSC(VSCComponent, ConverterRuntime):
+class VSC(ConverterRuntime):
     """One converter unit built from its parameter section, connected to ``bus``.
 
     ``ctrl`` and ``modulator`` replace the parts built from the section. The unit samples with
@@ -798,13 +800,13 @@ class VSC(VSCComponent, ConverterRuntime):
         ))
 
     # ---------------------------------------------------------------- run instants
-    def _before_sampled_control(self, t: float, measurement: Measurement) -> None:
+    def _before_sampled_control(self, t: float, measurement: ADCSample) -> None:
         if self.blocked and not self.bridge.models_blocked_diodes and not self._diodes_warned:
             self._warn_diodes(t, measurement)
 
-    def _warn_diodes(self, t: float, measurement: Measurement) -> None:
+    def _warn_diodes(self, t: float, measurement: ADCSample) -> None:
         latest = measurement.samples[-1] if measurement.samples else measurement
-        u_g, u_dc = latest.u_g, latest.u_dc
+        u_g, u_dc = latest.values["u_g"], latest.values["u_dc"]
         v_ll_peak = math.sqrt(3.0) * abs(u_g)
         if v_ll_peak > u_dc:
             self._diodes_warned = True
@@ -824,54 +826,24 @@ class VSC(VSCComponent, ConverterRuntime):
             f"{self.name}.i_dc": -self.dclink.port.current,
         }
 
-    def control_inputs_from(
-        self, values: Mapping[str, complex | float],
-    ) -> dict[str, Any]:
-        return {
-            "meas.u_g": values["u_g"] / self.cfg.base.v_phase_peak,
-            "meas.i_c": values["i_c"] / self.cfg.base.i_phase_peak,
-            "meas.u_dc": values["u_dc"] / self.cfg.dclink.vdc_ref,
-        }
-
     def _protection_currents(self) -> tuple[float, ...]:
         return tuple(phases(self.branch_f.state.i))
 
-    def _control_measurement(self, sample: ADCSample) -> Measurement:
-        values = sample.values
-        latest = sample.samples[-1] if sample.samples else sample
-        raw_current = complex(latest.values["i_c"])
-        return Measurement(
-            t=sample.t,
-            u_g=complex(values["u_g"]),
-            i_c=complex(values["i_c"]),
-            u_dc=float(values["u_dc"]),
-            i_abc=np.asarray(phases(raw_current)),
-            samples=tuple(self._control_measurement(item) for item in sample.samples),
-        )
-
-    def _protection_sample(self, measurement: Measurement,
+    def _protection_sample(self, measurement: ADCSample,
                            output: Any | None) -> ProtectionSample:
-        omega = self.ctrl.omega if output is None else output.omega
-        if omega is None and self.protection.needs_frequency:
-            raise ValueError(
-                f"unit {self.name!r}: frequency or ROCOF protection needs "
-                "the controller's omega output"
-            )
+        values = measurement.values
         return ProtectionSample(
-            terminal_voltage_pu=abs(measurement.u_g) / self.cfg.base.v_phase_peak,
-            frequency_deviation=(
-                None if omega is None
-                else (omega - self.cfg.base.w0) / (2.0 * math.pi)
-            ),
+            terminal_voltage_pu=abs(values["u_g"]) / self.cfg.base.v_phase_peak,
+            frequency_deviation=self._frequency_deviation(output),
             dc_voltage_error_pu=(
-                measurement.u_dc / self.cfg.dc_base.v
+                values["u_dc"] / self.cfg.dc_base.v
                 - self._dc_voltage_reference_pu
             ),
             startup_complete=self._startup_complete(output),
         )
 
 
-class DCConverter(DCConverterComponent, ConverterRuntime):
+class DCConverter(ConverterRuntime):
     """Open DC converter unit with the same network boundary as :class:`VSC`.
 
     Its selected bridge and optional series filter form the Unit. The ordinary DC-link component
@@ -968,7 +940,7 @@ class DCConverter(DCConverterComponent, ConverterRuntime):
             self._current_dependencies = ()
         self._configure_runtime(sim, channel_zeros)
 
-    def _before_sampled_control(self, t: float, measurement: ConverterMeasurement) -> None:
+    def _before_sampled_control(self, t: float, measurement: ADCSample) -> None:
         """Report once when gated-off devices would conduct through their diodes.
 
         A sampled bridge without gates applies its zero state; on a port without a series filter
@@ -977,11 +949,12 @@ class DCConverter(DCConverterComponent, ConverterRuntime):
         """
         if (self.branch_f is None and not self.bridge.models_blocked_diodes
                 and not self.gates and not self._blocked_warned
-                and abs(measurement.current) > 1e-6 * max(1.0, self.cfg.dc_base.i)):
+                and abs(measurement.values["current"]) > 1e-6 * max(1.0, self.cfg.dc_base.i)):
             self._blocked_warned = True
+            current = measurement.values["current"]
             warnings.warn(
                 f"t = {t:.6g} s: unit {self.name!r} has blocked gates while its port carries "
-                f"{measurement.current:.4g} A; the blocked bridge applies its zero state, not "
+                f"{current:.4g} A; the blocked bridge applies its zero state, not "
                 "diode conduction, which requires the bridge's natural-conduction equations",
                 stacklevel=4,
             )
@@ -1074,16 +1047,6 @@ class DCConverter(DCConverterComponent, ConverterRuntime):
             f"{self.name}.i_dc": self.bridge.output.i_dc,
         }
 
-    def control_inputs_from(
-        self, values: Mapping[str, complex | float],
-    ) -> dict[str, Any]:
-        if self.ctrl is None:
-            return {}
-        return self.ctrl.control_inputs(
-            values["current"], values["voltage"], values["vin"],
-            values.get("power"),
-        )
-
     def source_preset(self) -> float:
         source = self.cfg.dclink.source
         return source.v if source.type == "voltage" else self.cfg.dclink.vdc_ref
@@ -1104,21 +1067,12 @@ class DCConverter(DCConverterComponent, ConverterRuntime):
     def protection_dependencies(self) -> tuple[tuple[Port, str], ...]:
         return self._current_dependencies
 
-    def _control_measurement(self, sample: ADCSample) -> ConverterMeasurement:
-        values = sample.values
-        return ConverterMeasurement(
-            t=sample.t,
-            current=float(values["current"]),
-            voltage=float(values["voltage"]),
-            vin=float(values["vin"]),
-            power=values.get("power"),
-            samples=tuple(self._control_measurement(item) for item in sample.samples),
-        )
-
-    def _protection_sample(self, measurement: ConverterMeasurement,
+    def _protection_sample(self, measurement: ADCSample,
                            output: Any | None) -> ProtectionSample:
+        values = measurement.values
         return ProtectionSample(
-            terminal_voltage_pu=abs(measurement.voltage) / self.cfg.dc_base.v,
+            terminal_voltage_pu=abs(values["voltage"]) / self.cfg.dc_base.v,
+            frequency_deviation=self._frequency_deviation(output),
             dc_voltage_error_pu=(
                 float(self.dclink.output.u) / self.cfg.dc_base.v - 1.0
             ),

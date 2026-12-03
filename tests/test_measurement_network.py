@@ -246,15 +246,11 @@ def test_unused_rms_has_no_window_allocation_and_invalid_sources_fail_at_assembl
         peslite.Simulation(from_dict(tree))
 
 
-def test_instantaneous_measurement_has_no_duplicate_raw_conversion(monkeypatch):
-    import peslite.assembly.runtime as unit_module
-
+def test_instantaneous_measurement_reuses_the_adc_sample_boundary():
     sim = peslite.Simulation(from_dict(load_case()))
     sim.system.model.sync(0.0, sim.system.model.get_initial_values())
-    constructor = Mock(wraps=unit_module.ConverterMeasurement)
-    monkeypatch.setattr(unit_module, "ConverterMeasurement", constructor)
     sample = sim.units["charger.primary"]._instantaneous_measurement(0.0)
-    assert constructor.call_count == 1
+    assert isinstance(sample, peslite.ADCSample)
     assert sample.samples == ()
 
 

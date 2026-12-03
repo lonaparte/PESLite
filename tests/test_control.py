@@ -14,13 +14,17 @@ from peslite.assembly.syntax import from_dict, read_tree, runtime_changeable, to
 from peslite.assembly.control import CONTROL_INTERFACE
 from peslite.control import (ANGLE, DUTY_RATIO, FREQUENCY, I, I_AB, I_DQ,
                              LOOP_TYPES, POWER, V, V_AB, V_DQ, Filter, Integrator, Loop,
-                             Measurement, ModulationLimiter, OutputStage, PI, SignalType, SyncLaw,
+                             ModulationLimiter, OutputStage, PI, SignalType, SyncLaw,
                              complex_power, register_loop_type, unit_delay)
 from peslite.solver.model import ConfigError
 
 CONTROL = Path(peslite.control.__file__).parent
 QUIET = {"simulation.progress.enable": 0, "simulation.solver.linearisations": 0}
 FAST = {"events.connect_vsc.t": 0.0, "events.connect_vsc.ramp": 0.01}
+
+
+def _sample(t, u_g, i_c, u_dc):
+    return peslite.ADCSample(t=t, values={"u_g": u_g, "i_c": i_c, "u_dc": u_dc})
 
 
 @register_loop_type
@@ -138,9 +142,8 @@ def test_terminal_actuator_loop_replaces_current_control_and_modulation(gfl):
     controller = peslite.Simulation(params).unit().ctrl
 
     controller.command(True, 0.0)
-    output = controller(0.0, Measurement(
-        0.0, controller.p.base.v_phase_peak + 0j, 0j,
-        controller.p.dclink.vdc_ref, np.zeros(3),
+    output = controller(0.0, _sample(
+        0.0, controller.p.base.v_phase_peak + 0j, 0j, controller.p.dclink.vdc_ref,
     ))
 
     assert "CurrentLoop" not in controller.graph.nodes
@@ -362,20 +365,26 @@ def test_loop_registration_and_loop_owned_validation():
             peslite.Simulation(matching.replace(**changes))
 
 
-def test_adc_sample_and_controller_measurement_have_distinct_scopes():
+def test_adc_sample_is_the_single_sampled_controller_boundary():
     from peslite.assembly.adc import ADCSample
 
     assert peslite.ADCSample is ADCSample
-    assert Measurement.__module__ == "peslite.control.controller"
 
 
 def test_control_definitions_runtime_and_assembly_have_distinct_scopes():
-    from peslite.assembly.control import ControlGraph
+    from peslite.assembly.control import ControlGraph, control_profiles
+    from peslite.assembly.syntax import UnitTypeSpec
     from peslite.control import DCVoltageControl, VSCController
 
     assert DCVoltageControl.__module__ == "peslite.control.loops"
     assert VSCController.__module__ == "peslite.control.controller"
     assert ControlGraph.__module__ == "peslite.assembly.control"
+    assert not hasattr(UnitTypeSpec, "controller_factory")
+    assert {profile.name for profile in control_profiles("vsc")} >= {"gfl", "gfm"}
+    assert not {"dc", "current", "open_loop", "phase_shift", "resonant"} & {
+        profile.name for profile in control_profiles("vsc")
+    }
+    assert "dc" in {profile.name for profile in control_profiles("dc_converter")}
 
 
 @pytest.mark.parametrize("model", ["switching", "pwm_averaging", "averaging"])
@@ -433,8 +442,9 @@ def test_control_graph_has_one_typed_boundary_for_inputs_and_outputs(gfl):
             controller.input.u_g = cfg.base.v_phase_peak + 0j
             controller.set_outputs(0.0)
         else:
-            controller(0.0, Measurement(0.0, cfg.base.v_phase_peak + 0j, 0j,
-                                        cfg.dclink.vdc_ref, np.zeros(3)))
+            controller(0.0, _sample(
+                0.0, cfg.base.v_phase_peak + 0j, 0j, cfg.dclink.vdc_ref,
+            ))
         assert (controller.theta, controller.omega) == (0.5, 300.0)
         if controller.continuous:
             assert controller.command_theta == 0.5
@@ -466,8 +476,8 @@ def test_reference_changes_rewire_graph_outputs_and_frame(gfl, model):
         controller.input.u_g = cfg.base.v_phase_peak + 0j
         controller.set_outputs(0.0)
     else:
-        controller(0.0, Measurement(
-            0.0, cfg.base.v_phase_peak + 0j, 0j, cfg.dclink.vdc_ref, np.zeros(3),
+        controller(0.0, _sample(
+            0.0, cfg.base.v_phase_peak + 0j, 0j, cfg.dclink.vdc_ref,
         ))
 
     assert (controller.theta, controller.omega) == (0.5, 300.0)
@@ -551,8 +561,10 @@ def test_dc_voltage_control_owns_its_limit_in_both_execution_modes(gfl):
     sampled.command(True, 0.0)
     sampled.retune(gfl(**{"units.vsc.ctrl.loops.CurrentLoop.bandwidth": 250.0}).unit("vsc"),
                    ["ctrl.loops.CurrentLoop.bandwidth"], 0.0)
-    sampled(0.0, Measurement(0.0, sampled.p.base.v_phase_peak + 0j, 0j,
-                             0.6 * sampled.p.dclink.vdc_ref, np.zeros(3)))
+    sampled(0.0, _sample(
+        0.0, sampled.p.base.v_phase_peak + 0j, 0j,
+        0.6 * sampled.p.dclink.vdc_ref,
+    ))
     limit = sampled.graph._limits["CurrentLoop"][1]
     assert limit is sampled._terminal_limit and limit.pi is sampled.graph.nodes["CurrentLoop"].pi
     assert limit.limit == pytest.approx(0.6 * sampled._terminal_limit_scale)

@@ -10,7 +10,6 @@ from conftest import EXAMPLES
 from peslite.assembly.syntax import ConfigError, from_dict, read_tree, to_dict
 from peslite.components import RLBranch, SeriesRLC
 from peslite.assembly.elements import ELEMENT_TYPES, Element
-from peslite.control import Measurement
 from peslite.solver import netlist as nl
 
 
@@ -34,7 +33,11 @@ def _line(tree):
 
 
 def _measurement(p, t):
-    return Measurement(t, 0j, 0j, p.unit("vsc").dclink.vdc_ref, np.zeros(3))
+    return peslite.ADCSample(t=t, values={
+        "u_g": 0j,
+        "i_c": 0j,
+        "u_dc": p.unit("vsc").dclink.vdc_ref,
+    })
 
 
 class _PassiveShunt(Element):

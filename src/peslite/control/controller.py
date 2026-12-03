@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import cmath
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping, Protocol, runtime_checkable
 
@@ -21,33 +21,14 @@ from ..solver.energy import Port
 from .blocks import abc2complex, phases, smoothstep
 from .modulation import CONFIGURED, OutputStage
 
-__all__ = ["Measurement", "ConverterMeasurement", "ControlMeasurement", "ControlOutput",
-           "BridgeControlOutput", "Controller", "Startup", "ContinuousStartup",
+__all__ = ["ControlOutput", "Controller", "Startup", "ContinuousStartup",
            "VSCController", "GraphController"]
 
 
 # ------------------------------------------------------------------ the interface
 
 @dataclass
-class Measurement:
-    """SI sample at ``t``: peak-scaled alpha-beta AC vectors (V, A) and DC voltage (V).
-
-    Windowed channels hold means over ``(t - T_avg, t]``. ``samples`` holds the instantaneous
-    ADC conversions in chronological order, including the conversion at ``t``; an instantaneous
-    entry has no nested samples. ``i_abc`` is always derived from the final conversion.
-    """
-
-    t: float
-    u_g: complex  # PCC voltage (V)
-    i_c: complex  # converter current (A), positive out of the bridge
-    u_dc: float  # dc-link voltage (V)
-    i_abc: NDArray[np.float64]  # instantaneous phase currents (A)
-    extras: dict[str, float] = field(default_factory=dict)
-    samples: tuple["Measurement", ...] = ()
-
-
-@dataclass
-class ControlMeasurement:
+class _ControlMeasurement:
     """Controller-side sample in pu: alpha-beta AC vectors on peak phase bases, DC voltage on ``vdc_ref``.
 
     ``t`` is in s.
@@ -57,62 +38,30 @@ class ControlMeasurement:
     u_g: complex
     i_c: complex
     u_dc: float
-    i_abc: NDArray[np.float64]
-
-
-def _command_value(output, name):
-    commands = output.__dict__.get("commands") or ()
-    if name in commands:
-        return commands[name]
-    raise AttributeError(f"{type(output).__name__!r} has no command {name!r}")
 
 
 @dataclass
 class ControlOutput:
-    """Result of one controller call.
+    """Canonical bridge commands and lifecycle results of one controller call.
 
-    ``d_abc`` and ``gates`` go through the PWM registers. ``startup_complete`` reports that the
-    controller's start-up ramp has finished; the owning unit decides how to use it.
+    Commands use the public names declared by :class:`ControlInterface`. ``d_abc`` and ``duty``
+    are ordinary views of that mapping, not separate controller protocols. ``startup_complete``
+    reports that the controller's start-up ramp has finished; the owning unit decides how to use
+    it.
     ``theta`` (rad) and ``omega`` (rad/s): the controller's synchronization angle and frequency,
     required by synchronous modulators; ``None`` allows only asynchronous modulation.
     """
 
-    d_abc: NDArray[np.float64]  # duty ratios of phases a, b, c in [0, 1]
+    commands: dict[str, Any]
     log: dict[str, float] | None = None
     theta: float | None = None  # synchronization angle (rad)
     omega: float | None = None  # synchronization frequency (rad/s)
     gates: bool = True
     startup_complete: bool = True
-    commands: dict[str, float] | None = None
 
-    __getattr__ = _command_value
-
-
-@dataclass(init=False)
-class BridgeControlOutput:
-    """One canonical command mapping and the common sampled-control lifecycle outputs.
-
-    ``duty`` remains a constructor argument and property for existing scalar controllers; it
-    reads and writes the same mapping used by every other modulation command.
-    """
-
-    commands: dict[str, float]
-    log: dict[str, float] | None
-    theta: float | None
-    omega: float | None
-    gates: bool
-    startup_complete: bool
-
-    def __init__(self, duty: float | None = None, log=None, theta=None, omega=None,
-                 gates: bool = True, startup_complete: bool = True,
-                 commands: Mapping[str, float] | None = None):
-        self.commands = commands if isinstance(commands, dict) else dict(commands or {})
-        if duty is not None:
-            if "duty" in self.commands and self.commands["duty"] != duty:
-                raise ValueError("conflicting duty commands")
-            self.commands["duty"] = duty
-        self.log, self.theta, self.omega = log, theta, omega
-        self.gates, self.startup_complete = gates, startup_complete
+    @property
+    def d_abc(self) -> NDArray[np.float64]:
+        return np.asarray([self.commands[name] for name in ("d_a", "d_b", "d_c")])
 
     @property
     def duty(self):
@@ -122,19 +71,18 @@ class BridgeControlOutput:
     def duty(self, value):
         self.commands["duty"] = value
 
-    __getattr__ = _command_value
-
-
 @runtime_checkable
 class Controller(Protocol):
-    """Sampled controller ``(t, Measurement) -> ControlOutput``.
+    """Sampled controller ``(t, ADCSample) -> ControlOutput``.
 
-    Optional host-facing methods are ``initialize``, ``command``, ``track``, ``retune``, state access and
-    ``summary``; the required target interface is only the sampled call. Protection is deliberately
-    outside this interface.
+    ``control_inputs`` exposes the same physical sample through the graph's public input names.
+    Optional host-facing methods are ``initialize``, ``command``, ``track``, ``retune``, state
+    access and ``summary``. Protection is deliberately outside this interface.
     """
 
     def __call__(self, t: float, meas: Any) -> Any: ...
+
+    def control_inputs(self, values: Mapping[str, complex | float]) -> dict[str, Any]: ...
 
 
 
@@ -580,7 +528,7 @@ class VSCController(_GraphRuntime):
             _ContinuousControlInput(u_g=0j, i_c=0j, u_dc=self.p.dclink.vdc_ref),
             _ContinuousControlOutput(q=0j),
         )
-        self._continuous_meas = ControlMeasurement(0.0, 0j, 0j, 1.0, np.zeros(3))
+        self._continuous_meas = _ControlMeasurement(0.0, 0j, 0j, 1.0)
         self._last_control_meas = self._continuous_meas
 
     def _loop_retuned(self, name=None):
@@ -614,25 +562,37 @@ class VSCController(_GraphRuntime):
         if self.continuous:
             self._store_continuous_nodes()
 
-    # ------------------------------------------------------------ one sample
-    def _pu(self, meas: Measurement) -> ControlMeasurement:
-        """The SI sample in the unit's pu bases."""
-        if not isinstance(meas, Measurement):
-            raise TypeError("the controller takes an SI Measurement, not an already normalized sample")
-        return ControlMeasurement(meas.t, meas.u_g / self.v_base, meas.i_c / self.i_base,
-                                  meas.u_dc / self.v_dc_base, meas.i_abc / self.i_base)
+    def control_inputs(self, values: Mapping[str, complex | float]) -> dict[str, Any]:
+        """Convert named SI measurements to this graph's public pu inputs."""
+        return {
+            "meas.u_g": values["u_g"] / self.v_base,
+            "meas.i_c": values["i_c"] / self.i_base,
+            "meas.u_dc": values["u_dc"] / self.v_dc_base,
+        }
 
-    def _raw_log(self, meas: Measurement, theta: float) -> dict[str, float]:
+    # ------------------------------------------------------------ one sample
+    def _pu(self, meas) -> _ControlMeasurement:
+        """The SI sample in the unit's pu bases."""
+        values = meas.values
+        return _ControlMeasurement(
+            meas.t,
+            complex(values["u_g"]) / self.v_base,
+            complex(values["i_c"]) / self.i_base,
+            float(values["u_dc"]) / self.v_dc_base,
+        )
+
+    def _raw_log(self, meas, theta: float) -> dict[str, float]:
         """The pre-average sample in the ``theta`` frame as ``*_raw_pu`` log entries (empty if not averaged)."""
         out: dict[str, float] = {}
         reading = meas.samples[-1] if meas.samples else meas
-        if reading.u_g != meas.u_g or reading.i_c != meas.i_c:
+        values, raw = meas.values, reading.values
+        if raw["u_g"] != values["u_g"] or raw["i_c"] != values["i_c"]:
             rot = cmath.exp(-1j * theta)
-            v, i = reading.u_g * rot, reading.i_c * rot
+            v, i = raw["u_g"] * rot, raw["i_c"] * rot
             out.update({"vd_raw_pu": v.real / self.v_base, "vq_raw_pu": v.imag / self.v_base,
                         "id_raw_pu": i.real / self.i_base, "iq_raw_pu": i.imag / self.i_base})
-        if reading.u_dc != meas.u_dc:
-            out["vdc_raw_pu"] = reading.u_dc / self.v_dc_base
+        if raw["u_dc"] != values["u_dc"]:
+            out["vdc_raw_pu"] = raw["u_dc"] / self.v_dc_base
         return out
 
     def log_names(self) -> tuple[str, ...]:
@@ -657,7 +617,7 @@ class VSCController(_GraphRuntime):
         """Return graph sources for control-family-specific log fields."""
         return self._mode_log_sources
 
-    def _mode_log(self, t: float, meas: ControlMeasurement) -> dict[str, float]:
+    def _mode_log(self, t: float, meas: _ControlMeasurement) -> dict[str, float]:
         """Evaluate the control-family-specific part of one controller log."""
         graph = self.graph
         values = {
@@ -732,7 +692,8 @@ class VSCController(_GraphRuntime):
             self.last_log = log
         commands = ({port: self.graph.output(port, control_meas) for port in self._carried_outputs}
                     if self._carried_outputs else None)
-        return ControlOutput(duty, log=log, theta=self.theta, omega=self.omega,
+        commands = {**dict(zip(("d_a", "d_b", "d_c"), duty)), **(commands or {})}
+        return ControlOutput(log=log, theta=self.theta, omega=self.omega,
                              gates=gates, startup_complete=startup.complete, commands=commands)
 
     # ------------------------------------------------------------ continuous ODE
@@ -847,7 +808,7 @@ class VSCController(_GraphRuntime):
 
 
 @dataclass
-class ConverterMeasurement:
+class _ConverterMeasurement:
     """SI sample at a scalar converter's public control boundary."""
 
     t: float = 0.0
@@ -856,7 +817,6 @@ class ConverterMeasurement:
     vin: float = 0.0
     duty_feedforward: float = 0.0
     power: float | None = None
-    samples: tuple["ConverterMeasurement", ...] = ()
 
 
 class _ConverterControlInput(Bag):
@@ -908,11 +868,12 @@ class GraphController(_GraphRuntime):
         self._logs_loop_outputs = any(
             source in self.graph.values for source in self._log_sources.values()
         )
-        self._last_measurement = ConverterMeasurement(vin=cfg.dclink.vdc_ref)
+        self._last_measurement = _ConverterMeasurement(vin=cfg.dclink.vdc_ref)
         self._command_ports = tuple(port for port in self.graph.interface.outputs
                                     if port != "enable" and port in self.graph.outputs)
         self._last_outputs = {port: (topology.neutral_duty if port == "duty" else 0.0)
                               for port in self._command_ports}
+        self.theta = self.omega = None
         if self.continuous:
             self._install_flow_state(
                 _ConverterControlInput(current=0.0, voltage=0.0, vin=cfg.dclink.vdc_ref,
@@ -920,20 +881,25 @@ class GraphController(_GraphRuntime):
                 _ContinuousControlOutput(q=topology.zero),
             )
 
-    def control_inputs(self, current, voltage, vin, power=None) -> dict[str, Any]:
+    def control_inputs(self, values: Mapping[str, float | complex]) -> dict[str, Any]:
         """Return canonical measurements and converter feedforward at the control boundary."""
-        measurement = self._measurement(current, voltage, vin, power=power)
+        measurement = self._measurement(
+            values["current"],
+            values["voltage"],
+            values["vin"],
+            power=values.get("power"),
+        )
         return {name: getattr(measurement, name.partition(".")[2])
                 for name in self.graph.interface.inputs
                 if name.startswith("meas.")}
 
     def _measurement(self, current: float, voltage: float, vin: float,
-                     target: ConverterMeasurement | None = None,
-                     power: float | None = None) -> ConverterMeasurement:
+                     target: _ConverterMeasurement | None = None,
+                     power: float | None = None) -> _ConverterMeasurement:
         if self._needs_power and power is None:
             raise ValueError("meas.power requires a measured electrical-port power in watts")
         current, voltage, vin, feedforward = self._input_values(current, voltage, vin)
-        measurement = target if target is not None else ConverterMeasurement()
+        measurement = target if target is not None else _ConverterMeasurement()
         measurement.current = current
         measurement.voltage = voltage
         measurement.vin = vin
@@ -946,7 +912,7 @@ class GraphController(_GraphRuntime):
         """Receive the power measured at the converter's external electrical port."""
         self._bound_power = True
 
-    def _flow_measurement(self) -> ConverterMeasurement:
+    def _flow_measurement(self) -> _ConverterMeasurement:
         power = self.input.power if self._needs_power else None
         return self._measurement(
             self.input.current, self.input.voltage, self.input.vin, self._last_measurement,
@@ -954,7 +920,7 @@ class GraphController(_GraphRuntime):
         )
 
     def sample(self, t: float, current: float, voltage: float, vin: float,
-               power: float | None = None) -> BridgeControlOutput:
+               power: float | None = None) -> ControlOutput:
         """Evaluate one sampled control interrupt from physical plant values."""
         if self.continuous:
             raise RuntimeError("an ideal averaged converter controller is evaluated by the ODE solver")
@@ -964,31 +930,44 @@ class GraphController(_GraphRuntime):
         self.graph.sample(t, measurement)
         outputs = {port: float(self.graph.output(port, measurement))
                    for port in self._command_ports}
+        self.theta, self.omega = outputs.get("theta"), outputs.get("omega")
         self._last_measurement, self._last_outputs = measurement, outputs
         gates = self.startup.active and (
             "enable" not in self.graph.outputs
             or bool(self.graph.output("enable", measurement))
         )
         log = self._log(outputs, gates) if self.logging else None
-        return BridgeControlOutput(
+        return ControlOutput(
             log=log,
             gates=gates,
             startup_complete=self.startup.complete,
+            theta=self.theta,
+            omega=self.omega,
             commands=outputs,
         )
 
-    def __call__(self, t: float, meas) -> BridgeControlOutput:
-        return self.sample(t, meas.current, meas.voltage, meas.vin, getattr(meas, "power", None))
+    def __call__(self, t: float, meas) -> ControlOutput:
+        values = meas.values
+        return self.sample(
+            t,
+            float(values["current"]),
+            float(values["voltage"]),
+            float(values["vin"]),
+            values.get("power"),
+        )
 
     def set_outputs(self, t: float) -> None:
         self._sync_continuous_nodes()
         self.startup.at(t)
         measurement = self._flow_measurement()
         self.graph.flow(t, measurement, derivatives=self._derivatives)
-        duty = float(self.graph.output("duty", measurement))
+        outputs = {port: float(self.graph.output(port, measurement))
+                   for port in self._command_ports}
+        duty = outputs["duty"]
         self.output.q = self.topology.state_from_duty(duty) if self.startup.active else self.topology.zero
         self._last_measurement = measurement
-        self._last_outputs["duty"] = duty
+        self._last_outputs = outputs
+        self.theta, self.omega = outputs.get("theta"), outputs.get("omega")
 
     def _log(self, outputs: Mapping[str, float], active: bool) -> dict[str, float]:
         measurement = self._last_measurement

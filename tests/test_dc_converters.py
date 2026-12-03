@@ -12,7 +12,7 @@ from peslite.assembly.runtime import ConverterRuntime
 from peslite.assembly.syntax import ConfigError, from_dict, to_dict
 from peslite.components import HalfBridge, HalfBridgeDiodeConduction, PWMAveragingModel
 from peslite.solver.commutation import Commutation
-from peslite.control import (BridgeControlOutput, DCVoltageControl, GraphController,
+from peslite.control import (ControlOutput, DCVoltageControl, GraphController,
                              InductorCurrentControl, Startup)
 from peslite.solver.netlist import CurrentState, Dissipation, Inductor, VoltageSource
 
@@ -172,11 +172,14 @@ class _FixedDutyController:
     def command(self, run, ramp=0.0):
         self.startup.command(run, ramp)
 
+    def control_inputs(self, _values):
+        return {}
+
     def __call__(self, _t, _measurement):
         if self.startup.in_progress:
             self.startup.advance()
-        return BridgeControlOutput(
-            duty=self.duty,
+        return ControlOutput(
+            commands={"duty": self.duty},
             gates=self.startup.active,
             startup_complete=self.startup.complete,
         )
@@ -591,8 +594,12 @@ def test_control_feedforward_depends_on_bridge_structure_not_an_application_name
     half = peslite.Simulation(_case()).unit().ctrl
     full = peslite.Simulation(_case(bridge_type="full_bridge", lower_controlled=True)).unit().ctrl
 
-    assert half.control_inputs(1.0, 12.0, 48.0)["meas.duty_feedforward"] == pytest.approx(0.25)
-    assert full.control_inputs(1.0, 12.0, 48.0)["meas.duty_feedforward"] == pytest.approx(0.625)
+    assert half.control_inputs({"current": 1.0, "voltage": 12.0, "vin": 48.0})[
+        "meas.duty_feedforward"
+    ] == pytest.approx(0.25)
+    assert full.control_inputs({"current": 1.0, "voltage": 12.0, "vin": 48.0})[
+        "meas.duty_feedforward"
+    ] == pytest.approx(0.625)
 
 
 def test_explicit_half_bridge_orientation_sets_the_named_bus_and_boost_feedforward():
@@ -602,7 +609,9 @@ def test_explicit_half_bridge_orientation_sets_the_named_bus_and_boost_feedforwa
     assert unit.bridge.topology.reverse_port
     assert ("converter.bus.power", unit.branch_f.port2) in unit.port_bindings()
     assert ("input", unit.branch_f.port1) in unit.port_bindings()
-    assert unit.ctrl.control_inputs(2.0, 48.0, 24.0)["meas.duty_feedforward"] == pytest.approx(0.5)
+    assert unit.ctrl.control_inputs({"current": 2.0, "voltage": 48.0, "vin": 24.0})[
+        "meas.duty_feedforward"
+    ] == pytest.approx(0.5)
 
 
 def test_averaged_boost_enters_dcm_from_its_operating_point():
@@ -797,7 +806,7 @@ def test_dc_converter_uses_the_common_adc_and_protection_runtime(tmp_path):
 
 
 def test_dc_converter_rejects_protection_without_a_physical_signal():
-    with pytest.raises(ConfigError, match="does not provide the required signal"):
+    with pytest.raises(ConfigError, match="control graph does not provide omega"):
         _case().replace(**{
             "units.converter.protection.frequency.enable": 1,
             "units.converter.protection.frequency.limit": 1.0,

@@ -10,7 +10,7 @@ import peslite
 from conftest import EXAMPLES
 from peslite.assembly.syntax import (DCVoltageLimitParams, FrequencyLimitParams, OvercurrentParams,
                                      ProtectionParams, VoltageLimitParams)
-from peslite.control import Measurement, Startup
+from peslite.control import Startup
 from peslite.control.blocks import smoothstep
 
 
@@ -66,8 +66,11 @@ def test_controller_needs_only_samples_and_host_commands(gfl):
     voltage, w0 = cfg.base.v_phase_peak, cfg.base.w0
 
     def sample(k):
-        return Measurement(k * T, voltage * cmath.exp(1j * w0 * k * T), 0j,
-                           cfg.dclink.vdc_ref, np.zeros(3))
+        return peslite.ADCSample(t=k * T, values={
+            "u_g": voltage * cmath.exp(1j * w0 * k * T),
+            "i_c": 0j,
+            "u_dc": cfg.dclink.vdc_ref,
+        })
 
     controller.command(False)
     output = controller(0.0, sample(0))
@@ -110,7 +113,11 @@ def test_presynchronisation_does_not_seed_a_pwm_start_integrator():
     controller = peslite.make_controller(cfg)
     sync = controller.graph.nodes["PSC"]
     sync.v_int = 4.0
-    controller.track(Measurement(0.0, cfg.base.v_phase_peak, 0j, cfg.dclink.vdc_ref, np.zeros(3)))
+    controller.track(peslite.ADCSample(t=0.0, values={
+        "u_g": cfg.base.v_phase_peak,
+        "i_c": 0j,
+        "u_dc": cfg.dclink.vdc_ref,
+    }))
     assert sync.v_int == 0.0
 
 

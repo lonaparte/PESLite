@@ -340,10 +340,10 @@ def _converter(u, base, where: str):
                 "so a trip could not act on it"
             )
         _switched(criterion, f"{where}.protection.{name}")
-        if criterion.enable and name not in spec.protection_criteria:
+        if (criterion.enable and name in ("frequency", "rocof")
+                and (u.ctrl is None or "omega" not in control_profile(u.ctrl).interface.outputs)):
             raise ConfigError(
-                f"{where}.protection.{name}: unit type {u.type!r} does not provide "
-                "the required signal"
+                f"{where}.protection.{name}: the control graph does not provide omega"
             )
     if not math.isfinite(protection.hold) or protection.hold < 0:
         raise ConfigError(

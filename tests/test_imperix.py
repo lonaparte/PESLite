@@ -14,13 +14,15 @@ import peslite
 from peslite.assembly import imperix
 from peslite.assembly.imperix import build_project
 from peslite.components.bridge import make_topology
-from peslite.control.blocks import phases
-from peslite.control.controller import Measurement, VSCController
 from peslite.cli import main
 from conftest import EXAMPLES
 from test_cpp_export import _compiler, _run_generated
 
 pytestmark = pytest.mark.long
+
+
+def _sample(t, **values):
+    return peslite.ADCSample(t=t, values=values)
 
 
 def _simulation(name="buck"):
@@ -85,18 +87,18 @@ def test_generated_controller_matches_python_loops_states_and_duties(name, varia
         unit.ctrl.command(True, 0.0)
         for index in range(24):
             t = index * unit.cfg.ctrl.period
-            if isinstance(unit.ctrl, VSCController):
+            if "meas.u_g" in unit.ctrl.interface.inputs:
                 rot = np.exp(1j * unit.cfg.base.w0 * t)
                 values = dict(u_g=unit.cfg.base.v_phase_peak * rot,
                               i_c=0.05 * unit.cfg.base.i_phase_peak * rot,
                               u_dc=unit.cfg.dc_base.v)
-                meas = Measurement(t, **values, i_abc=np.array(phases(values["i_c"])))
+                meas = _sample(t, **values)
             else:
                 values = dict(current=1.0 + index * 0.001, voltage=unit.cfg.dclink.vdc_ref * 0.8,
                               vin=unit.cfg.dclink.vdc_ref)
                 if "power" in unit.ports.readers:
                     values["power"] = 150.0
-                meas = SimpleNamespace(t=t, **values)
+                meas = _sample(t, **values)
             output = unit.ctrl(t, meas)
             duties = unit.bridge.topology.command_duties(output)
             expected.append(tuple(duties))
@@ -143,7 +145,7 @@ def test_imperix_dead_time_compensation_preconditions_the_pwm_command(tmp_path):
         "i_c": complex(0.05 * unit.cfg.base.i_phase_peak, 0.0),
         "u_dc": unit.cfg.dc_base.v,
     }
-    measurement = Measurement(0.0, **values, i_abc=np.array(phases(values["i_c"])))
+    measurement = _sample(0.0, **values)
     output = unit.ctrl(0.0, measurement)
     duties = tuple(unit.bridge.topology.command_duties(output))
     expected = unit.bridge.compensated(duties, values["i_c"])
@@ -1123,7 +1125,7 @@ def test_event_target_retunes_only_through_the_existing_sdk_parameter(event_t, t
                              index * unit.cfg.ctrl.period)
             lines.append(f"{symbol} = 36.0f;")
         t = (index + 0.5) * unit.cfg.ctrl.period
-        output = unit.ctrl(t, SimpleNamespace(t=t, current=1.0, voltage=23.0, vin=48.0))
+        output = unit.ctrl(t, _sample(t, current=1.0, voltage=23.0, vin=48.0))
         expected.append(unit.bridge.topology.command_duties(output))
         lines += ['assert(UserInterrupt() == SAFE);',
                   "for (double duty : control_converter.duty) std::cout << duty << ' ';",
@@ -1264,7 +1266,7 @@ def test_online_gains_refresh_coefficients_without_resetting_loop_state(variable
             lines += [f"param_units_converter_{imperix._identifier(key)} = {value!r};"
                       for key, value in changes.items()]
         t = (index + 0.5) * unit.cfg.ctrl.period
-        output = unit.ctrl(t, SimpleNamespace(t=t, current=1.0, voltage=23.0, vin=48.0))
+        output = unit.ctrl(t, _sample(t, current=1.0, voltage=23.0, vin=48.0))
         expected.append(unit.bridge.topology.command_duties(output))
         lines += ['if (UserInterrupt() != SAFE) return 2;',
                   "for (double value : control_converter.duty) std::cout << value << ' ';",
@@ -1349,12 +1351,12 @@ def test_ac_and_nested_wpt_gains_retune_through_the_same_parameter_store(name, k
             lines += [f"candidate.param_units_{tag}_{imperix._identifier(path)} = {value!r};"
                       for path, value in paths.items()]
             lines.append('if (!set_parameters(candidate)) return 1;')
-        if isinstance(unit.ctrl, VSCController):
+        if "meas.u_g" in unit.ctrl.interface.inputs:
             values = dict(u_g=320.0 + 0j, i_c=1.0 + 0j, u_dc=unit.cfg.dc_base.v)
-            meas = Measurement(t, **values, i_abc=np.array(phases(values["i_c"])))
+            meas = _sample(t, **values)
         else:
             values = dict(current=1.0, voltage=320.0, vin=400.0, power=150.0)
-            meas = SimpleNamespace(t=t, **values)
+            meas = _sample(t, **values)
         expected.append(unit.bridge.topology.command_duties(unit.ctrl(t, meas)))
         lines += ['{', f'Controller_{tag}::Measurements m;']
         for channel, value in values.items():

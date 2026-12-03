@@ -408,12 +408,12 @@ def test_body_diode_conducts_outside_the_two_gate_overlap():
 def test_clock_and_carried_commands_do_not_depend_on_phase_shift_modulation():
     from peslite.components.bridge import HalfBridge, SwitchingModel
     from peslite.components.pwm import CarrierComparison
-    from peslite.control.controller import BridgeControlOutput
+    from peslite.control.controller import ControlOutput
 
     modulator = CarrierComparison(100e3, phase=0.25)
     modulator.carried = ("scc_angle",)
     bridge = SwitchingModel(1e-5, 1e-5, 0.0, 0.0, 0.0, 1e-5, modulator, HalfBridge())
-    output = BridgeControlOutput(commands={"duty": 0.4, "scc_angle": 1.2})
+    output = ControlOutput(commands={"duty": 0.4, "scc_angle": 1.2})
     bridge.reset(bridge.command_registers(output), on=True)
     sequence = bridge.load(0.0)
     assert bridge.modulation_width == 1

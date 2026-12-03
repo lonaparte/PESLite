@@ -18,7 +18,6 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 
-from ..control.controller import VSCController
 from .cpp import (_CONTROL_MATH, _CPP_TYPES, _MOVING_WINDOW, _ControlGenerator, _Expression,
                   _ModelGenerator, _ProtectionGenerator,
                   _controller_implementation, _identifier, _literal, _number,
@@ -255,19 +254,23 @@ class _ImperixControlGenerator(_ProtectionGenerator, _ControlGenerator):
         off = self._controller_command_lines(False, 0.0)
         lines = self._sampled_measurement_lines()
         lines += self._sampled_loop_lines()
-        if isinstance(self.ctrl, VSCController):
-            output = SimpleNamespace(d_abc=tuple(
-                _Expression(self.source(self.graph.outputs[port]), "real")
+        if "meas.u_g" in self.graph.interface.inputs:
+            output = SimpleNamespace(commands={
+                port: _Expression(self.source(self.graph.outputs[port]), "real")
                 for port in ("d_a", "d_b", "d_c")
-            ))
+            })
             voltage = "std::abs(meas_u_g)"
             frequency = f"({self.source(self.graph.outputs['omega'])} - {_number(self.cfg.base.w0)}) / (2.0 * pi)"
             vdc_error = f"meas_u_dc - {self._reference('vdc_ref_pu', 1.0)}"
         else:
-            output = SimpleNamespace(**{port: _Expression(self.source(port), "real")
-                                        for port in self.graph.interface.outputs})
+            output = SimpleNamespace(commands={
+                port: _Expression(self.source(port), "real")
+                for port in self.graph.interface.outputs
+            })
             voltage = f"std::abs(meas_voltage) / {_number(self.cfg.dc_base.v)}"
-            frequency = "0.0"
+            omega = self.graph.outputs.get("omega")
+            frequency = ("0.0" if omega is None else
+                         f"({self.source(omega)} - {_number(self.cfg.base.w0)}) / (2.0 * pi)")
             dc_value = self.model.value(self.unit.dclink.output, "u")
             dc_channel = next((key for key, value in channels.items() if value.code == dc_value), None)
             if dc_channel is None and self.cfg.protection.dc_voltage.enable:

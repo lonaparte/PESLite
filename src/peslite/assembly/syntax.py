@@ -361,11 +361,10 @@ class UnitTypeSpec:
     default_port: str | None = None
     ports: tuple[str, ...] = ()
     phases: int
+    power_domain: str | None = None
     bridge_types: frozenset[str] = frozenset()
     measurement_channels: frozenset[str] = frozenset()
     current_channel: str | None = None
-    protection_criteria: frozenset[str] = frozenset()
-    controller_factory: Callable[..., Any] | None = None
     validator: Callable[..., None]
     assembler: Callable[..., Any]
 
@@ -1367,11 +1366,13 @@ def _explicit_profile(data: dict, path: str, unit_kind: str,
                       loops: dict[str, Any]) -> ControlTypeSpec:
     """Derive one typed boundary from an explicit graph without inventing controller families."""
     profiles = control_profiles(unit_kind)
-    factory = unit_type(unit_kind).controller_factory
-    if factory is None:
+    factories = {profile.controller_factory for profile in profiles if profile.requires_loops
+                 if profile.controller_factory is not None}
+    if len(factories) != 1:
         raise ConfigError(
-            f"{path}: unit type {unit_kind!r} does not define a controller runtime"
+            f"{path}: compatible control profiles do not define one controller runtime"
         )
+    factory, = factories
 
     connections = data.get("connections", {})
     outputs = data.get("outputs", {})
@@ -1445,7 +1446,6 @@ def _explicit_profile(data: dict, path: str, unit_kind: str,
     return ControlTypeSpec(
         name="explicit",
         references=reference_schema,
-        unit_types=frozenset((unit_kind,)),
         interface=interface,
         wiring=explicit_wiring,
         log_sources=MappingProxyType({}),
@@ -1468,7 +1468,7 @@ def _build_control_params(data: Any, path: str, base: BaseValues,
     values["loops"] = loops
     spec = (_explicit_profile(values, path, unit_type, loops) if kind is None
             else control_type(kind, f"{path}.type"))
-    if kind is not None and unit_type not in spec.unit_types:
+    if kind is not None and spec not in control_profiles(unit_type):
         raise ConfigError(
             f"{path}.type: unit type {unit_type!r} cannot use control type {kind!r}"
         )

@@ -15,7 +15,7 @@ from peslite.control.loops import SRFPLL
 from peslite.addons.functions.online_analysis import energy_closure, small_signal
 from peslite.addons.functions.plotting import plot_result
 from peslite.assembly.syntax import from_dict, read_initial
-from peslite.control import ConverterMeasurement, Measurement, register_loop_type
+from peslite.control import register_loop_type
 from peslite.addons.control.mpc import MPCResult
 from peslite.addons.control.mpc import PredictiveCurrentControl
 from test_dc_converters import _case as dc_case
@@ -247,12 +247,14 @@ def test_ac_predictor_matches_independent_sinusoidal_forcing_integral(case):
     host.startup.advance()
     controller.previous_enabled = True
     controller.previous_input[:] = [1, 0, 0]
-    measurement = Measurement(10e-6, 420 + 150j, 20 - 5j, 1500.0, np.zeros(3))
+    measurement = peslite.ADCSample(t=10e-6, values={
+        "u_g": 420 + 150j, "i_c": 20 - 5j, "u_dc": 1500.0,
+    })
     inputs = {
-        "v": measurement.u_g / params.base.v_phase_peak,
-        "i": measurement.i_c / params.base.i_phase_peak,
-        "u_dc": measurement.u_dc / params.unit("vsc").dc_base.v,
-        "frame": np.angle(measurement.u_g),
+        "v": measurement.values["u_g"] / params.base.v_phase_peak,
+        "i": measurement.values["i_c"] / params.base.i_phase_peak,
+        "u_dc": measurement.values["u_dc"] / params.unit("vsc").dc_base.v,
+        "frame": np.angle(measurement.values["u_g"]),
         "omega": params.base.w0,
         "id_ref": 0.3,
         "iq_ref": 0.0,
@@ -267,13 +269,13 @@ def test_ac_predictor_matches_independent_sinusoidal_forcing_integral(case):
 
     def derivative_forcing(t):
         converter = old_voltage if t < delay else new_voltage
-        terminal = measurement.u_g * np.exp(1j * params.base.w0 * t)
+        terminal = measurement.values["u_g"] * np.exp(1j * params.base.w0 * t)
         return np.exp(-R * (T - t) / L) * (converter - terminal) / L
 
     forcing = sum(quad(lambda t: derivative_forcing(t).real, left, right, epsabs=1e-11)[0]
                   + 1j * quad(lambda t: derivative_forcing(t).imag, left, right, epsabs=1e-11)[0]
                   for left, right in ((0, delay), (delay, T)))
-    expected = np.exp(-R * T / L) * measurement.i_c + forcing
+    expected = np.exp(-R * T / L) * measurement.values["i_c"] + forcing
     np.testing.assert_allclose(predicted[:2], [expected.real, expected.imag], rtol=1e-12, atol=1e-10)
 
 
@@ -382,21 +384,21 @@ def test_prediction_does_not_mutate_plant_or_adc_measurement(case):
     host.command(True)
     host.startup.advance()
     before = simulation.system.get_state()
-    measurement = Measurement(0.0, 500 + 20j, 10 + 2j, 1500.0, np.array([10.0, -3.0, -7.0]))
+    measurement = peslite.ADCSample(t=0.0, values={
+        "u_g": 500 + 20j, "i_c": 10 + 2j, "u_dc": 1500.0,
+    })
     original = copy.deepcopy(measurement)
     controller.solve(0.0, {
-        "v": measurement.u_g / simulation.p.base.v_phase_peak,
-        "i": measurement.i_c / simulation.p.base.i_phase_peak,
-        "u_dc": measurement.u_dc / simulation.p.unit("vsc").dc_base.v,
-        "frame": np.angle(measurement.u_g),
+        "v": measurement.values["u_g"] / simulation.p.base.v_phase_peak,
+        "i": measurement.values["i_c"] / simulation.p.base.i_phase_peak,
+        "u_dc": measurement.values["u_dc"] / simulation.p.unit("vsc").dc_base.v,
+        "frame": np.angle(measurement.values["u_g"]),
         "omega": simulation.p.base.w0,
         "id_ref": 0.3,
         "iq_ref": 0.0,
     })
     assert simulation.system.get_state() == before
-    assert measurement.u_g == original.u_g
-    assert measurement.i_c == original.i_c
-    np.testing.assert_array_equal(measurement.i_abc, original.i_abc)
+    assert measurement == original
 
 
 def test_current_limit_is_enforced_in_predictions_and_representative_averaged_transient(monkeypatch, tmp_path):
@@ -504,7 +506,9 @@ def test_retune_preserves_applied_input_history_but_fallback_uses_new_bounds(
         lambda _t, _inputs: MPCResult(False, None, None, None, None, "solver_failure"),
     )
     host.command(True)
-    output = host(0.0, ConverterMeasurement(current=1.0, voltage=24.0, vin=48.0))
+    output = host(0.0, peslite.ADCSample(
+        t=0.0, values={"current": 1.0, "voltage": 24.0, "vin": 48.0},
+    ))
 
     assert output.duty == 0.0
     assert output.gates
@@ -524,7 +528,9 @@ def test_infeasible_current_constraint_uses_admissible_fallback(fallback):
     host.command(True)
     controller.previous_input[:] = 0.3
     controller.previous_enabled = True
-    output = host(0.0, ConverterMeasurement(current=100.0, voltage=24.0, vin=48.0))
+    output = host(0.0, peslite.ADCSample(
+        t=0.0, values={"current": 100.0, "voltage": 24.0, "vin": 48.0},
+    ))
     assert not controller.last_result.success
     assert controller.fallback_count == 1
     assert output.duty == pytest.approx(0.3 if fallback == "hold" else 0.4)

@@ -1,6 +1,7 @@
 import math
 from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,11 +12,20 @@ from peslite.addons.functions.reference_signals import (
 )
 from peslite.assembly.cpp import _validate_native_control_graph
 from peslite.assembly.syntax import from_dict, read_initial, read_tree, to_dict
-from peslite.control import ControlMeasurement
 from peslite.solver import TableSignal
-from peslite.control.controller import ConverterMeasurement
 from peslite.solver import ConfigError
 from peslite.solver.timing import TIME_EPS
+
+
+def _dc_measurement(current=0.0, voltage=0.0, vin=0.0, power=None):
+    return SimpleNamespace(
+        t=0.0,
+        current=current,
+        voltage=voltage,
+        vin=vin,
+        duty_feedforward=0.0,
+        power=power,
+    )
 
 
 def test_native_table_interpolation_repeat_and_extrapolation():
@@ -174,7 +184,7 @@ def test_voltage_reference_signal_crosses_cascaded_dc_loops(examples, model, val
     _bind_table_reference(tree, "converter", "voltage", values)
     ctrl = peslite.Simulation(from_dict(tree)).unit("converter").ctrl
     ctrl.command(True)
-    measurement = ConverterMeasurement(current=4.0, voltage=24.0, vin=48.0)
+    measurement = _dc_measurement(current=4.0, voltage=24.0, vin=48.0)
 
     for t, expected in zip((0.0, 0.001), values):
         inputs = _evaluate_control_graph(ctrl, t, measurement)
@@ -203,7 +213,7 @@ def test_vsc_reference_signal_reaches_inner_and_outer_control_levels(
     _bind_table_reference(tree, "vsc", reference, values)
     ctrl = peslite.Simulation(from_dict(tree)).unit("vsc").ctrl
     ctrl.command(True)
-    measurement = ControlMeasurement(0.0, 1.0 + 0j, 0j, 1.0, np.zeros(3))
+    measurement = SimpleNamespace(t=0.0, u_g=1.0 + 0j, i_c=0j, u_dc=1.0)
 
     for t, expected in zip((0.0, 0.001), values):
         measurement.t = t
@@ -224,7 +234,7 @@ def test_reference_signal_reaches_a_predictive_current_loop(examples, values):
     _bind_table_reference(tree, "converter", "current", values)
     ctrl = peslite.Simulation(from_dict(tree)).unit("converter").ctrl
     ctrl.command(True)
-    measurement = ConverterMeasurement(current=4.0, voltage=24.0, vin=48.0)
+    measurement = _dc_measurement(current=4.0, voltage=24.0, vin=48.0)
 
     for t, expected in zip((0.0, 0.001), values):
         inputs = _evaluate_control_graph(ctrl, t, measurement)
@@ -250,7 +260,7 @@ def test_reference_signal_crosses_nested_wpt_control_levels(
     _bind_table_reference(tree, unit, reference, values)
     ctrl = peslite.Simulation(from_dict(tree)).unit(unit).ctrl
     ctrl.command(True)
-    measurement = ConverterMeasurement(current=0.0, voltage=0.0, vin=400.0, power=0.0)
+    measurement = _dc_measurement(vin=400.0, power=0.0)
 
     for t, expected in zip((0.0, 0.001), values):
         inputs = _evaluate_control_graph(ctrl, t, measurement)
@@ -402,7 +412,7 @@ def test_inline_signal_uses_the_existing_sampled_reference_boundary(examples):
     params = from_dict(_signal_case(examples))
     simulation = peslite.Simulation(params)
     ctrl = simulation.unit("converter").ctrl
-    measurement = ConverterMeasurement(current=0.0, voltage=0.0, vin=48.0)
+    measurement = _dc_measurement(vin=48.0)
 
     ctrl.graph.sample(0.0, measurement)
     first = ctrl.graph.references["duty"]
@@ -557,7 +567,7 @@ def test_continuous_graph_reads_the_table_at_its_existing_evaluation_time(exampl
     tree["units"]["converter"]["bridge"] = {"model": "averaging"}
     simulation = peslite.Simulation(from_dict(tree))
     ctrl = simulation.unit("converter").ctrl
-    measurement = ConverterMeasurement(current=0.0, voltage=0.0, vin=48.0)
+    measurement = _dc_measurement(vin=48.0)
 
     assert ctrl.graph.continuous
     ctrl.graph.flow(0.001, measurement)
@@ -573,7 +583,7 @@ def test_runtime_playback_error_names_the_bound_reference(examples):
     ctrl = peslite.Simulation(from_dict(tree)).unit("converter").ctrl
 
     with pytest.raises(FloatingPointError, match="controller reference 'duty' failed"):
-        ctrl.graph.sample(0.005, ConverterMeasurement(vin=48.0))
+        ctrl.graph.sample(0.005, _dc_measurement(vin=48.0))
 
 
 def test_parse_validation_catches_interpolation_overshoot(examples):

@@ -7673,7 +7673,7 @@ class _ProtectionGenerator:
     _FIRST_TIMES = tuple(item.name for item in fields(ProtectionStats) if item.name.endswith("_first_t"))
 
     def _observes_rocof(self) -> bool:
-        return "frequency" in unit_type(self.cfg.type).protection_criteria
+        return self.protection.needs_frequency
 
     def unit_members(self) -> list[str]:
         """Runtime state owned by the common non-composite Unit contract."""
@@ -8408,12 +8408,19 @@ class _GraphUnitGenerator(_ElectricalUnitGenerator):
         return lines
 
     def _command_registers(self) -> tuple[_Expression, ...]:
-        output = SimpleNamespace(**{
-            port: _Expression(self.source(port),
-                              "complex" if self.graph.interface.outputs[port].complex_value else "real")
+        output = SimpleNamespace(commands={
+            port: _Expression(
+                self.source(port),
+                "complex" if self.graph.interface.outputs[port].complex_value else "real",
+            )
             for port in self.graph.outputs
         })
         return tuple(_Expression.of(value) for value in self.bridge.command_registers(output))
+
+    def _frequency_deviation(self) -> str:
+        omega = self.graph.outputs.get("omega")
+        return ("0.0" if omega is None else
+                f"({self.source(omega)} - {_number(self.cfg.base.w0)}) / (2.0 * pi)")
 
     def controller_method(self) -> str:
         dc = self.model.observation(self.name + ".u_dc")
@@ -8428,7 +8435,7 @@ class _GraphUnitGenerator(_ElectricalUnitGenerator):
         lines += [
             f"    sampled_protect_{self.tag}(t, "
             f"std::abs({self._measurement_name('meas.voltage')}) / "
-            f"{_number(self.cfg.dc_base.v)}, 0.0, "
+            f"{_number(self.cfg.dc_base.v)}, {self._frequency_deviation()}, "
             f"{dc} / "
             f"{_number(self.cfg.dc_base.v)} - 1.0, {self.m('startup_complete')});",
             f"    {self.m('pending_on')} = {self.m('startup_run')};",
