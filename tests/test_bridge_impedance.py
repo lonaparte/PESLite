@@ -163,7 +163,7 @@ def test_averaged_state_fractions_match_the_existing_exact_carrier(width):
 @pytest.mark.parametrize("mode", ["switching", "pwm_averaging", "averaging"])
 @pytest.mark.parametrize("resistance", [1.0, 75.0])
 def test_three_phase_device_equations_solve_the_dc_network_directly(mode, resistance):
-    from peslite.assembly.circuit import compile_network, lower
+    from peslite.assembly.elements import compile_network, lower
     from peslite.components.dclink import DCLink
     from peslite.components.source import DCVoltageSource
 

@@ -6,7 +6,7 @@ import pytest
 
 import peslite
 from peslite.assembly.syntax import ConfigError, from_dict
-from peslite.assembly.circuit import compile_network
+from peslite.assembly.elements import compile_network
 from peslite.components.source import ACCurrentSource, ACVoltageSource, DCCurrentSource
 
 

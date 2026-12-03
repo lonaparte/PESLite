@@ -7,8 +7,8 @@ import pytest
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.circuit import Circuit
-from peslite.assembly.runtime import ConverterRuntime
+from peslite.assembly.elements import Circuit
+from peslite.assembly.system import ConverterRuntime
 from peslite.assembly.syntax import ConfigError, from_dict, to_dict
 from peslite.components import HalfBridge, HalfBridgeDiodeConduction, PWMAveragingModel
 from peslite.solver.commutation import Commutation

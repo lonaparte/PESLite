@@ -71,7 +71,7 @@ def test_every_system_element_uses_the_same_assembly_contract(case):
 
     assert all(isinstance(element, Element) for element in (
         *system.sources.values(), *system.units.values(),
-        *system.named_elements.values(), *system.branch_elements,
+        *system.named_elements.values(), *system.branches.values(),
     ))
 
     source = system.sources["grid"]

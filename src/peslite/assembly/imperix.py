@@ -23,7 +23,7 @@ from .cpp import (_CONTROL_MATH, _CPP_TYPES, _MOVING_WINDOW, _ControlGenerator, 
                   _controller_implementation, _identifier, _literal, _number,
                   _parameter_generator, _prepare_export, _validate_native_control_graph)
 from .exporter import ExportResult, _exporter, _signal_names
-from .validate import _whole
+from .syntax import _whole
 
 
 def _elf(path, machine):

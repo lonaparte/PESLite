@@ -35,7 +35,7 @@ import math
 import numbers
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
 import scipy.sparse as sp
@@ -46,73 +46,7 @@ from scipy.sparse.linalg import splu
 
 __all__ = ["Node", "Element", "Resistor", "Inductor", "Capacitor", "VoltageSource",
            "CurrentSource", "CurrentState", "Dissipation", "Transformer", "Switch", "Diode", "Netlist", "Mode", "Topology", "StateSpace",
-           "Grouping", "ConductionError", "FORMS", "QUANTITIES", "device_rhs", "device_outputs",
-           "device_dissipated_power", "device_supplied_power",
-           "device_commutation_margin", "device_commutate", "prepare_device"]
-
-
-class _DeviceRuntime(Protocol):
-    """Assembly implementation of standalone component execution."""
-
-    def prepare(self, component: Any) -> None: ...
-    def rhs(self, component: Any, t: float): ...
-    def outputs(self, component: Any, t: float) -> None: ...
-    def dissipated_power(self, component: Any) -> float: ...
-    def supplied_power(self, component: Any) -> float: ...
-    def commutation_margin(self, component: Any) -> float: ...
-    def commutate(self, component: Any, t: float) -> None: ...
-
-
-_DEVICE_RUNTIME: Optional[_DeviceRuntime] = None
-
-
-def _install_device_runtime(runtime: _DeviceRuntime) -> None:
-    """Install the assembly implementation exactly once."""
-    global _DEVICE_RUNTIME
-    if _DEVICE_RUNTIME is not None and _DEVICE_RUNTIME is not runtime:
-        raise RuntimeError("the standalone netlist runtime is already installed")
-    _DEVICE_RUNTIME = runtime
-
-
-def _device_runtime() -> _DeviceRuntime:
-    if _DEVICE_RUNTIME is None:
-        raise RuntimeError("the standalone netlist runtime has not been initialized")
-    return _DEVICE_RUNTIME
-
-
-def prepare_device(component: Any) -> None:
-    """Compile a standalone component before Model plans its output dependencies."""
-    _device_runtime().prepare(component)
-
-
-def device_rhs(component: Any, t: float):
-    """Evaluate a standalone component through its declared device netlist."""
-    return _device_runtime().rhs(component, t)
-
-
-def device_outputs(component: Any, t: float) -> None:
-    """Publish a standalone component's outputs through its device netlist."""
-    _device_runtime().outputs(component, t)
-
-
-def device_dissipated_power(component: Any) -> float:
-    """Return loss derived from a component's resistive primitives."""
-    return _device_runtime().dissipated_power(component)
-
-
-def device_supplied_power(component: Any) -> float:
-    """Return supply derived from a component's source primitives."""
-    return _device_runtime().supplied_power(component)
-
-
-def device_commutation_margin(component: Any) -> float:
-    """Return the consistency margin of a component's diode network."""
-    return _device_runtime().commutation_margin(component)
-
-
-def device_commutate(component: Any, t: float) -> None:
-    """Commutate a standalone component's declared diode network."""
-    _device_runtime().commutate(component, t)
+           "Grouping", "ConductionError", "FORMS", "QUANTITIES"]
 
 Port = Optional["Node"]
 Value = Callable[[float], ArrayLike]

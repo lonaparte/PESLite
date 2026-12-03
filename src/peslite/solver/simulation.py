@@ -33,7 +33,7 @@ from ..assembly.syntax import (Params, _connection_variable, _parameterized, _un
                                _unit_leaves, connection_defaults, dump, unit_type)
 from ..assembly.system import System, _start_connections
 from ..components.unit import Unit
-from ..assembly.runtime import Plant
+from ..assembly.system import Plant
 from .timing import TIME_EPS, common_period
 from ..control.blocks import abc2complex, complex2abc
 from .commutation import Commutation

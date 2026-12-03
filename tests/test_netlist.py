@@ -11,7 +11,7 @@ from scipy.linalg import expm
 
 import peslite
 from conftest import EXAMPLES, QUIET
-from peslite.assembly.circuit import (Circuit, NetlistBuilder, NetworkView, _live_statements,
+from peslite.assembly.elements import (Circuit, NetlistBuilder, NetworkView, _live_statements,
                                       _ModeStructure, bind_device, compile_network)
 from peslite.components.source import ACVoltageSource
 from peslite.solver import FixedStepSolver

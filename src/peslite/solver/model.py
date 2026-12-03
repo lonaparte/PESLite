@@ -1660,7 +1660,7 @@ class Model:
                 raise TypeError(
                     f"{type(sub).__name__} does not satisfy the Subsystem protocol "
                     "(needs state/input/output, state_names, outputs_need_inputs, set_outputs, rhs)")
-        from .netlist import prepare_device
+        from ..assembly.elements import prepare_device
         for sub in subsystems:
             rhs = getattr(getattr(sub, "rhs", None), "__func__", None)
             if (callable(getattr(type(sub), "network", None))

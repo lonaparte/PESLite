@@ -55,15 +55,15 @@ from ..solver.netlist import (Element as NetlistElement, Mode, Netlist, Topology
                               _symbolic_source)
 from ..solver.timing import TIME_EPS
 from ..solver.commutation import Commutation
-from .circuit import _BoundValue, _NETWORK_DECLARATION, _mode_decomposition, compile_network
+from .elements import (_BoundValue, _NETWORK_DECLARATION, _mode_decomposition,
+                       compile_network, unit_type)
 from ..control.protection import ProtectionStats
 from .syntax import (ConfigError, PARAMETER_DOMAINS, UnitParams,
                      _PARAMETER_RECORDER, _event_assignments,
-                     _native_text, _written_out, connection_defaults, dumps, parameter_leaves,
-                     unit_type)
+                     _native_text, _written_out, connection_defaults, dumps,
+                     parameter_leaves)
 from .exporter import ExportResult, _exporter, _signal_names
-from .system import _source_scenario
-from .runtime import Plant
+from .system import Plant, _source_scenario
 
 __all__ = []
 
@@ -8528,7 +8528,7 @@ class _CppGenerator:
             self.p, variables, internal=internal, exclude=exclude
         )
         if self.runtime.tracked:
-            from .validate import validate
+            from .syntax import validate
 
             restored = simulation._initial_values(simulation.p.simulation.initial.t)
             restored_parts = {

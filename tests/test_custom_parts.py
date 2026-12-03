@@ -17,7 +17,7 @@ from peslite.solver import SolverStep
 
 
 def test_declarative_component_builds_ports_states_and_network_plan(case, tmp_path):
-    from peslite.assembly.circuit import compile_network
+    from peslite.assembly.elements import compile_network
     from peslite.assembly.cpp import _ModelGenerator
     from peslite.solver import netlist as nl
 

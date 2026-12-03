@@ -42,6 +42,7 @@ from ..solver.model import (ConfigError, _compile_straight_line, _complex,
                             _component_plan, _dependency_plan, _parameter_type,
                             _real, gather, scatter)
 from ..solver.signals import TableSignal
+from .elements import unit_type
 
 
 @dataclass(frozen=True)
@@ -1357,11 +1358,9 @@ def control_profile(control: Any) -> ControlTypeSpec:
     raise ConfigError("an explicit control graph has not been assembled")
 
 
-def control_profiles(unit_type: str) -> tuple[ControlTypeSpec, ...]:
+def control_profiles(unit_name: str) -> tuple[ControlTypeSpec, ...]:
     """Return profiles whose declared boundary fits one Unit's ports and bridge family."""
-    from .syntax import unit_type as resolve_unit_type
-
-    unit = resolve_unit_type(unit_type)
+    unit = unit_type(unit_name)
     available = unit.measurement_channels
     return tuple(
         profile for profile in CONTROL_TYPES.values()
