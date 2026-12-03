@@ -48,10 +48,10 @@ from ..defaults import (DEFAULT_CONTROL_COMPUTATION, DEFAULT_MULTIRATE_SWEEPS,
                         DEFAULT_OUTPUT_WRITE_LENGTH, DEFAULT_SOLVER_ATOL,
                         DEFAULT_SOLVER_MAX_STEP, DEFAULT_SOLVER_RTOL,
                         DEFAULT_SOLVER_WARM_START, DEFAULT_SPLIT_LINEARIZATION_ROWS)
-from ..control.controller import ControlInterface, continuous_control
 from ..control.loops import LOOP_TYPES, SignalType, loop_key_type, loop_type
-from .control import (ControlTypeSpec, ReferenceBinding, ReferenceParams,
-                      control_profile, control_profiles, control_type, explicit_wiring)
+from .control import (ControlInterface, ControlTypeSpec, ReferenceBinding, ReferenceParams,
+                      continuous_control, control_profile, control_profiles, control_type,
+                      explicit_wiring)
 from ..solver.signals import TableSignal
 from ..solver.integrators import CIRCUIT_MODELS, canonical_method
 from ..solver.model import ConfigError, _parameter_type
@@ -1335,19 +1335,19 @@ def _merged_control_ports(profiles: tuple[ControlTypeSpec, ...], boundary: str,
     """Merge compatible registered boundary declarations for an explicit graph."""
     merged: dict[str, SignalType] = {}
     for profile in profiles:
-        interface = profile.interface
-        if interface is None:
-            continue
-        ports = getattr(interface, boundary)
-        for name, signal in ports.items():
-            if owner is not None and not name.startswith(owner + "."):
+        for interface in (profile.interface, profile.continuous_interface):
+            if interface is None:
                 continue
-            previous = merged.get(name)
-            if previous is not None and previous != signal:
-                raise ConfigError(
-                    f"registered control profiles disagree on {name!r}: {previous} and {signal}"
-                )
-            merged[name] = signal
+            ports = getattr(interface, boundary)
+            for name, signal in ports.items():
+                if owner is not None and not name.startswith(owner + "."):
+                    continue
+                previous = merged.get(name)
+                if previous is not None and previous != signal:
+                    raise ConfigError(
+                        f"registered control profiles disagree on {name!r}: {previous} and {signal}"
+                    )
+                merged[name] = signal
     return merged
 
 
@@ -1428,12 +1428,13 @@ def _explicit_profile(data: dict, path: str, unit_kind: str,
     output_names = set(outputs)
     matching = []
     for profile in profiles:
-        candidate = profile.interface
-        if candidate is None:
-            continue
-        required = set(candidate.outputs) - set(candidate.optional_outputs)
-        if required <= output_names:
-            matching.append(profile)
+        for candidate in (profile.interface, profile.continuous_interface):
+            if candidate is None:
+                continue
+            required = set(candidate.outputs) - set(candidate.optional_outputs)
+            if required <= output_names:
+                matching.append(profile)
+                break
     bridge_choices = {
         profile.default_bridge for profile in (matching or profiles)
         if profile.default_bridge is not None

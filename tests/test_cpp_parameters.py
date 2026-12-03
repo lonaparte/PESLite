@@ -721,7 +721,11 @@ def test_controller_factory_shares_parameterized_construction(tmp_path):
         pass
 
     p = _case("gfl", "pwm_averaging")
-    simulation = peslite.Simulation(p, parts={"vsc.ctrl": InheritedController})
+    simulation = peslite.Simulation(p, parts={
+        "vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=InheritedController,
+        ),
+    })
     binary = _compile(simulation, tmp_path / "model")
     _compare_run(p, binary, {"units.vsc.ctrl.loops.CurrentLoop.bandwidth": 250.0},
                  tmp_path / "run")

@@ -9,7 +9,8 @@ import pytest
 
 from conftest import EXAMPLES
 from peslite.assembly.syntax import from_dict, to_dict
-from peslite.control import DUTY_RATIO, ControlGraph, Loop, register_loop_type
+from peslite.assembly.control import ControlGraph
+from peslite.control import DUTY_RATIO, Loop, register_loop_type
 from peslite.defaults import DEFAULT_LINEARIZATION_RELATIVE_STEP
 from peslite.solver.linearization import _period_map, linearize_loop
 from peslite.solver.model import StateRegistry
@@ -268,7 +269,8 @@ def test_boundary_proof_does_not_depend_on_standard_port_names(port):
     interface = dataclasses.replace(original.interface,
                                     outputs=MappingProxyType({port: DUTY_RATIO}))
     graph = ControlGraph(original.cfg, original.startup, original.connections,
-                         {port: source}, interface=interface)
+                         {port: source}, interface=interface,
+                         continuous=original.continuous)
     period = max(graph.periods.values())
     held = "held." + graph._state_port(source)
     assert held not in graph.overwritten_state_names(period)

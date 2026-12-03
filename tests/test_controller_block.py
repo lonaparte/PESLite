@@ -60,7 +60,7 @@ def test_completed_startup_is_not_advanced_again():
 
 def test_controller_needs_only_samples_and_host_commands(gfl):
     cfg = gfl().unit("vsc")
-    controller = peslite.VSCController(cfg)
+    controller = peslite.make_controller(cfg)
     assert not hasattr(controller, "scenario")
     assert not hasattr(controller, "protection")
     voltage, w0 = cfg.base.v_phase_peak, cfg.base.w0
@@ -85,7 +85,7 @@ def test_controller_needs_only_samples_and_host_commands(gfl):
 
 
 def test_pwm_start_clears_error_integrators_once(gfl):
-    controller = peslite.VSCController(gfl().unit("vsc"))
+    controller = peslite.make_controller(gfl().unit("vsc"))
     pll = controller.graph.nodes["SRFPLL"]
     dvc = controller.graph.nodes["DCVoltageControl"]
     cc = controller.graph.nodes["CurrentLoop"]
@@ -107,7 +107,7 @@ def test_presynchronisation_does_not_seed_a_pwm_start_integrator():
         **{"simulation.solver.linearisations": 0, "simulation.progress.enable": 0},
     )
     cfg = params.unit("vsc")
-    controller = peslite.VSCController(cfg)
+    controller = peslite.make_controller(cfg)
     sync = controller.graph.nodes["PSC"]
     sync.v_int = 4.0
     controller.track(Measurement(0.0, cfg.base.v_phase_peak, 0j, cfg.dclink.vdc_ref, np.zeros(3)))
@@ -234,7 +234,9 @@ def test_controller_block_states_use_entity_first_names(gfl):
     assert not any(".pending." in name for name in names)
     # Every graph controller restores its start-up entries strictly, like its loop states.
     for model in ("pwm_averaging", "averaging"):
-        controller = peslite.VSCController(gfl(**{"units.vsc.bridge.model": model}).unit("vsc"))
+        controller = peslite.make_controller(
+            gfl(**{"units.vsc.bridge.model": model}).unit("vsc")
+        )
         with pytest.raises(KeyError, match="start-up sequence has no state"):
             controller.set_state({"startup.stpes": 1})
 

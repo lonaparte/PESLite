@@ -385,8 +385,11 @@ def test_export_does_not_silently_lower_a_controller_subclass_as_its_parent(tmp_
         def __call__(self, t, measurement):
             raise RuntimeError("replacement controller boundary")
 
-    simulation = peslite.Simulation(_quick("pwm_averaging"),
-                                   parts={"vsc.ctrl": ModifiedController})
+    simulation = peslite.Simulation(_quick("pwm_averaging"), parts={
+        "vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=ModifiedController,
+        ),
+    })
     destination = tmp_path / "export"
     with pytest.raises(TypeError, match="ModifiedController.*no generator"):
         peslite.export(simulation, "cpp", destination)
@@ -433,7 +436,9 @@ def test_native_adapters_accept_inherited_behavior_and_read_modulator_settings(m
         "events.connect_vsc.ramp": 0.0,
     })
     simulation = peslite.Simulation(params, parts={
-        "vsc.ctrl": InheritedController,
+        "vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=InheritedController,
+        ),
         "vsc.modulator": lambda cfg: InheritedCarrier(cfg.pwm.f_sw, min_interval=minimum_interval),
         "solver": lambda cfg: InheritedSolver(cfg.simulation.solver.dt, cfg.simulation.solver.method),
     })

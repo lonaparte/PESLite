@@ -938,7 +938,11 @@ def test_replaced_controller_execution_is_not_silently_discarded(tmp_path):
             return result
 
     p = _simulation("gfl").p
-    sim = peslite.Simulation(p, parts={"vsc.ctrl": Modified})
+    sim = peslite.Simulation(
+        p, parts={"vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=Modified,
+        )},
+    )
     with pytest.raises(TypeError, match="controller.*no generator"):
         _export(sim, tmp_path)
 
@@ -952,7 +956,11 @@ def test_reporting_overrides_do_not_restrict_elf_export(tmp_path):
             return {**super().summary(), "extra": 1}
 
     normal = _simulation("gfl")
-    modified = peslite.Simulation(normal.p, parts={"vsc.ctrl": ReportingOnly})
+    modified = peslite.Simulation(
+        normal.p, parts={"vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=ReportingOnly,
+        )},
+    )
     _export(normal, tmp_path / "normal")
     _export(modified, tmp_path / "modified")
     assert (tmp_path / "normal" / "peslite_control.hpp").read_bytes() == (
@@ -1383,7 +1391,7 @@ def test_explicit_timing_selection_is_rejected_before_writing_files(prefix, fiel
 
 def test_factory_derived_timing_traces_dependencies_instead_of_matching_names(tmp_path):
     def factory(cfg):
-        ctrl = VSCController(cfg)
+        ctrl = peslite.make_controller(cfg)
         loop = cfg.ctrl.loops["CurrentLoop"]
         ctrl.graph.periods["CurrentLoop"] = loop.period * loop.bandwidth / 200.0
         return ctrl

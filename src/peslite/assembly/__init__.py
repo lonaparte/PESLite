@@ -22,7 +22,7 @@ from .syntax import _DCConverterUnitFields, _VSCUnitFields
 from .system import _assemble_dc_converter, _assemble_vsc
 from .validate import _dc_converter, _unit
 from ..control.controller import GraphController, VSCController
-from .control import control_profile
+from .control import ControlGraph, ControlInterface, control_profile
 from . import circuit as _circuit
 from ..solver.netlist import _install_device_runtime
 
@@ -66,7 +66,7 @@ __all__ = ["Params", "BaseValues", "ConfigError", "load", "dump", "dumps", "from
            "Event", "EVENT_TYPES", "register_event_type", "Scenario",
            "SourceScenario", "Protection", "ProtectionSample", "ADC", "ADCSample",
            "MeasurementPorts", "PortMeasurement", "Unit", "VSC", "DCConverter",
-           "UnitParams", "ControlParams",
+           "UnitParams", "ControlParams", "ControlGraph", "ControlInterface",
            "SimulationFileError", "parse_simulation_text", "read_simulation_file",
            "register_simulation_reader",
            "System"]

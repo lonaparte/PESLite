@@ -26,11 +26,11 @@ from ..components.converter import (Converter as ConverterComponent,
                                     DCConverter as DCConverterComponent,
                                     VSC as VSCComponent)
 from ..control.blocks import phases
-from ..control.controller import (Controller, ConverterMeasurement,
-                                  Measurement, continuous_control)
+from ..control.controller import Controller, ConverterMeasurement, Measurement
 from ..solver.timing import TIME_EPS, PeriodicClock, resolve_clock_offset
 from .events import Scenario
-from .control import control_profile, make_control_modulator, make_controller
+from .control import (continuous_control, control_profile, make_control_modulator,
+                      make_controller)
 from .syntax import SimulationParams, UnitParams, _parameterized, unit_type
 from ..control.protection import Protection, ProtectionSample
 

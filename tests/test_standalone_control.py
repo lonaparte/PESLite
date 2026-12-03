@@ -7,8 +7,8 @@ import pytest
 
 import peslite
 from peslite.assembly.syntax import ConfigError, from_dict, runtime_changeable, to_dict
-from peslite.control import ControlInterface, ControlOutput, Startup
-from peslite.assembly.control import register_control_type
+from peslite.control import ControlOutput, Startup
+from peslite.assembly.control import ControlInterface, register_control_type
 
 
 @dataclass(frozen=True)

@@ -11,7 +11,8 @@ import pytest
 import peslite
 from conftest import EXAMPLES
 from peslite.assembly.syntax import from_dict, read_tree, runtime_changeable, to_dict
-from peslite.control import (ANGLE, CONTROL_INTERFACE, DUTY_RATIO, FREQUENCY, I, I_AB, I_DQ,
+from peslite.assembly.control import CONTROL_INTERFACE
+from peslite.control import (ANGLE, DUTY_RATIO, FREQUENCY, I, I_AB, I_DQ,
                              LOOP_TYPES, POWER, V, V_AB, V_DQ, Filter, Integrator, Loop,
                              Measurement, ModulationLimiter, OutputStage, PI, SignalType, SyncLaw,
                              complex_power, register_loop_type, unit_delay)
@@ -224,7 +225,7 @@ def test_continuous_control_graph_automatically_solves_feedback_between_loops():
         )
     )
     object.__setattr__(configured, "base", unit.base)
-    controller = peslite.VSCController(configured)
+    controller = peslite.make_controller(configured)
 
     controller.set_outputs(0.0)
 
@@ -257,7 +258,7 @@ def test_terminal_loop_retune_preserves_the_configured_output_stage(gfl):
 
     params = gfl()
     cfg = params.unit("vsc")
-    controller = peslite.VSCController(cfg, pwm_method=pwm_method, limiter=limiter)
+    controller = peslite.make_controller(cfg, pwm_method=pwm_method, limiter=limiter)
     stage = controller.stage
     stage.n_updates, stage.n_saturated = 7, 2
     terminal = controller._terminal
@@ -368,6 +369,15 @@ def test_adc_sample_and_controller_measurement_have_distinct_scopes():
     assert Measurement.__module__ == "peslite.control.controller"
 
 
+def test_control_definitions_runtime_and_assembly_have_distinct_scopes():
+    from peslite.assembly.control import ControlGraph
+    from peslite.control import DCVoltageControl, VSCController
+
+    assert DCVoltageControl.__module__ == "peslite.control.loops"
+    assert VSCController.__module__ == "peslite.control.controller"
+    assert ControlGraph.__module__ == "peslite.assembly.control"
+
+
 @pytest.mark.parametrize("model", ["switching", "pwm_averaging", "averaging"])
 def test_srf_pll_bandwidth_and_amplitude_normalisation_share_the_builtin_loop(
         gfl, tmp_path, model):
@@ -415,7 +425,7 @@ def test_control_graph_has_one_typed_boundary_for_inputs_and_outputs(gfl):
                  if name != "SRFPLL"}
         params = params.replace(**{"units.vsc.ctrl.loops": loops})
         cfg = params.unit("vsc")
-        controller = peslite.VSCController(cfg)
+        controller = peslite.make_controller(cfg)
         moved = params.replace(**{"units.vsc.ctrl.references.theta": 0.5,
                                   "units.vsc.ctrl.references.omega": 300.0})
         controller.retune(moved.unit("vsc"), ["ctrl.references.theta", "ctrl.references.omega"], 0.0)
@@ -441,7 +451,7 @@ def test_reference_changes_rewire_graph_outputs_and_frame(gfl, model):
     }
     params = params.replace(**{"units.vsc.ctrl.loops": loops})
     cfg = params.unit("vsc")
-    controller = peslite.VSCController(cfg)
+    controller = peslite.make_controller(cfg)
     moved = params.replace(**{
         "units.vsc.ctrl.references.theta": 0.5,
         "units.vsc.ctrl.references.omega": 300.0,

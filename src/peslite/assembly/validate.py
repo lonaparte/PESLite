@@ -16,8 +16,7 @@ from typing import TYPE_CHECKING, Optional
 from ..components.bridge import make_topology
 from ..components.pwm import validate_modulator
 from .elements import GROUND, element_buses
-from ..control.controller import continuous_control
-from .control import control_profile
+from .control import continuous_control, control_profile
 from ..solver.integrators import (ADAPTIVE_METHODS, EXPLICIT_FIXED_METHODS, FIXED_METHODS,
                                   IMPLICIT_ADAPTIVE_METHODS, IMPLICIT_FIXED_METHODS)
 from ..solver.model import ConfigError

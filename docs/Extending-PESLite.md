@@ -241,9 +241,10 @@ the optional hooks.
 
 ## Custom controllers and modulators
 
-`VSCController` builds a three-phase controller from a parameter tree, PWM method and output stage. A replacement
-controller satisfies the `Controller` protocol; a replacement modulator satisfies `Modulator` and
-returns a `SwitchingSequence`. The unit checks these protocols at assembly time.
+`make_controller()` resolves the registered profile, assembles its active loop graph and creates the
+selected runtime controller. A replacement controller satisfies the `Controller` protocol; a
+replacement modulator satisfies `Modulator` and returns a `SwitchingSequence`. The unit checks these
+protocols at assembly time.
 
 An optional controller `initialize()` hook applies queued initial parameter updates before the
 startup command and named-state restoration. The built-in graph controllers use their existing

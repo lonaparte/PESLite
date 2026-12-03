@@ -20,9 +20,9 @@ import yaml
 from ... import __version__
 from ...assembly.syntax import Params, _unit_items, flat_paths, to_dict, unit_type
 from ...assembly.syntax import NAME_PATTERN, parse_parameter_mapping, parse_view_declaration
-from ...control.controller import ControlGraphOverlay, continuous_control
 from ...control.loops import LOOP_TYPES
-from ...assembly.control import control_profile, resolved_control_interface
+from ...assembly.control import (ControlGraphOverlay, continuous_control, control_profile,
+                                 resolved_control_interface)
 from ...solver.signals import TableSignal
 from ...solver.model import ConfigError
 from ...solver.simulation import Simulation, validate_model

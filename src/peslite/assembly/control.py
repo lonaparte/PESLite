@@ -1,26 +1,1195 @@
-"""Control configuration schemas, registered assembly profiles and default wiring."""
+"""Control schemas, typed loop-graph assembly and registered controller profiles."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from types import MappingProxyType
+import numbers
+from dataclasses import dataclass, field, fields, replace
+from types import MappingProxyType, MethodType
 from typing import Any, Callable, Mapping, Optional
 
+import numpy as np
+
 from ..components.pwm import PHASE_SHIFT_MODES, make_modulator
-from ..control.controller import (
-    CONTROL_INTERFACE,
-    CURRENT_CONVERTER_INTERFACE,
-    DC_CONVERTER_INTERFACE,
-    OPEN_LOOP_CONVERTER_INTERFACE,
-    PHASE_SHIFT_CONVERTER_INTERFACE,
-    RESONANT_CONVERTER_INTERFACE,
-    GraphController,
-    VSCController,
+from ..control.blocks import OutputLimit
+from ..control.controller import (ContinuousStartup, GraphController, Startup,
+                                  VSCController)
+from ..control.loops import (
+    ANGLE,
+    DUTY_RATIO,
+    ENABLE,
+    FREQUENCY,
+    HERTZ,
+    I,
+    I_AB,
+    LOOP_TYPES,
+    MODE,
+    MODULATION,
+    POWER,
+    SI_CURRENT,
+    SI_POWER,
+    SI_VOLTAGE,
+    V,
+    V_AB,
+    V_DQ,
+    Loop,
+    SignalType,
+    loop_type,
 )
-from ..control.loops import LOOP_TYPES
-from ..solver.model import ConfigError, _parameter_type
+from ..defaults import (DEFAULT_ALGEBRAIC_ATOL, DEFAULT_ALGEBRAIC_MAX_ITERATIONS,
+                        DEFAULT_ALGEBRAIC_RTOL)
+from ..solver.model import (ConfigError, _compile_straight_line, _complex,
+                            _component_plan, _dependency_plan, _parameter_type,
+                            _real, gather, scatter)
 from ..solver.signals import TableSignal
+
+
+@dataclass(frozen=True)
+class ControlInterface:
+    """Typed directed ports at the boundary of a :class:`ControlGraph`.
+
+    ``inputs`` are sources available to loop input ports. ``outputs`` are controller output ports,
+    each driven by one loop output through ``ctrl.outputs``. Direction belongs to the mapping that
+    contains a port; its value is the same :class:`SignalType` used by loop port declarations.
+    ``optional_inputs`` are schema ports retained at runtime only when an active path uses them.
+    ``optional_outputs`` are controller outputs that exist only when ``ctrl.outputs`` wires them.
+    """
+
+    inputs: Mapping[str, SignalType]
+    outputs: Mapping[str, SignalType]
+    optional_inputs: frozenset[str] = frozenset()
+    optional_outputs: frozenset[str] = frozenset()
+
+    def auxiliary_outputs(self, configured):
+        """Configured outputs beyond the required waveform/control boundary."""
+        return tuple(sorted(set(configured) - (self.outputs.keys() - self.optional_outputs)))
+
+
+_RESERVED_CONTROL_OUTPUTS = frozenset({
+    "d_abc", "log", "theta", "omega", "gates", "startup_complete", "commands",
+})
+
+
+# ------------------------------------------------------------------ the loop network
+
+# kinds of input source
+_HELD, _MEASURED, _CONSTANT, _REFERENCE = 0, 1, 2, 3
+
+
+def _compiled_input_source(kind: int, key: Any, environment: dict[str, Any],
+                           suffix: str) -> str:
+    """Encode one input source for either generated control runner."""
+    if kind == _HELD:
+        return f"_values[{key!r}]"
+    if kind == _MEASURED:
+        return f"meas.{key}"
+    if kind == _REFERENCE:
+        return f"_references[{key!r}]"
+    constant = f"_constant{suffix}_{len(environment)}"
+    environment[constant] = key
+    return constant
+
+
+@dataclass(frozen=True)
+class ControlGraphOverlay:
+    """Construction-time connection, source and observation changes to one control graph."""
+
+    connections: Mapping[str, str | None] = field(default_factory=dict)
+    sources: Mapping[str, tuple[SignalType, Any]] = field(default_factory=dict)
+    probes: Mapping[str, str] = field(default_factory=dict)
+    retained: frozenset[str] = frozenset()
+    policies: Mapping[str, str] = field(default_factory=dict)
+    initial_t: float = 0.0
+
+
+def _control_connections(defaults: Mapping[str, str], ctrl: Any) -> dict[str, str]:
+    """Apply normal and optional construction-time connection changes through one merge."""
+    result = {**defaults, **ctrl.connections}
+    overlay = getattr(ctrl, "_control_overlay", None)
+    if overlay is None:
+        return result
+    for target, source in overlay.connections.items():
+        if source is None:
+            result.pop(target, None)
+        else:
+            result[target] = source
+    return result
+
+
+def _reference_bindings(ctrl) -> Mapping:
+    """Return optional time-varying bindings from a controller configuration."""
+    return getattr(ctrl, "_reference_bindings", {})
+
+
+class _ReferenceValues(dict):
+    """Runtime reference mapping with the attribute access expected by profile validators."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def _reference_values(references, *, attributes: bool = False) -> dict:
+    values = ((item.name, getattr(references, item.name)) for item in fields(references))
+    return _ReferenceValues(values) if attributes else dict(values)
+
+
+CONTROL_INTERFACE = ControlInterface(
+    inputs=MappingProxyType({
+        "meas.u_g": V_AB,
+        "meas.i_c": I_AB,
+        "meas.u_dc": V,
+        "references.id_ref_pu": I,
+        "references.iq_ref_pu": I,
+        "references.theta": ANGLE,
+        "references.omega": FREQUENCY,
+        "references.p_ref_pu": POWER,
+        "references.q_ref_pu": POWER,
+        "references.v_ref_pu": V,
+        "references.vdc_ref_pu": V,
+        "references.zero_v_pu": V_DQ,
+    }),
+    outputs=MappingProxyType({"u_dq": V_DQ, "theta": ANGLE, "omega": FREQUENCY}),
+)
+
+SAMPLED_VSC_INTERFACE = replace(
+    CONTROL_INTERFACE,
+    outputs=MappingProxyType({
+        "d_a": DUTY_RATIO,
+        "d_b": DUTY_RATIO,
+        "d_c": DUTY_RATIO,
+        "enable": ENABLE,
+        "theta": ANGLE,
+        "omega": FREQUENCY,
+    }),
+    optional_outputs=frozenset(("enable",)),
+)
+
+
+def _active_loop_names(classes: Mapping[str, type[Loop]], connections: Mapping[str, str],
+                       sources: Any) -> set[str]:
+    """Trace the loop instances that contribute to boundary sources."""
+    active = set()
+    pending = list(sources)
+    while pending:
+        owner = pending.pop().partition(".")[0]
+        if owner not in classes or owner in active:
+            continue
+        active.add(owner)
+        for port in classes[owner].inputs:
+            target = f"{owner}.{port}"
+            source = connections.get(target)
+            if source is None:
+                raise ConfigError(
+                    f"ctrl.connections.{target}: missing or unknown source {source!r}"
+                )
+            pending.append(source)
+    return active
+
+
+def continuous_control(unit: Any) -> bool:
+    """Whether an averaged unit's active control graph can run as one continuous ODE."""
+    if unit.bridge.pwm_timed:
+        return False
+    ctrl = getattr(unit, "ctrl", None)
+    if ctrl is None:
+        return True
+    profile = ctrl._profile
+    if profile.wiring is None:
+        return False
+    interface = (profile.continuous_interface
+                 if profile.continuous_interface is not None else profile.interface)
+    connections, outputs = profile.wiring(unit, continuous=True)
+    connections = _control_connections(connections, ctrl)
+    outputs = {**outputs, **ctrl.outputs}
+    required = {
+        name for name in interface.outputs
+        if name not in interface.optional_outputs or name in outputs
+    }
+    if not required <= outputs.keys():
+        return False
+    classes = {name: loop_type(params.type) for name, params in ctrl.loops.items()}
+    overlay = getattr(ctrl, "_control_overlay", None)
+    sources = list(outputs.values())
+    if overlay is not None:
+        sources.extend(overlay.probes.values())
+        sources.extend(overlay.retained)
+        if "tracking" in overlay.policies.values():
+            return False
+    active = _active_loop_names(classes, connections, sources)
+    return all(classes[name].supports_continuous() for name in active)
+
+
+class ControlGraph:
+    """The active loops of ``cfg.ctrl.loops`` wired by typed ports and run by the control interrupt.
+
+    Loop inputs are held outputs of other loops, the pu measurement (``meas.u_g``, ``.i_c``,
+    ``.u_dc``) or the references (``references.<name>``); ``connections`` and ``outputs`` are the
+    default wiring, which ``cfg.ctrl.connections`` and ``.outputs`` override. Loops run in signal
+    order, every interrupt or every n-th interrupt according to their periods.
+
+    Dependencies are traced backward from controller outputs before loop objects are constructed,
+    so declarations outside the active graph use no runtime object. Retuned parameters are queued
+    by :meth:`schedule` and take effect at the next update. Changed active loops are rebuilt from
+    their new parameters and continue from their named states.
+    """
+
+    def __init__(self, cfg, startup, connections, outputs, *, interface=CONTROL_INTERFACE,
+                 continuous: bool, reference_validator=None, partial_inputs=(),
+                 cycle_iterations: int = DEFAULT_ALGEBRAIC_MAX_ITERATIONS,
+                 cycle_atol: float = DEFAULT_ALGEBRAIC_ATOL,
+                 cycle_rtol: float = DEFAULT_ALGEBRAIC_RTOL):
+        self.cfg, self.startup = cfg, startup
+        self._cycle_iterations = cycle_iterations
+        self._cycle_atol = cycle_atol
+        self._cycle_rtol = cycle_rtol
+        self.interface = interface
+        self._pending: list[Any] = []
+        self.on_retune = None
+        self.overlay = getattr(cfg.ctrl, "_control_overlay", None)
+        self.default_connections = dict(connections)
+        self.connections = _control_connections(connections, cfg.ctrl)
+        self.outputs = {**outputs, **cfg.ctrl.outputs}
+        self.nodes = {}
+        self.periods = {}
+        self.continuous = bool(continuous)
+        self._T = None if self.continuous else _real(cfg.ctrl.period)
+        self._t0 = _real(0.0 if cfg.ctrl.offset is None else cfg.ctrl.offset)
+        self.values: dict[str, Any] = {}
+        self._out_specs: dict[str, tuple] = {}
+        self._limits: dict[str, tuple[str, OutputLimit]] = {}
+        self.updated = set()
+        refs = cfg.ctrl.references
+        self.reference_bindings = dict(_reference_bindings(cfg.ctrl))
+        self._overlay_bindings = {}
+        self._reference_validator = reference_validator
+        self.references = _reference_values(
+            refs, attributes=bool(self.reference_bindings and self._reference_validator),
+        )
+        self._reference_time = None
+        declared_references = {
+            path.partition(".")[2] for path in self.interface.inputs
+            if path.startswith("references.")
+        }
+        if declared_references != set(self.references):
+            raise RuntimeError("controller reference fields and input ports differ")
+        classes = {}
+        types = dict(self.interface.inputs)
+        for name, loop in cfg.ctrl.loops.items():
+            cls = LOOP_TYPES.get(loop.type)
+            if cls is None:
+                raise ConfigError(f"ctrl.loops.{name}: no loop type {loop.type!r} is registered")
+            classes[name] = cls
+            types.update({f"{name}.{port}": spec for port, spec in cls.outputs.items()})
+        if self.overlay is not None:
+            for name, (spec, signal) in self.overlay.sources.items():
+                if name in types:
+                    raise ConfigError(f"control overlay source {name!r} conflicts with a controller port")
+                types[name] = spec
+                self.references[name] = signal(self.overlay.initial_t)
+                self._overlay_bindings[name] = signal
+        self._bindings = (*self.reference_bindings.items(), *self._overlay_bindings.items())
+        targets = {
+            f"{name}.{port}": spec
+            for name, cls in classes.items()
+            for port, spec in cls.inputs.items()
+        }
+        unknown_connections = set(self.connections) - set(targets)
+        if unknown_connections:
+            raise ConfigError(
+                f"ctrl.connections: unknown input ports {sorted(unknown_connections)}"
+            )
+        for target, source in self.connections.items():
+            if source not in types:
+                raise ConfigError(
+                    f"ctrl.connections.{target}: missing or unknown source {source!r}"
+                )
+            if not types[source].compatible(targets[target]):
+                raise ConfigError(
+                    f"ctrl.connections.{target}: incompatible signal {source!r}: "
+                    f"{types[source]} -> {targets[target]}"
+                )
+        additional = set(self.outputs) - set(self.interface.outputs)
+        conflict = additional & _RESERVED_CONTROL_OUTPUTS
+        if conflict:
+            raise ConfigError(
+                "ctrl.outputs: command names conflict with control lifecycle fields: "
+                f"{sorted(conflict)}"
+            )
+        for port in additional:
+            source = self.outputs[port]
+            if source not in types:
+                raise ConfigError(f"ctrl.outputs.{port}: missing or unknown source {source!r}")
+            if types[source].complex_value:
+                raise ConfigError(f"ctrl.outputs.{port}: an auxiliary register needs a scalar signal")
+        if additional:
+            self.interface = interface = replace(
+                interface,
+                outputs=MappingProxyType({**interface.outputs,
+                                          **{port: types[self.outputs[port]] for port in additional}}),
+                optional_outputs=interface.optional_outputs | additional,
+            )
+        pending_sources = []
+        for port, spec in self.interface.outputs.items():
+            source = self.outputs.get(port)
+            if source is None and port in self.interface.optional_outputs:
+                continue
+            if source not in types or not types[source].compatible(spec):
+                raise ConfigError(f"ctrl.outputs.{port}: missing or incompatible source {source!r}")
+            pending_sources.append(source)
+        probes = {}
+        if self.overlay is not None:
+            for alias, source in self.overlay.probes.items():
+                source = self.connections.get(source, source)
+                if source not in types:
+                    raise ConfigError(f"control overlay probe {alias!r}: unknown source {source!r}")
+                probes[alias] = source
+            pending_sources.extend(probes.values())
+            pending_sources.extend(self.overlay.retained)
+        if interface.optional_outputs:
+            retained = frozenset(port for port in interface.optional_outputs
+                                 if port in self.outputs)
+            self.interface = interface = replace(
+                interface,
+                outputs=MappingProxyType({name: spec for name, spec in interface.outputs.items()
+                                          if name not in interface.optional_outputs
+                                          or name in retained}),
+                optional_outputs=retained,
+            )
+        active = _active_loop_names(classes, self.connections, pending_sources)
+        self.connections = {
+            target: source for target, source in self.connections.items()
+            if target.partition(".")[0] in active
+        }
+        if interface.optional_inputs:
+            used = set(self.connections.values()) | set(self.outputs.values())
+            self.interface = ControlInterface(
+                MappingProxyType({name: spec for name, spec in interface.inputs.items()
+                                  if name not in interface.optional_inputs or name in used}),
+                interface.outputs,
+                interface.optional_inputs,
+                interface.optional_outputs,
+            )
+        for name, loop in cfg.ctrl.loops.items():
+            if name not in active:
+                continue
+            cls = classes[name]
+            self.nodes[name] = node = cls(loop, cfg, startup)
+            self._out_specs[name] = tuple((port, f"{name}.{port}", spec.complex_value)
+                                          for port, spec in node.outputs.items())
+            self.periods[name] = loop.period
+            self._store(name, node.initial_outputs(), real=_real, complex=_complex)
+        policies = {} if self.overlay is None else dict(self.overlay.policies)
+        unknown_policies = set(policies) - set(self.nodes)
+        if unknown_policies:
+            raise ConfigError(
+                f"control overlay state policy: inactive or unknown loops {sorted(unknown_policies)}"
+            )
+        invalid_policies = {
+            name: policy for name, policy in policies.items()
+            if policy not in {"continue", "freeze", "tracking"}
+        }
+        if invalid_policies:
+            raise ConfigError(f"control overlay state policy: unsupported values {invalid_policies}")
+        if self.continuous and "tracking" in policies.values():
+            raise ConfigError("control overlay state policy 'tracking' requires sampled control")
+        unsupported_tracking = [
+            name for name, policy in policies.items()
+            if policy == "tracking" and not callable(getattr(self.nodes[name], "track", None))
+        ]
+        if unsupported_tracking:
+            raise ConfigError(
+                "control overlay state policy 'tracking' is unsupported by loops "
+                f"{unsupported_tracking}"
+            )
+        self._frozen = frozenset(
+            name for name, policy in policies.items() if policy == "freeze"
+        )
+        self._tracking = frozenset(
+            name for name, policy in policies.items() if policy == "tracking"
+        )
+        self.observation_names = tuple(
+            f"{name}.{field}"
+            for name, node in self.nodes.items()
+            for field in node.observations
+        )
+        for name, node in self.nodes.items():
+            declared, actual = set(node.observations), set(node.observe())
+            if actual != declared:
+                raise RuntimeError(
+                    f"control loop {name}: declared observations {sorted(declared)} "
+                    f"differ from returned observations {sorted(actual)}"
+                )
+        self._sample_inputs = {
+            name: {port: 0.0 for port in node.inputs}
+            for name, node in self.nodes.items()
+        }
+        self._sample_outputs = {
+            name: {port: self.values[key] for port, key, _complex in self._out_specs[name]}
+            for name in self.nodes
+        }
+        self._samples = {name: self._sample_method(name, node)
+                         for name, node in self.nodes.items()}
+        dependencies = {name: set() for name in self.nodes}
+        for name, node in self.nodes.items():
+            if name in self._frozen:
+                continue
+            for port, spec in node.inputs.items():
+                target = f"{name}.{port}"
+                source = self.connections[target]
+                owner = source.partition(".")[0]
+                if owner in self.nodes:
+                    dependencies[name].add(owner)
+        names = tuple(dependencies)
+        positions = {name: index for index, name in enumerate(names)}
+        numeric_dependencies = tuple(
+            tuple(positions[dependency] for dependency in dependencies[name])
+            for name in names
+        )
+        if not self.continuous:
+            plan = _dependency_plan(numeric_dependencies)
+            if plan.residual:
+                raise ConfigError(
+                    "ctrl.connections: instantaneous cycle in sampled control; "
+                    "store one dependency's previous sample inside its owning loop"
+                )
+            self.order = [names[index] for index in plan.order]
+            self._continuous_plan = tuple((name,) for name in self.order)
+            self._continuous_cycles = frozenset()
+        else:
+            # A continuous control graph may contain algebraic feedback between loops.  Collapse
+            # its strongly connected components now: acyclic components retain the ordinary
+            # one-pass path, while only a genuinely cyclic component is iterated at RHS time.
+            component_plan = tuple(
+                tuple(names[index] for index in component)
+                for component in _component_plan(numeric_dependencies)
+            )
+            self._continuous_plan = component_plan
+            self._continuous_cycles = frozenset(
+                group for group in component_plan
+                if len(group) > 1 or group[0] in dependencies[group[0]]
+            )
+            self.order = [name for group in component_plan for name in group]
+        # A host may name boundary inputs that change during repeated algebraic evaluations.
+        # Compile the downstream graph slice once; the graph itself does not know their semantics.
+        unknown_partial = set(partial_inputs) - set(self.interface.inputs)
+        if unknown_partial:
+            raise ConfigError(
+                f"controller partial inputs are not boundary ports: {sorted(unknown_partial)}"
+            )
+        affected = set()
+        for group in self._continuous_plan:
+            sources = (self.connections[f"{name}.{port}"]
+                       for name in group for port in self.nodes[name].inputs)
+            if any(source in partial_inputs or source.partition(".")[0] in affected
+                   for source in sources):
+                affected.update(group)
+        self.partial_nodes = frozenset(affected)
+        self._rewire()
+        self._prepare_probes(probes, types)
+        if self.continuous:
+            self._prepare_flow()
+        self._every = (() if self.continuous else
+                       tuple((name, int(self.period_stride(T, self._T)))
+                             for name, T in self.periods.items()))
+        self._every_interrupt = (None if self.continuous else
+                                 frozenset(name for name, every in self._every)
+                                 if all(every == 1 for _name, every in self._every) else None)
+        self._due = self.due if not self._frozen else self._due_without_frozen
+        self._sample_runner = (
+            self._compile_sample_runner()
+            if self._every_interrupt is not None and not (self._frozen or self._tracking)
+            else None
+        )
+        angles = []
+        for name, node in self.nodes.items():
+            node_states = node.get_state()
+            for port, spec in node.outputs.items():
+                if spec.unit != "rad":
+                    continue
+                if port in node_states:
+                    angles.append(f"{name}.{port}")
+                angles.append(f"held.{self._state_port(f'{name}.{port}')}")
+        self.angle_state_names = tuple(angles)
+
+    @staticmethod
+    def period_stride(period, interrupt_period):
+        """Interrupt count per loop update; configuration validation requires an integer ratio."""
+        return np.maximum(1.0, np.rint(period / interrupt_period))
+
+    def _sample_method(self, name, node):
+        if name not in self._tracking:
+            return MethodType(type(node).sample_evaluator, node)
+
+        def tracking_sample(t, inputs, outputs):
+            tracked = node.track(inputs)
+            if tracked is None:
+                raise FloatingPointError(
+                    f"control overlay tracking failed for loop {name!r} at t = {t}"
+                )
+            outputs.update(tracked)
+
+        return tracking_sample
+
+    def limit_output(self, name, port, limit):
+        """Attach a controller-owned limit to one sampled loop output."""
+        if self.continuous:
+            raise RuntimeError("continuous control limits are observed, not applied")
+        node = self.nodes.get(name)
+        if node is None or port not in node.outputs:
+            raise ConfigError(f"controller limit: unknown output {name}.{port}")
+        self._limits[name] = (port, limit)
+        sample = self._sample_method(name, node)
+
+        def limited_sample(t, inputs, outputs):
+            sample(t, inputs, outputs)
+            outputs[port] = limit.sample(t, outputs[port])
+
+        self._samples[name] = limited_sample
+
+    def clear_limit(self, name):
+        if self._limits.pop(name, None) is not None:
+            self._samples[name] = self._sample_method(name, self.nodes[name])
+
+    def _rewire(self):
+        """Resolve loop inputs and graph outputs against the current references."""
+        self._boundary_sources = {}
+        for path, spec in self.interface.inputs.items():
+            owner, _, port = path.partition(".")
+            if owner == "meas":
+                self._boundary_sources[path] = (_MEASURED, port)
+            elif owner == "references":
+                value = self.references[port]
+                self._boundary_sources[path] = (
+                    (_REFERENCE, port) if port in self.reference_bindings else
+                    (_CONSTANT, _complex(value) if spec.complex_value else value)
+                )
+            else:  # ControlInterface is a package-owned declaration, not user input.
+                raise RuntimeError(f"unknown controller input owner {owner!r}")
+        for name in self._overlay_bindings:
+            self._boundary_sources[name] = (_REFERENCE, name)
+        self._wiring = {}
+        for name, node in self.nodes.items():
+            wiring = tuple((port,) + self._resolve(self.connections[f"{name}.{port}"]) for port in node.inputs)
+            self._wiring[name] = wiring
+        self._output_source = {port: self._resolve(source) for port, source in self.outputs.items()}
+
+    def _prepare_probes(self, sources: Mapping[str, str],
+                        types: Mapping[str, SignalType]) -> None:
+        """Bind the resolved overlay probes and expose a stable scalar log schema."""
+        probes = []
+        names = []
+        for alias, source in sources.items():
+            complex_value = types[source].complex_value
+            probes.append((alias, self._resolve(source), complex_value))
+            names.extend((f"{alias}.re", f"{alias}.im", f"{alias}.abs")
+                         if complex_value else (alias,))
+        self._probes = tuple(probes)
+        self.probe_names = tuple(names)
+
+    def probe_values(self, meas) -> dict[str, float]:
+        """Read scalar overlay probes from the already evaluated graph."""
+        values = {}
+        for alias, source, complex_value in self._probes:
+            value = self._read(*source, meas)
+            if complex_value:
+                value = complex(value)
+                values.update({f"{alias}.re": value.real, f"{alias}.im": value.imag,
+                               f"{alias}.abs": abs(value)})
+            else:
+                values[alias] = float(value)
+        return values
+
+    def _prepare_flow(self):
+        """Build the fixed buffers and runner for continuous loop-flow evaluations."""
+        self._flow_inputs = {
+            name: {port: 0.0 for port in node.inputs}
+            for name, node in self.nodes.items()
+        }
+        self._flow_outputs = {
+            name: {port: self.values[key] for port, key, _complex in self._out_specs[name]}
+            for name in self.nodes
+        }
+        self._flow_derivatives = {
+            name: dict(node.flow_state())
+            for name, node in self.nodes.items()
+        }
+        self._flow_derivative_specs = {
+            name: tuple((local, f"{name}.{local}") for local in flow)
+            for name, flow in self._flow_derivatives.items()
+        }
+        self.flow_state_names = tuple(
+            key for name in self.order for _local, key in self._flow_derivative_specs[name]
+        )
+        self._flow_derivative_index = {
+            key: index for index, key in enumerate(self.flow_state_names)
+        }
+        self._flow_cycle_keys = {
+            group: tuple(key for name in group for _port, key, _complex in self._out_specs[name])
+            for group in self._continuous_cycles
+        }
+        steps = {}
+        for name, node in self.nodes.items():
+            evaluate, wiring = node.flow_into, self._wiring[name]
+            if name in self._frozen:
+                def freeze(_t, _inputs, _outputs, derivatives):
+                    for state in derivatives:
+                        derivatives[state] = 0.0
+                evaluate, wiring = freeze, ()
+            steps[name] = (
+                name, evaluate, wiring, self._flow_inputs[name],
+                self._flow_outputs[name], self._flow_derivatives[name],
+                self._out_specs[name], self._flow_derivative_specs[name],
+            )
+        self._flow_plan = tuple(
+            (group, self._flow_cycle_keys.get(group, ()), tuple(steps[name] for name in group))
+            for group in self._continuous_plan
+        )
+        if self._continuous_cycles:
+            self._flow_runner = self._partial_flow_runner = None
+        else:
+            self._flow_runner = self._compile_flow_runner(None)
+            self._partial_flow_runner = (
+                self._compile_flow_runner(self.partial_nodes)
+                if self.partial_nodes else None
+            )
+
+    def _compile_flow_runner(self, selected):
+        """Compile an acyclic fixed-wiring graph into one allocation-free Python call."""
+        environment = {"_values": self.values, "_references": self.references}
+        body = []
+        index = 0
+        for group, _keys, steps in self._flow_plan:
+            name, evaluate, wiring, inputs, outputs, flow, out_specs, flow_specs = steps[0]
+            if selected is not None and name not in selected:
+                continue
+            suffix = str(index)
+            index += 1
+            node = self.nodes[name]
+            path_ports = node.flow_inputs
+            environment[f"_evaluate{suffix}"] = (
+                node.flow_path if path_ports is not None else evaluate
+            )
+            environment[f"_inputs{suffix}"] = inputs
+            environment[f"_outputs{suffix}"] = outputs
+            environment[f"_flow{suffix}"] = flow
+            sources = {}
+            for port, kind, key in wiring:
+                value = _compiled_input_source(kind, key, environment, suffix)
+                sources[port] = value
+                if path_ports is not None:
+                    continue
+                body.append(f"_inputs{suffix}[{port!r}] = {value}")
+            if path_ports is None:
+                body.append(
+                    f"_evaluate{suffix}(t, _inputs{suffix}, _outputs{suffix}, _flow{suffix})"
+                )
+                body.extend(
+                    f"_values[{key!r}] = _outputs{suffix}[{port!r}]"
+                    for port, key, _complex_value in out_specs
+                )
+                body.extend(
+                    f"derivatives[{self._flow_derivative_index[key]}] = "
+                    f"_flow{suffix}[{local!r}]"
+                    for local, key in flow_specs
+                )
+            else:
+                result = f"_result{suffix}"
+                body.append(
+                    f"{result} = _evaluate{suffix}("
+                    + ", ".join(sources[port] for port in path_ports) + ")"
+                )
+                output_values = {port: f"{result}[{position}]"
+                                 for position, (port, _key, _complex_value) in enumerate(out_specs)}
+                offset = len(out_specs)
+                flow_values = {local: f"{result}[{position}]"
+                               for position, (local, _key) in enumerate(flow_specs, start=offset)}
+                for port, key, _complex_value in out_specs:
+                    body.append(f"_values[{key!r}] = {output_values[port]}")
+                for local, key in flow_specs:
+                    body.append(
+                        f"derivatives[{self._flow_derivative_index[key]}] = "
+                        f"{flow_values[local]}"
+                    )
+        _compile_straight_line(environment, "<peslite continuous control>", (
+            ("run(t, meas, derivatives)", body),
+        ))
+        return environment["run"]
+
+    def _compile_sample_runner(self):
+        """Compile an all-rates-aligned sampled graph into one allocation-free call."""
+        environment = {
+            "_values": self.values,
+            "_samples": self._samples,
+            "_inputs": self._sample_inputs,
+            "_outputs": self._sample_outputs,
+            "_store": self._store,
+            "_references": self.references,
+        }
+        body = []
+        for index, name in enumerate(self.order):
+            inputs = f"_inputs[{name!r}]"
+            for port, kind, key in self._wiring[name]:
+                value = _compiled_input_source(kind, key, environment, str(index))
+                body.append(f"{inputs}[{port!r}] = {value}")
+            outputs = f"_outputs[{name!r}]"
+            body.append(f"_samples[{name!r}](t, {inputs}, {outputs})")
+            body.append(f"_store({name!r}, {outputs})")
+        _compile_straight_line(environment, "<peslite sampled control>", (
+            ("run(t, meas)", body),
+        ))
+        return environment["run"]
+
+    def schedule(self, cfg):
+        """Queue unit parameters to take effect at the next control update."""
+        self._pending.append(cfg)
+
+    def _apply_pending(self):
+        """Apply queued references and rebuild loops whose parameters changed."""
+        while self._pending:
+            cfg = self._pending.pop(0)
+            ctrl = cfg.ctrl
+            bindings = _reference_bindings(ctrl)
+            if (ctrl.references != self.cfg.ctrl.references
+                    or bindings != _reference_bindings(self.cfg.ctrl)):
+                self.reference_bindings = dict(bindings)
+                self.references = _reference_values(
+                    ctrl.references, attributes=bool(bindings and self._reference_validator),
+                )
+                for name, signal in self._overlay_bindings.items():
+                    self.references[name] = signal(self.overlay.initial_t)
+                self._bindings = (*self.reference_bindings.items(),
+                                  *self._overlay_bindings.items())
+                self._reference_time = None
+                self._rewire()
+                if self.continuous:
+                    self._prepare_flow()
+                elif self._every_interrupt is not None:
+                    self._sample_runner = self._compile_sample_runner()
+            changed = [name for name in self.nodes
+                       if ctrl.loops[name] != self.cfg.ctrl.loops[name]]
+            self.cfg = cfg
+            for name in changed:
+                self._retune(name)
+
+    def _retune(self, name):
+        """Rebuild one loop and continue from the old instance's state."""
+        old = self.nodes[name]
+        params = self.cfg.ctrl.loops[name]
+        fresh = LOOP_TYPES[params.type](params, self.cfg, self.startup)
+        if self.continuous:
+            old_schema = set(old.flow_state())
+            new_schema = set(fresh.flow_state())
+            if new_schema != old_schema:
+                raise ConfigError(
+                    f"ctrl.loops.{name}: a set event cannot change continuous states "
+                    f"from {sorted(old_schema)} to {sorted(new_schema)}"
+                )
+        try:
+            fresh.set_state(old.get_state())
+        except (KeyError, ValueError) as exc:
+            raise ConfigError(
+                f"ctrl.loops.{name}: with the parameters of a set event it has other "
+                f"states than before ({exc}), so it cannot continue from them") from None
+        fresh.retuned(old)
+        self.nodes[name] = fresh
+        self._samples[name] = self._sample_method(name, fresh)
+        if self.continuous:
+            self._prepare_flow()
+        if self.on_retune is not None:
+            self.on_retune(name)
+
+    def _resolve(self, source):
+        if source in self._boundary_sources:
+            return self._boundary_sources[source]
+        return _HELD, source
+
+    def _read(self, kind, key, meas):
+        if kind == _HELD:
+            return self.values[key]
+        if kind == _MEASURED:
+            return getattr(meas, key)
+        if kind == _REFERENCE:
+            return self.references[key]
+        return key
+
+    def _update_references(self, t: float) -> None:
+        """Evaluate every time-varying reference once at this graph boundary."""
+        if self._reference_time == t:
+            return
+        for name, signal in self._bindings:
+            try:
+                value = signal(t)
+            except (ArithmeticError, ValueError) as exc:
+                raise FloatingPointError(
+                    f"controller reference {name!r} failed at t = {t}: {exc}"
+                ) from None
+            finite = (math.isfinite(value.real) and math.isfinite(value.imag)
+                      if isinstance(value, complex) else math.isfinite(value))
+            if not finite:
+                raise FloatingPointError(
+                    f"controller reference {name!r} returned a non-finite value at t = {t}"
+                )
+            self.references[name] = value
+        if self._reference_validator is not None:
+            try:
+                self._reference_validator(self.references, "controller references")
+            except ConfigError as exc:
+                raise FloatingPointError(
+                    f"controller reference validation failed at t = {t}: {exc}"
+                ) from None
+        self._reference_time = t
+
+    def _gather(self, wiring, meas):
+        values = self.values  # _read, inlined: this runs at every loop update
+        out = {}
+        for port, kind, key in wiring:
+            if kind == _HELD:
+                out[port] = values[key]
+            elif kind == _MEASURED:
+                out[port] = getattr(meas, key)
+            elif kind == _REFERENCE:
+                out[port] = self.references[key]
+            else:
+                out[port] = key
+        return out
+
+    def _store(self, name, outputs, *, real=float, complex=complex):
+        specs = self._out_specs[name]
+        values = self.values
+        isfinite = math.isfinite
+        for port, key, complex_value in specs:
+            value = outputs[port]
+            if complex_value:
+                value = complex(value)
+                finite = isfinite(value.real) and isfinite(value.imag)
+            else:
+                value = real(value)
+                finite = isfinite(value)
+            if not finite:
+                raise FloatingPointError(f"control loop {name}.{port} returned a non-finite value")
+            values[key] = value
+
+    def due(self, t):
+        """Return the loops that run at the control interrupt at ``t``."""
+        if self.continuous:
+            raise RuntimeError("a continuous control graph has no interrupt grid")
+        if self._every_interrupt is not None:
+            return self._every_interrupt
+        k = int(round((t - self._t0) / self._T))
+        return {name for name, every in self._every if k % every == 0}
+
+    def _due_without_frozen(self, t):
+        return self.due(t) - self._frozen
+
+    # ------------------------------------------------------------ running
+    def track(self, meas):
+        """Pre-synchronise every loop that supports ``track(inputs)``."""
+        if self._bindings:
+            self._update_references(meas.t)
+        done = set()
+        for name in self.order:
+            track = getattr(self.nodes[name], "track", None)
+            out = track(self._gather(self._wiring[name], meas)) if track is not None else None
+            if out is not None:
+                self._store(name, out)
+                done.add(name)
+        return done
+
+    def reset_integrators(self):
+        """Clear every loop's explicitly declared error integrator."""
+        for node in self.nodes.values():
+            node.reset_integrator()
+
+    def sample(self, t, meas, finalize=None):
+        """Run the loops due at ``t`` on the pu measurement ``meas``; return their names.
+
+        ``finalize(t, meas, updated)`` runs after the due loops.
+        """
+        if self._pending:
+            self._apply_pending()
+        if self._bindings:
+            self._update_references(t)
+        if self._sample_runner is not None:
+            self._sample_runner(t, meas)
+            self.updated = updated = self._every_interrupt
+            if finalize is not None:
+                finalize(t, meas, updated)
+            return updated
+        self.updated = updated = set()
+        due = self._due(t)
+        if not due:
+            return updated
+        samples, wiring = self._samples, self._wiring
+        values = self.values
+        for name in self.order:
+            if name not in due:
+                continue
+            inputs = self._sample_inputs[name]
+            for port, kind, key in wiring[name]:
+                if kind == _HELD:
+                    inputs[port] = values[key]
+                elif kind == _MEASURED:
+                    inputs[port] = getattr(meas, key)
+                elif kind == _REFERENCE:
+                    inputs[port] = self.references[key]
+                else:
+                    inputs[port] = key
+            outputs = self._sample_outputs[name]
+            samples[name](t, inputs, outputs)
+            self._store(name, outputs)
+            updated.add(name)
+        if finalize is not None:
+            finalize(t, meas, updated)
+        return updated
+
+    def flow(self, t, meas, only=None, derivatives=None):
+        """Evaluate continuous loops and return their named state derivatives.
+
+        Acyclic components run once.  A strongly connected component is solved by warm-started
+        Gauss--Seidel iteration over its typed scalar/complex outputs.  Consequently an ordinary
+        controller pays no algebraic-iteration overhead, while custom continuous loops may use
+        direct feedback without placing a delay in either loop.
+        """
+        if self._pending:
+            self._apply_pending()
+        if self._bindings:
+            self._update_references(t)
+        named = derivatives is None
+        if derivatives is None:
+            derivatives = [0.0] * len(self.flow_state_names)
+        runner = self._flow_runner
+        if runner is not None:
+            if only is None:
+                runner(t, meas, derivatives)
+                return (dict(zip(self.flow_state_names, derivatives))
+                        if named else derivatives)
+            if only == self.partial_nodes and self._partial_flow_runner is not None:
+                self._partial_flow_runner(t, meas, derivatives)
+                return (dict(zip(self.flow_state_names, derivatives))
+                        if named else derivatives)
+        values = self.values
+        for group, keys, steps in self._flow_plan:
+            if only is not None and not any(name in only for name in group):
+                continue
+            # An acyclic component has no feedback keys, so its first pass has converged.
+            previous = tuple(values[key] for key in keys)
+            for _iteration in range(self._cycle_iterations):
+                for (_name, evaluate, wiring, inputs, outputs, flow,
+                     out_specs, flow_specs) in steps:
+                    for port, kind, key in wiring:
+                        if kind == _HELD:
+                            inputs[port] = values[key]
+                        elif kind == _MEASURED:
+                            inputs[port] = getattr(meas, key)
+                        elif kind == _REFERENCE:
+                            inputs[port] = self.references[key]
+                        else:
+                            inputs[port] = key
+                    evaluate(t, inputs, outputs, flow)
+                    for port, key, _complex_value in out_specs:
+                        values[key] = outputs[port]
+                    for local, key in flow_specs:
+                        derivatives[self._flow_derivative_index[key]] = flow[local]
+                current = tuple(values[key] for key in keys)
+                if all(abs(new - old) <= self._cycle_atol + self._cycle_rtol * max(1.0, abs(new), abs(old))
+                       for new, old in zip(current, previous)):
+                    break
+                previous = current
+            else:
+                raise FloatingPointError(
+                    "continuous control algebraic loop did not converge after "
+                    f"{self._cycle_iterations} iterations: "
+                    + ", ".join(group)
+                )
+        return dict(zip(self.flow_state_names, derivatives)) if named else derivatives
+
+    def output(self, port, meas):
+        """Return the graph output ``port`` (``u_dq``, ``theta`` or ``omega``)."""
+        return self._read(*self._output_source[port], meas)
+
+    def observations(self):
+        """Return loop diagnostics without turning them into held graph signals."""
+        return {
+            f"{name}.{field}": value
+            for name, node in self.nodes.items()
+            for field, value in node.observe().items()
+        }
+    def summary(self):
+        """Return the nonempty summaries supplied by active loops."""
+        result = {}
+        for name, node in self.nodes.items():
+            if summary := node.summary():
+                result[name] = summary
+        return result
+
+    def describe(self):
+        return {"loops": {n: {"period": self.periods[n]}
+                          for n in self.order}, "connections": dict(self.connections), "outputs": dict(self.outputs)}
+
+    # ------------------------------------------------------------ states
+    def overwritten_state_names(self, period, *, reads=None):
+        """Held values overwritten before every possible read during this map.
+
+        Aligned integer-rate consumers run after their producers whenever they are due.
+        Host reads are ``(source, positive_integer_stride)`` pairs after graph updates;
+        other strides denote a read before updates or at an unknown rate. Boundary outputs
+        stay conservative without a host declaration. The producer must update within the
+        map, including for an otherwise unused output's own final state.
+        No numerical zero test or operating-point-dependent classification is used.
+        """
+        if self.continuous or self._pending:
+            return frozenset()
+        strides = dict(self._every)
+        consumers = [(source, strides[target.partition(".")[0]])
+                     for target, source in self.connections.items()]
+        consumers.extend(((source, None) for source in self.outputs.values())
+                         if reads is None else reads)
+        retained = {
+            source for source, stride in consumers
+            if source in self.values
+            and (not isinstance(stride, numbers.Integral) or isinstance(stride, bool)
+                 or stride <= 0 or stride % strides[source.partition(".")[0]] != 0)
+        }
+        return frozenset(
+            f"held.{self._state_port(source)}"
+            for name in self.order if period >= self.periods[name]
+            for _port, source, _complex in self._out_specs[name]
+            if source not in retained
+        )
+
+    def get_state(self):
+        state = gather(self.nodes)
+        state.update({f"held.{self._state_port(k)}": v for k, v in self.values.items()})
+        return state
+
+    @property
+    def discrete_state_names(self):
+        return tuple(
+            f"{name}.{local}"
+            for name, node in self.nodes.items()
+            for local in getattr(node, "discrete_state_names", ())
+        )
+
+    @property
+    def linearization_state_names(self):
+        selected = []
+        for name, node in self.nodes.items():
+            declared = getattr(node, "linearization_state_names", None)
+            selected.extend(
+                f"{name}.{local}"
+                for local in (node.get_state() if declared is None else declared)
+            )
+        selected.extend(f"held.{self._state_port(key)}" for key in self.values)
+        return tuple(selected)
+
+    def periodic_state(self, values):
+        result = dict(values)
+        for name, node in self.nodes.items():
+            project = getattr(node, "periodic_state", None)
+            if project is None:
+                continue
+            prefix = name + "."
+            local = {key[len(prefix):]: value for key, value in result.items()
+                     if key.startswith(prefix)}
+            for key in tuple(result):
+                if key.startswith(prefix):
+                    result.pop(key)
+            result.update({prefix + key: value for key, value in project(local).items()})
+        return result
+
+    def set_state(self, values):
+        unknown = set(values) - set(self.get_state())
+        if unknown:
+            raise KeyError(f"unknown control states {sorted(unknown)}; electrical held outputs and converted states use _pu")
+        state_ports = {self._state_port(k): k for k in self.values}
+        rest = {}
+        for key, value in values.items():
+            if key.startswith("held."):
+                self.values[state_ports[key[5:]]] = value
+            else:
+                rest[key] = value
+        scatter(self.nodes, rest)
+        # held outputs that follow the loaded states, unless given themselves
+        for name, node in self.nodes.items():
+            if node.outputs_from_state:
+                for port, value in node.initial_outputs().items():
+                    if f"held.{self._state_port(name + '.' + port)}" not in values:
+                        self.values[f"{name}.{port}"] = value
+
+    def _state_port(self, key):
+        name, port = key.split(".", 1)
+        return key + "_pu" if self.nodes[name].outputs[port].unit.startswith("pu_") else key
+
+
+_CONVERTER_MEASUREMENT_INPUTS = {
+    "meas.current": SI_CURRENT,
+    "meas.voltage": SI_VOLTAGE,
+    "meas.vin": SI_VOLTAGE,
+    "meas.power": SI_POWER,
+}
+
+
+DC_CONVERTER_INTERFACE = ControlInterface(
+    inputs=MappingProxyType({
+        **_CONVERTER_MEASUREMENT_INPUTS,
+        "meas.duty_feedforward": DUTY_RATIO,
+        "references.voltage": SI_VOLTAGE,
+    }),
+    outputs=MappingProxyType({"duty": DUTY_RATIO, "enable": ENABLE}),
+    optional_inputs=frozenset(("meas.power", "meas.duty_feedforward")),
+    optional_outputs=frozenset(("enable",)),
+)
+
+CURRENT_CONVERTER_INTERFACE = ControlInterface(
+    inputs=MappingProxyType({
+        **_CONVERTER_MEASUREMENT_INPUTS,
+        "meas.duty_feedforward": DUTY_RATIO,
+        "references.current": SI_CURRENT,
+    }),
+    outputs=MappingProxyType({"duty": DUTY_RATIO, "enable": ENABLE}),
+    optional_inputs=frozenset(("meas.power", "meas.duty_feedforward")),
+    optional_outputs=frozenset(("enable",)),
+)
+
+RESONANT_CONVERTER_INTERFACE = ControlInterface(
+    inputs=MappingProxyType({
+        **_CONVERTER_MEASUREMENT_INPUTS,
+        "references.modulation": MODULATION,
+        "references.frequency": HERTZ,
+        "references.phase": ANGLE,
+        "references.power": SI_POWER,
+    }),
+    outputs=MappingProxyType({"duty": DUTY_RATIO}),
+    optional_inputs=frozenset(("meas.power",)),
+)
+
+
+OPEN_LOOP_CONVERTER_INTERFACE = ControlInterface(
+    inputs=MappingProxyType({
+        **_CONVERTER_MEASUREMENT_INPUTS,
+        "references.duty": DUTY_RATIO,
+    }),
+    outputs=MappingProxyType({"duty": DUTY_RATIO}),
+    optional_inputs=frozenset(("meas.power",)),
+)
+
+
+PHASE_SHIFT_CONVERTER_INTERFACE = ControlInterface(
+    inputs=MappingProxyType({
+        **_CONVERTER_MEASUREMENT_INPUTS,
+        "references.width": MODULATION,
+        "references.frequency": HERTZ,
+        "references.phase": ANGLE,
+        "references.power": SI_POWER,
+        "references.mode": MODE,
+    }),
+    outputs=MappingProxyType({"width": MODULATION, "phase": ANGLE, "frequency": HERTZ,
+                              "mode": MODE}),
+    optional_inputs=frozenset(("meas.power",)),
+)
 
 
 class ReferenceParams:
@@ -103,6 +1272,7 @@ class ControlTypeSpec:
     references: type | None = None
     unit_types: frozenset[str] = field(default_factory=frozenset)
     interface: Any = None
+    continuous_interface: Any = None
     wiring: Callable[..., Any] | None = None
     log_sources: Mapping[str, str] | None = None
     grid_following: Optional[bool] = None
@@ -335,16 +1505,39 @@ _PHASE_SHIFT_LOG_SOURCES = _converter_log_sources(
 
 
 def resolved_control_interface(profile: ControlTypeSpec, continuous: bool):
-    resolver = getattr(profile.controller_factory, "resolve_interface", None)
-    return profile.interface if resolver is None else resolver(profile, continuous)
+    return (profile.continuous_interface
+            if continuous and profile.continuous_interface is not None
+            else profile.interface)
 
 
-def make_controller(cfg: Any, **kwargs: Any):
-    """Construct the runtime controller selected during parameter assembly."""
-    factory = control_profile(cfg.ctrl).controller_factory
+def make_controller(cfg: Any, *, implementation=None, **kwargs: Any):
+    """Assemble the active loop graph and its selected runtime controller."""
+    profile = control_profile(cfg.ctrl)
+    factory = profile.controller_factory if implementation is None else implementation
     if factory is None:
         raise ConfigError("the control graph has no controller factory for this Unit type")
-    return factory(cfg, **kwargs)
+    if not profile.requires_loops:
+        return factory(cfg, **kwargs)
+    continuous = continuous_control(cfg)
+    startup = (
+        ContinuousStartup(run=False)
+        if continuous else
+        Startup(cfg.ctrl.period, run=bool(getattr(factory, "starts_active", False)))
+    )
+    connections, outputs = profile.wiring(cfg, continuous=continuous)
+    interface = resolved_control_interface(profile, continuous)
+    iterated_inputs = tuple(
+        name for name in getattr(factory, "iterated_inputs", ())
+        if name in interface.inputs
+    )
+    graph = ControlGraph(
+        cfg, startup, connections, outputs,
+        interface=interface,
+        continuous=continuous,
+        reference_validator=profile.reference_validator,
+        partial_inputs=iterated_inputs,
+    )
+    return factory(cfg, graph=graph, startup=startup, **kwargs)
 
 
 def make_control_modulator(cfg: Any):
@@ -361,7 +1554,8 @@ def make_control_modulator(cfg: Any):
 for _control_name in ("gfl", "gfm"):
     register_control_type(
         _control_name, references=ReferenceParams, unit_types=frozenset(("vsc",)),
-        interface=CONTROL_INTERFACE,
+        interface=SAMPLED_VSC_INTERFACE,
+        continuous_interface=CONTROL_INTERFACE,
         wiring=lambda cfg, continuous=False, family=_control_name: default_wiring(
             cfg, family, continuous=continuous,
         ),

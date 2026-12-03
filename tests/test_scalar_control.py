@@ -14,8 +14,6 @@ from peslite.control import (
     SI_CURRENT,
     SI_VOLTAGE,
     DCVoltageControl,
-    ControlGraph,
-    ControlInterface,
     InductorCurrentControl,
     PowerControl,
     PhasePowerControl,
@@ -24,7 +22,7 @@ from peslite.control import (
     OutputLimit,
     PI,
 )
-from peslite.control.controller import ControlGraphOverlay
+from peslite.assembly.control import ControlGraph, ControlGraphOverlay, ControlInterface
 
 
 @dataclass(frozen=True)
@@ -103,6 +101,7 @@ def _graph(*, continuous=False, probe_unused_input=False):
         connections,
         {"duty": "current.duty"},
         interface=interface,
+        continuous=continuous,
     )
 
 

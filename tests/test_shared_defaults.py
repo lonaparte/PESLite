@@ -13,7 +13,7 @@ from peslite.assembly.syntax import OutputParams, SolverParams
 from peslite.components.pwm import PWM
 from peslite.components.pwm import (CarrierComparison, PhaseShiftModulator,
                                     SynchronousCarrier, carrier)
-from peslite.control.controller import ControlGraph
+from peslite.assembly.control import ControlGraph
 from peslite.defaults import (
     DEFAULT_ALGEBRAIC_ATOL,
     DEFAULT_ALGEBRAIC_MAX_ITERATIONS,
