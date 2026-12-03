@@ -37,14 +37,12 @@ from peslite.defaults import (
     DEFAULT_STABILITY_PERIODIC_TOLERANCE,
 )
 from peslite.solver.energy import ph_report
-from peslite.solver.implicit import ImplicitSolver
 from peslite.solver.integrators import (AdaptiveSolver, AutoSolver, DormandPrince45,
-                                        FixedStepSolver, integrator)
-from peslite.solver.linearization import linearize_loop
+                                        FixedStepSolver, ImplicitSolver, integrator)
+from peslite.solver.linearization import linearize_loop, split_error_bound
 from peslite.solver.model import Model, _AlgebraicLoop
 from peslite.solver.multirate import MultirateSolver
 from peslite.solver.simulation import Recorder, _CSVTable
-from peslite.solver.splitbound import split_error_bound
 
 
 def _defaults(callable_):

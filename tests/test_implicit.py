@@ -10,9 +10,9 @@ from scipy.linalg import expm
 import peslite
 from conftest import EXAMPLES
 from peslite.solver import AdaptiveSolver, AutoSolver, ConfigError, DormandPrince45, FixedStepSolver, make_solver
-from peslite.solver.integrators import integrator
-from peslite.solver.implicit import (ImplicitSolver, LinearSystem, ModeJacobian, Structure,
-                                     _Factor, _ShiftFactor, _TABLEAUX, _increment, linear_system)
+from peslite.solver.integrators import (ImplicitSolver, LinearSystem, ModeJacobian, Structure,
+                                        _Factor, _ShiftFactor, _TABLEAUX, _increment, integrator,
+                                        linear_system)
 
 
 A_OSCILLATOR = np.array([[-1.0, 10.0], [-10.0, -1.0]])

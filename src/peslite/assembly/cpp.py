@@ -44,10 +44,10 @@ from ..components.pwm import PHASE_SHIFT_MODES
 from ..control.blocks import OutputLimit
 from ..control.controller import GraphController, VSCController
 from ..solver.energy import Port, re_product
-from ..solver.history import DelayedSignal
-from ..solver.integrators import DormandPrince45, FixedStepSolver, TABLEAUS, _STABILITY_HALF_DISK
-from ..solver.implicit import (ImplicitSolver, _JACOBIAN_STEP, _MAX_SPLITS, _TABLEAUX,
-                               _NEWTON_ITERATIONS, _NEWTON_SCALE, _THETA_MAX)
+from ..solver.signals import DelayedSignal
+from ..solver.integrators import (DormandPrince45, FixedStepSolver, ImplicitSolver, TABLEAUS,
+                                  _JACOBIAN_STEP, _MAX_SPLITS, _NEWTON_ITERATIONS,
+                                  _NEWTON_SCALE, _STABILITY_HALF_DISK, _TABLEAUX, _THETA_MAX)
 from ..solver.model import _dependency_plan, _record_fields, commutation_tolerance
 from ..solver.netlist import (Element as NetlistElement, Mode, Netlist, Topology,
                               _Degenerate, _FLOAT_RTOL, _MARGIN_RTOL, _MAX_PATTERNS,

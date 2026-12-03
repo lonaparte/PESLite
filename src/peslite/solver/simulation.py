@@ -38,11 +38,10 @@ from .timing import TIME_EPS, common_period
 from ..control.blocks import abc2complex, complex2abc
 from .commutation import Commutation
 from .integrators import Solver, _accepted_steps, make_solver
-from .linearization import coordinate_width
+from .linearization import coordinate_width, split_error_bound
 from .model import (ConfigError, StateRegistry, _compile_straight_line, expand_aliases, flatten,
                     resolve)
 from .multirate import rated_effort
-from .splitbound import split_error_bound
 
 __all__ = ["Simulation", "SimulationResult", "Recorder", "json_value", "read_csv",
            "validate_model"]

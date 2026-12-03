@@ -2787,7 +2787,7 @@ class _ModeDecomposition:
 
 def circuit_structure(model: Any, circuits: Sequence[Circuit]):
     """Build the common state partition after any circuit formulation has been lowered."""
-    from ..solver.implicit import Structure
+    from ..solver.integrators import Structure
 
     circuits = tuple(circuits)
     n = model.n_states

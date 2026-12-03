@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 
 from ..assembly.elements import Element, register_component
 from ..solver import Bag, Empty, Port, StoragePort
-from ..solver.history import AcceptedSignal, DelayedSignal, DelayHistory
+from ..solver.signals import AcceptedSignal, DelayedSignal, DelayHistory
 from ..solver.model import ConfigError, record_type
 
 __all__ = ["CableModel", "BergeronCableModel", "LumpedCableModel"]

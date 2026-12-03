@@ -12,7 +12,7 @@ from peslite.components.cable import CableModel
 from peslite.components.cable import BergeronCableModel, LumpedCableModel
 from peslite.assembly.elements import ELEMENT_TYPES
 from peslite.solver import ConfigError
-from peslite.solver.history import DelayHistory
+from peslite.solver.signals import DelayHistory
 
 
 def test_cable_model_has_two_inward_ports_and_closes_its_power_balance():
