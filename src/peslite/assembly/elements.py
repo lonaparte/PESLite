@@ -54,7 +54,6 @@ class UnitTypeSpec:
     default_port: str | None = None
     ports: tuple[str, ...] = ()
     phases: int
-    power_domain: str | None = None
     bridge_types: frozenset[str] = frozenset()
     measurement_channels: frozenset[str] = frozenset()
     current_channel: str | None = None
@@ -197,13 +196,6 @@ class Element:
         for name, attribute in attributes.items():
             setattr(self, attribute, values[name])
         return old != values
-
-    def parameter_bindings(self) -> dict[str, tuple[Any, str]]:
-        return {
-            name: (self, item.metadata["bind"])
-            for name, item in self.parameter_targets().items()
-            if getattr(self, item.metadata["bind"]) is not None
-        }
 
     def equation_state_bindings(self) -> dict[str, tuple[Any, str]]:
         return {
@@ -576,7 +568,7 @@ def _arguments(target: Any, cfg: Any,
     return values
 
 
-def _ordinary_connections(element: Any, name: str, cfg: Any, endpoints: dict) -> None:
+def _ordinary_connections(element: Any, endpoints: dict) -> None:
     """Bind an element whose own interface has not already declared its connections."""
     if element.port_bindings():
         return
@@ -641,7 +633,7 @@ def _construct_element(model: type, name: str, cfg: Any, buses: dict, params: An
     if hasattr(element, "breakable"):
         element.breakers = [element] if element.breakable else []
     if endpoints:
-        _ordinary_connections(element, name, cfg, endpoints)
+        _ordinary_connections(element, endpoints)
     return element
 
 
@@ -1270,7 +1262,6 @@ class Circuit:
         self._mixture_modes: dict[tuple, tuple[tuple[bool, ...], tuple[float, ...]]] = {}
         self._mixture_loss: dict[int, float] = {}
         self._mixture_supply: dict[int, float] = {}
-        self._energy_uses_time = False
         self._names: set[str] = set()
         self._transforms: tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...] = ()  # (indices, T, T^-1)
         self._hooks: tuple[tuple[Any, Any], ...] = ()  # (component, after) mirroring the netlist's conduction
@@ -1282,7 +1273,6 @@ class Circuit:
         self._margin_evaluator: Optional[Callable[[Sequence[float]], float]] = None
         self._views: tuple["NetworkView", ...] = ()
         self._mode_targets: set[tuple[int, str]] = set()
-        self._discrete_mode_targets: set[tuple[int, str]] = set()
         self._held_input_keys: set[str] = set()
         self.requires_topology_freeze = False
         self._direct_dynamic = False
@@ -1420,13 +1410,6 @@ class Circuit:
         self._owners = {id(el): self.names.get(key, "?") for key, elements in nb.owned.items() for el in elements}
         self._loss_elements = {key: nb.owned.get(key, []) for key in nb.lossy}
         self._supply_elements = {key: nb.owned.get(key, []) for key in nb.supplying}
-        self._energy_uses_time = any(
-            isinstance(element, (VoltageSource, CurrentSource))
-            and callable(element.value)
-            and not isinstance(element.value, _BoundValue)
-            for elements in self._supply_elements.values()
-            for element in elements
-        )
         self._mixtures = tuple(nb.mixtures)
         self._mixture_modes.clear()
         self._mixture_loss.clear()
@@ -1452,9 +1435,7 @@ class Circuit:
         self._mirrored_valid = False
         self._boundary_signature = None
         self._transition_states.clear()
-        self._mode_targets, self._discrete_mode_targets, held_ratios = (
-            self._mode_input_targets(net)
-        )
+        self._mode_targets, held_ratios = self._mode_input_targets(net)
         self.requires_topology_freeze = self.commutation_active or held_ratios
         self._direct_dynamic = False
         self._direct_mode_key = None
@@ -1481,7 +1462,7 @@ class Circuit:
 
     def _mode_input_targets(
         self, net: Netlist
-    ) -> tuple[set[tuple[int, str]], set[tuple[int, str]], bool]:
+    ) -> tuple[set[tuple[int, str]], bool]:
         """Record fields selecting modes and whether every dynamic ratio is held."""
         all_targets = {
             *((id(component.input), field) for component, field, _key in self.copies),
@@ -1500,15 +1481,14 @@ class Circuit:
             record, fields = declared
             return {(id(record), field) for field in fields}
 
-        discrete: set[tuple[int, str]] = set()
         callbacks = [switch.closed for switch in net._switches]
         callbacks.extend(diode.gate for diode in net._diodes if diode.gate is not None)
         ratios = [transformer.N for transformer in net._transformers
                   if transformer.constant is None]
+        structural: set[tuple[int, str]] = set()
         for callback in callbacks:
             fields = dependencies(callback)
-            discrete.update(all_targets if fields is None else fields)
-        structural = set(discrete)
+            structural.update(all_targets if fields is None else fields)
         for callback in ratios:
             fields = dependencies(callback)
             structural.update(all_targets if fields is None else fields)
@@ -1517,8 +1497,7 @@ class Circuit:
             fields is not None and fields <= held_targets
             for fields in ratio_dependencies
         )
-        return (structural.intersection(all_targets),
-                discrete.intersection(all_targets), held_ratios)
+        return structural.intersection(all_targets), held_ratios
 
     def _compile_publish(self, nb: NetlistBuilder, node_of: dict[int, Node]) -> None:
         net = self.netlist
@@ -2741,8 +2720,8 @@ class NetworkView:
         """Whether the component or its assembled netlist owns an internal source."""
         return self._supply is not None or bool(getattr(self.component, "has_source", False))
 
-    def bind(self, circuit: Circuit, fed: Sequence[str]) -> None:
-        """Return ``circuit``'s derivatives; ``fed``: the inputs the circuit writes (ordering)."""
+    def bind(self, circuit: Circuit) -> None:
+        """Bind this component view to ``circuit``'s derivatives and outputs."""
         self._circuit = circuit
         self._loss, self._supply = _bind_energy(self.component, circuit)
         entries = [(i, z) for c, _n, z, i in circuit.layout if c is self.component]
@@ -3151,14 +3130,6 @@ def device_commutate(component: Any, t: float) -> None:
     _standalone_device(component).commutate(t)
 
 
-def _find(parent: dict[int, int], a: int) -> int:
-    parent.setdefault(a, a)
-    while parent[a] != a:
-        parent[a] = parent[parent[a]]
-        a = parent[a]
-    return a
-
-
 def _connect_behavioral_group(
     group: Sequence[Port], connections: dict, label: str,
 ) -> None:
@@ -3437,7 +3408,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
     circuit._views = tuple(views.values())
     circuit._bind_stage_owners()
     for sub in circuit.components:
-        views[id(sub)].bind(circuit, ())
+        views[id(sub)].bind(circuit)
     return out, lowered, held, circuit
 
 

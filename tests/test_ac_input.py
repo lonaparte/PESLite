@@ -78,7 +78,10 @@ def test_single_phase_source_connects_directly_to_converter_power_port(tmp_path)
 
     assert source.phases == 1
     assert source.branch.phases == 1
-    assert simulation.system._unit_port_bindings["rectifier.dclink"][0].electrical_domain == "dc"
+    dc_bus = simulation.system._unit_port_bindings["rectifier.dclink"][0].bus
+    power_bus = simulation.system._unit_port_bindings["rectifier.bus.power"][0].bus
+    assert simulation.system.electrical_domains[dc_bus] == "dc"
+    assert simulation.system.electrical_domains[power_bus] == "ac"
     result = simulation.run(out_dir=tmp_path)
     assert result.t[-1] == pytest.approx(10.0e-6)
 
@@ -161,7 +164,8 @@ def test_dc_converter_power_port_accepts_a_dc_network():
         },
     }
     simulation = peslite.Simulation(from_dict(tree))
-    assert simulation.system._unit_port_bindings["rectifier.bus.power"][0].electrical_domain is None
+    power_bus = simulation.system._unit_port_bindings["rectifier.bus.power"][0].bus
+    assert simulation.system.electrical_domains[power_bus] == "dc"
 
 
 def test_domain_constraints_propagate_through_passive_branches():

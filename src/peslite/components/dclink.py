@@ -69,6 +69,7 @@ class DCLink(Capacitor):
         )
         self.port2.grounded = True
         self.port = self.port1
+        self.port.electrical_domain = "dc"
         self.source = source
         self.k_dc = droop
         self.u_ref = voltage
@@ -92,7 +93,6 @@ class DCLink(Capacitor):
             raise ValueError(f"elements.{name}.bus: a DC link requires a scalar endpoint")
         link.name, link.cfg, link.model = name, cfg, link
         link.bus = endpoint.name
-        link.port.electrical_domain = endpoint.electrical_domain
         link.assembled_port_bindings = ((endpoint.name, link.port),)
         link.assembled_series_connections = {}
         return link

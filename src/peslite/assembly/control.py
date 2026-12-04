@@ -1533,7 +1533,7 @@ def make_controller(cfg: Any, *, implementation=None, **kwargs: Any):
         raise ConfigError("the control graph has no controller factory for this Unit type")
     if not profile.requires_loops:
         return factory(cfg, **kwargs)
-    continuous = continuous_control(cfg)
+    continuous = cfg.continuous
     startup = (
         ContinuousStartup(run=False)
         if continuous else

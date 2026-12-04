@@ -729,6 +729,11 @@ class UnitParams:
                 value = item.default
             object.__setattr__(self, item.name, value)
 
+    @functools.cached_property
+    def continuous(self) -> bool:
+        """Whether this immutable unit configuration uses continuous control."""
+        return self.ctrl is None or continuous_control(self)
+
     @classmethod
     def _common_fields(cls, *, composite: bool = False) -> frozenset[str]:
         """Public common fields, interpreted from this one schema at every boundary."""
@@ -774,7 +779,7 @@ class UnitParams:
         ctrl = self.ctrl
         if ctrl is not None:
             assert self.pwm is not None and self.bridge is not None
-            continuous = continuous_control(self)
+            continuous = self.continuous
             if not continuous and ctrl.period is None:
                 ctrl = replace(ctrl, period=_control_period(ctrl, self.pwm))
                 derived.add("ctrl.period")
@@ -1112,7 +1117,7 @@ def from_dict(data: dict) -> Params:
         p = _build(Params, prepared, "", None, None)
     finally:
         _REFERENCE_SIGNAL_CONTEXT.reset(token)
-    validate(p)
+    _validate_structure(p)
     defaults: set[str] = set()
     sources = {}
     for name, source in p.sources.items():
@@ -1657,10 +1662,10 @@ def _build_named(item_cls, data: Any, path: str, base: Any, scales: Optional[dic
             raise ConfigError(f"{path}: {name!r} is not a usable name (non-empty, no '.')")
         where = f"{path}.{name}"
         if isinstance(item_cls, type) and is_dataclass(item_cls) and isinstance(item, item_cls):
-            _validate_field_constraints(item, where)
+            _validate_parameter_tree(item, where)
             out[name] = item
         elif item_cls == "loop" and is_dataclass(item):
-            _validate_field_constraints(item, where)
+            _validate_parameter_tree(item, where)
             out[name] = item
         elif item_cls == "unit":
             out[name] = _build_unit_params(item, where, base)
@@ -2461,7 +2466,7 @@ def _converter(u, base, where: str):
             f"{where}.bridge.parallel_capacitance requires positive conducting-device resistance"
         )
     _dclink(u.dclink, f"{where}.dclink")
-    continuous = u.ctrl is None or continuous_control(u)
+    continuous = u.continuous
     if u.ctrl is not None:
         profile = control_profile(u.ctrl)
         if profile.supported_models is not None and u.bridge.model not in profile.supported_models:
@@ -2669,7 +2674,7 @@ def _initial(p: Params) -> None:
         raise ConfigError("simulation.initial.t must be >= 0")
     for name, u in _unit_items(p.units):
         m = u.meas
-        if continuous_control(u) or not u.bridge.controlled:
+        if u.continuous or not u.bridge.controlled:
             continue
         T_c = _control_period(u.ctrl, u.pwm)
         given = p.simulation.initial.states
@@ -2747,14 +2752,13 @@ def _reference_signals(p: Params) -> None:
                     ) from None
 
 
-def validate(p: Params) -> Params:
-    """Check a :class:`Params` tree and return it unchanged; raise ConfigError if invalid."""
-    _validate_parameter_tree(p)
+def _validate_structure(p: Params) -> Params:
+    """Validate relationships in an already field-validated parameter tree."""
     _network(p)
     for name, unit in p.units.items():
         unit_type(unit.type, f"units.{name}.type").validator(unit, p.base, f"units.{name}")
     for name, unit in _unit_items(p.units):
-        continuous = unit.ctrl is None or continuous_control(unit)
+        continuous = unit.continuous
         period = ((unit.meas.period or p.simulation.output.period) if unit.ctrl is None
                   else None if continuous else _control_period(unit.ctrl, unit.pwm))
         if period is not None and (not math.isfinite(period) or period <= 0):
@@ -2776,3 +2780,9 @@ def validate(p: Params) -> Params:
     _initial(p)
     _reference_signals(p)
     return p
+
+
+def validate(p: Params) -> Params:
+    """Check a :class:`Params` tree and return it unchanged; raise ConfigError if invalid."""
+    _validate_parameter_tree(p)
+    return _validate_structure(p)

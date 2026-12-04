@@ -31,8 +31,7 @@ from ..solver.energy import spec_of
 from ..solver.model import ConfigError, Model, gather, scatter
 from ..solver.timing import TIME_EPS, PeriodicClock, resolve_clock_offset
 from .events import SWITCHABLE, Scenario, SourceScenario
-from .control import (continuous_control, control_profile, make_control_modulator,
-                      make_controller)
+from .control import control_profile, make_control_modulator, make_controller
 from .syntax import (Change, Params, SimulationParams, UnitParams, _parameterized,
                      _DCConverterUnitFields, _VSCUnitFields, _dc_converter, _split_path,
                      _unit, _unit_leaves, _unit_path)
@@ -741,16 +740,16 @@ class VSC(ConverterRuntime):
                  dclink: Any, *,
                  ctrl: Optional[Controller] = None, modulator: Optional[Modulator] = None) -> None:
         controller = ctrl if ctrl is not None else _parameterized(make_controller, cfg)
-        continuous = continuous_control(cfg)
+        continuous = cfg.continuous
         protection = _make_protection(cfg, sim, continuous, lambda c: c.base.i_phase_peak)
         try:
             bridge = _parameterized(
                 lambda c: make_bridge(
                     c,
                     modulator if modulator is not None else (
-                        None if continuous_control(c) else make_control_modulator(c)
+                        None if c.continuous else make_control_modulator(c)
                     ),
-                    continuous=continuous_control(c),
+                    continuous=c.continuous,
                     control=controller,
                 ),
                 cfg,
@@ -868,16 +867,16 @@ class DCConverter(ConverterRuntime):
         controller = None if not controlled else ctrl if ctrl is not None else _parameterized(
             lambda c: make_controller(c, topology=topology), cfg,
         )
-        continuous = continuous_control(cfg)
+        continuous = cfg.continuous
         protection = _make_protection(cfg, sim, continuous, lambda c: c.dc_base.i)
         bridge = _parameterized(
             lambda c: make_bridge(
                 c,
                 modulator if modulator is not None else (
-                    None if continuous_control(c) else make_control_modulator(c)
+                    None if c.continuous else make_control_modulator(c)
                 ),
                 topology=topology,
-                continuous=continuous_control(c),
+                continuous=c.continuous,
                 control=controller,
             ),
             cfg,
@@ -1140,14 +1139,6 @@ class _UnitPort:
     bus: str
     owner: str
     phases: int = 1
-    electrical_domain: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        if self.electrical_domain not in (None, "ac", "dc"):
-            raise ValueError(
-                "unit-port electrical_domain must be 'ac', 'dc' or None, got "
-                f"{self.electrical_domain!r}"
-            )
 
 
 @dataclass
@@ -1201,13 +1192,13 @@ class _UnitAssembly:
             )
 
 
-def _validate_electrical_domains(
+def _resolve_electrical_domains(
     endpoints: Mapping[str, _UnitPort],
     passive_groups: tuple[tuple[tuple[str, Port], ...], ...],
     physical_bindings: tuple[tuple[str, Port], ...],
     resolve_bus: Callable[[str], str],
-) -> None:
-    """Reject only explicit AC/DC constraints joined by domain-neutral circuitry."""
+) -> dict[str, Optional[str]]:
+    """Infer each connected network's domain from its physical-port constraints."""
     adjacent: dict[str, set[str]] = {}
 
     def node(name: str) -> str:
@@ -1215,6 +1206,11 @@ def _validate_electrical_domains(
         adjacent.setdefault(resolved, set())
         return resolved
 
+    for port in endpoints.values():
+        node(port.bus)
+    for bus, _port in physical_bindings:
+        if bus != GROUND:
+            node(bus)
     for group in passive_groups:
         buses = tuple(dict.fromkeys(
             node(name) for name, _terminal in group if name != GROUND
@@ -1226,12 +1222,6 @@ def _validate_electrical_domains(
                 adjacent[other].add(first)
 
     constraints: list[tuple[str, str, str]] = []
-    seen_ports: set[int] = set()
-    for name, port in endpoints.items():
-        if id(port) in seen_ports or port.electrical_domain is None:
-            continue
-        seen_ports.add(id(port))
-        constraints.append((node(port.bus), port.electrical_domain, f"unit port {name}"))
     for bus, port in physical_bindings:
         if bus != GROUND and port.electrical_domain is not None:
             label = f"{type(port.component).__name__}.{port.name}"
@@ -1240,17 +1230,20 @@ def _validate_electrical_domains(
     by_bus: dict[str, list[tuple[str, str]]] = {}
     for bus, domain, label in constraints:
         by_bus.setdefault(bus, []).append((domain, label))
+    resolved: dict[str, Optional[str]] = {}
     visited: set[str] = set()
     for start in adjacent:
         if start in visited:
             continue
         pending = [start]
+        connected: list[str] = []
         domains: dict[str, str] = {}
         while pending:
             bus = pending.pop()
             if bus in visited:
                 continue
             visited.add(bus)
+            connected.append(bus)
             pending.extend(adjacent[bus] - visited)
             for domain, label in by_bus.get(bus, ()):
                 domains.setdefault(domain, label)
@@ -1259,6 +1252,9 @@ def _validate_electrical_domains(
                 "electrical-domain conflict: connected network contains "
                 f"AC constraint {domains['ac']!r} and DC constraint {domains['dc']!r}"
             )
+        domain = next(iter(domains), None)
+        resolved.update(dict.fromkeys(connected, domain))
+    return resolved
 
 
 def _source_scenario(p: Params, path: str, select: Callable[[Params], Any]) -> SourceScenario:
@@ -1322,13 +1318,8 @@ def _converter_assembly(name: str, cfg: Any, unit: Unit, dclink: Any,
     spec = unit_type(cfg.type)
     power_bus = cfg.bus or unit.power_bus
     ports = {
-        "dc": _UnitPort(unit.dc_bus, name, electrical_domain="dc"),
-        "power": _UnitPort(
-            power_bus,
-            name,
-            phases=spec.phases,
-            electrical_domain=spec.power_domain,
-        ),
+        "dc": _UnitPort(unit.dc_bus, name),
+        "power": _UnitPort(power_bus, name, phases=spec.phases),
     }
     bindings = {
         unit.dc_bus: (ports["dc"],),
@@ -1383,10 +1374,10 @@ def _assemble_unit(name: str, cfg: Any, system: "System",
                    parts: Mapping[str, Any]) -> _UnitAssembly:
     assembly = unit_type(cfg.type, f"units.{name}.type").assembler(name, cfg, system, parts)
     try:
-        assembly.port()
+        port = assembly.port()
     except ConfigError as exc:
         raise ConfigError(f"units.{name}: {exc}") from None
-    assembly.endpoints[name] = assembly.port()
+    assembly.endpoints[name] = port
     assembly.endpoints.update({f"{name}.{port}": value
                                for port, value in assembly.ports.items()})
     return assembly
@@ -1526,7 +1517,7 @@ class System:
             bindings for element, bindings, _series in element_ports
             if getattr(element, "domain_transparent", False)
         )
-        _validate_electrical_domains(
+        self.electrical_domains = _resolve_electrical_domains(
             assembled.endpoints, passive_groups, physical_bindings, resolve_bus
         )
 
@@ -1950,7 +1941,6 @@ register_unit_type(
     default_port="dc",
     ports=("dc", "power"),
     phases=3,
-    power_domain="ac",
     bridge_types=frozenset(("three_phase_bridge",)),
     measurement_channels=frozenset(("u_g", "i_c", "u_dc")),
     current_channel="i_c",
@@ -1964,7 +1954,6 @@ register_unit_type(
     default_port="dc",
     ports=("dc", "power"),
     phases=1,
-    power_domain="dc",
     bridge_types=frozenset(("half_bridge", "full_bridge")),
     measurement_channels=frozenset(("current", "voltage", "vin", "power")),
     current_channel="current",
