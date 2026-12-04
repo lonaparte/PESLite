@@ -106,11 +106,6 @@ class ElectricalEndpoint:
     def grounded(self) -> bool:
         return self.target is None
 
-    @property
-    def electrical_domain(self) -> Optional[str]:
-        return None if self.target is None else getattr(self.target, "electrical_domain", None)
-
-
 def resolve_endpoints(
     connections: Mapping[str, str], endpoints: Mapping[str, Any], where: str, *,
     same_phases: bool = False,
@@ -160,14 +155,16 @@ class Element:
     structural ``Subsystem`` protocol rather than by this base class.
     """
 
-    domain_transparent = False
     signal_fields: Mapping[str, str] = {}
     equation_fields: Mapping[str, str] = {}
     infer_netlist_storage = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Register concrete element declarations from their local type and Params."""
+        """Normalize local parameters and register concrete element declarations."""
         super().__init_subclass__(**kwargs)
+        if "Params" in cls.__dict__:
+            name = cls.__dict__.get("type")
+            cls.Params = _parameter_type(cls.__dict__["Params"], type_name=name)
         if "type" in cls.__dict__ and "Params" in cls.__dict__:
             _register_element_class(cls)
 
@@ -208,6 +205,14 @@ class Element:
 
     def rhs(self, t: float):
         return device_rhs(self, t)
+
+    def prepare_model(self) -> None:
+        """Compile this element when it is used directly as a solver subsystem."""
+        rhs = getattr(getattr(self, "rhs", None), "__func__", None)
+        if (callable(getattr(type(self), "network", None))
+                and getattr(rhs, "_peslite_device_adapter", False)
+                and not hasattr(self, "_device_circuit")):
+            prepare_device(self)
 
     def dissipated_power(self) -> float:
         if getattr(self, "_network_has_losses", None) is False:
@@ -299,7 +304,6 @@ class _ConfiguredComponent(Element):
                  buses: dict, _params: Any) -> None:
         self.definition = definition
         self.name, self.cfg, self.model = name, cfg, self
-        self.domain_transparent = bool(getattr(definition, "domain_transparent", False))
         self.state = SimpleNamespace()
         self.input = Empty()
         self.output = SimpleNamespace()
@@ -325,7 +329,6 @@ class _ConfiguredComponent(Element):
             else:
                 port = Port(
                     self, port_name, voltage=zero, current=zero, scale=scale,
-                    electrical_domain=endpoint.electrical_domain,
                     standalone="voltage",
                 )
             self.port_by_field[field_name] = port
@@ -583,8 +586,6 @@ def _ordinary_connections(element: Any, endpoints: dict) -> None:
         port = by_field[field]
         if endpoint.grounded:
             port.grounded = True
-        else:
-            port.electrical_domain = endpoint.electrical_domain
     element.assembled_series_connections = {}
     element.assembled_port_bindings = tuple(
         (endpoint.name, by_field[field])

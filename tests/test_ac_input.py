@@ -42,7 +42,6 @@ def test_ac_source_representation_follows_the_connected_phase_count():
 
     for source in (single, three):
         source.set_outputs(1.0e-3)
-        assert source.port.electrical_domain == "ac"
     assert isinstance(single.output.voltage, float)
     assert isinstance(three.output.voltage, complex)
     assert single.output.voltage == pytest.approx(three.output.voltage.real)
@@ -55,7 +54,6 @@ def test_ac_current_source_representation_follows_the_connected_phase_count():
 
     for source in (single, three):
         source.set_outputs(1.0e-3)
-        assert source.port.electrical_domain == "ac"
         assert compile_network(source) is not None
     assert isinstance(single.output.current, float)
     assert isinstance(three.output.current, complex)
@@ -66,7 +64,6 @@ def test_dc_current_source_uses_the_common_current_source_network():
     source = DCCurrentSource(12.0)
 
     assert source.current == source.output.current == 12.0
-    assert source.port.electrical_domain == "dc"
     assert compile_network(source) is not None
     assert source.set_parameters(current=-3.0)
     assert source.output.current == -3.0
@@ -78,10 +75,6 @@ def test_single_phase_source_connects_directly_to_converter_power_port(tmp_path)
 
     assert source.phases == 1
     assert source.branch.phases == 1
-    dc_bus = simulation.system._unit_port_bindings["rectifier.dclink"][0].bus
-    power_bus = simulation.system._unit_port_bindings["rectifier.bus.power"][0].bus
-    assert simulation.system.electrical_domains[dc_bus] == "dc"
-    assert simulation.system.electrical_domains[power_bus] == "ac"
     result = simulation.run(out_dir=tmp_path)
     assert result.t[-1] == pytest.approx(10.0e-6)
 
@@ -141,9 +134,9 @@ def test_independent_rectifiers_export_additive_mode_tables(tmp_path):
     )
 
 
-def test_ac_source_cannot_connect_to_the_converter_dc_port():
-    with pytest.raises(ConfigError, match="electrical-domain conflict"):
-        peslite.Simulation(from_dict(_rectifier_tree("rectifier.dc")))
+def test_single_phase_source_can_connect_to_any_scalar_unit_port():
+    simulation = peslite.Simulation(from_dict(_rectifier_tree("rectifier.dc")))
+    assert simulation.system.sources["line"].phases == 1
 
 
 def test_dc_converter_power_port_accepts_a_dc_network():
@@ -164,11 +157,10 @@ def test_dc_converter_power_port_accepts_a_dc_network():
         },
     }
     simulation = peslite.Simulation(from_dict(tree))
-    power_bus = simulation.system._unit_port_bindings["rectifier.bus.power"][0].bus
-    assert simulation.system.electrical_domains[power_bus] == "dc"
+    assert simulation.system.named_elements["battery"].port is not None
 
 
-def test_domain_constraints_propagate_through_passive_branches():
+def test_scalar_sources_connect_through_passive_branches_without_domain_tags():
     tree = _rectifier_tree()
     tree["sources"]["line"]["bus"] = "ac"
     tree["buses"] = {
@@ -181,8 +173,8 @@ def test_domain_constraints_propagate_through_passive_branches():
     tree["elements"] = {
         "battery": {"type": "voltage_source", "bus": "dc", "v": 200.0, "r": 1.0},
     }
-    with pytest.raises(ConfigError, match="electrical-domain conflict"):
-        peslite.Simulation(from_dict(tree))
+    simulation = peslite.Simulation(from_dict(tree))
+    assert simulation.system.branches["tie"].phases == 1
 
 
 def test_dc_link_rejects_ac_source_fields():

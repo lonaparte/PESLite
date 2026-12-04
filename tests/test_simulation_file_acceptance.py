@@ -14,6 +14,7 @@ from packaging.version import Version
 
 import peslite
 from conftest import EXAMPLES
+from peslite.assembly.addons import register_installed
 from peslite.assembly.syntax import ConfigError, dumps, from_dict, read_tree, to_dict
 from peslite.assembly.syntax import parse_native_text
 from peslite.control import LOOP_TYPES
@@ -32,6 +33,7 @@ def test_bundled_examples_declare_the_current_interface_version(name):
 @pytest.mark.static
 @pytest.mark.parametrize("name", BUNDLED)
 def test_bundled_examples_use_control_loop_classes_directly(name):
+    register_installed()
     tree = read_tree(EXAMPLES / name)
     class_names = {cls.__name__ for cls in LOOP_TYPES.values()}
 

@@ -1098,6 +1098,8 @@ class Params:
 
 # ------------------------------------------------------------------ construction from mappings
 
+_parameter_type(Params)
+
 def from_dict(data: dict) -> Params:
     """Build, validate and resolve parameters and every event's explicit variable bindings."""
     register_installed()

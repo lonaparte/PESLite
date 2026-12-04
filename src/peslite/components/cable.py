@@ -38,7 +38,6 @@ class CableModel(Element):
 
     Output = record_type("CableOutput", ("i1", "i2"))
     outputs_need_inputs: ClassVar[bool] = False
-    domain_transparent = True
     signal_fields = {"i1": "i1", "i2": "i2"}
 
     def __init__(self, output: Bag, voltage0: complex) -> None:
@@ -47,11 +46,11 @@ class CableModel(Element):
         self.output = output
         self.port1 = Port(
             self, "1", voltage=initial, current=0j, scale=1.5,
-            electrical_domain="ac", standalone="voltage",
+            standalone="voltage",
         )
         self.port2 = Port(
             self, "2", voltage=initial, current=0j, scale=1.5,
-            electrical_domain="ac", standalone="voltage",
+            standalone="voltage",
         )
         self.ports = (self.port1, self.port2)
 

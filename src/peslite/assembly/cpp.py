@@ -2176,7 +2176,7 @@ class _RuntimeParameters:
                 if isinstance(clone, UnitParams):
                     children = tuple(name + "." for name in unit_type(clone.type).children)
                     defaults = [item for item in defaults if not item.startswith(children)]
-                base = self.copy(value.base if isinstance(value, UnitParams) else self.base)
+                base = self.copy(self.base, "base")
                 # Event schedules are structural metadata. Their parameter writes are traced
                 # separately at root paths; copying snapshots here would bind them as unit fields.
                 args = (base, value.events) if isinstance(value, UnitParams) else (base,)
@@ -2909,7 +2909,7 @@ class _ModelGenerator:
             _SCALAR_TERMS.reset(token)
 
     @staticmethod
-    def _term_declarations(prefix, terms, lines):
+    def _term_declarations(prefix, terms, lines, *, closures: bool = True):
         """Emit shared expressions with lazy values evaluated directly at their first use."""
         references = re.compile(rf"\b{prefix}\d+\b")
         guarded = re.compile(r"\?|&&|\|\||\b(?:if|for|while|switch)\s*\(")
@@ -2967,9 +2967,6 @@ class _ModelGenerator:
                 uses.setdefault(dependency, []).append((inside, certain, True))
             retained[name] = code, kind
 
-        ordered = tuple(reversed(retained))
-        eager_root = {name for name in eager if scope[name] is None}
-        cached = set(retained).difference(eager_root, inline)
         calls = re.compile(rf"\b({prefix}\d+)\(\)")
 
         def result(kind):
@@ -2977,29 +2974,75 @@ class _ModelGenerator:
                 return f"std::array<double, {kind.partition(':')[2]}>"
             return _CPP_TYPES[kind]
 
+        if not closures:
+            ordered = tuple(reversed(retained))
+            eager_root = {name for name in eager if scope[name] is None}
+            cached = set(retained).difference(eager_root, inline)
+
+            def written(match):
+                name = match[1]
+                if name in eager_root:
+                    return name
+                code, _kind = retained[name]
+                code = bind(code)
+                if name in inline:
+                    return f"({code})"
+                return (f"({name}_ready ? {name}_value : "
+                        f"({name}_value = {code}, {name}_ready = true, {name}_value))")
+
+            def bind(code):
+                return calls.sub(written, code)
+
+            declarations = [
+                f"bool {name}_ready = false; {result(retained[name][1])} {name}_value{{}};"
+                for name in ordered if name in cached
+            ]
+            declarations.extend(
+                f"const auto {name} = {bind(retained[name][0])};"
+                for name in ordered if name in eager_root
+            )
+            return [*declarations, *(bind(line) for line in lines)]
+
+        members: dict[str | None, list[str]] = {}
+        for name in reversed(retained):
+            members.setdefault(scope[name], []).append(name)
+
         def written(match):
             name = match[1]
-            if name in eager_root:
+            if name in eager:
                 return name
-            code, _kind = retained[name]
+            if name not in inline:
+                return match[0]
+            code, kind = retained[name]
+            inner = "".join(f"{line} " for line in declare(name))
             code = bind(code)
-            if name in inline:
-                return f"({code})"
-            return (f"({name}_ready ? {name}_value : "
-                    f"({name}_value = {code}, {name}_ready = true, {name}_value))")
+            return (f"([&]() -> {result(kind)} {{ {inner}return {code}; }}())"
+                    if inner else f"({code})")
 
         def bind(code):
             return calls.sub(written, code)
 
-        declarations = [
-            f"bool {name}_ready = false; {result(retained[name][1])} {name}_value{{}};"
-            for name in ordered if name in cached
-        ]
-        declarations.extend(
-            f"const auto {name} = {bind(retained[name][0])};"
-            for name in ordered if name in eager_root
-        )
-        return [*declarations, *(bind(line) for line in lines)]
+        def declare(owner):
+            declarations = []
+            for name in members.get(owner, ()):
+                if name in inline:
+                    continue
+                code, kind = retained[name]
+                if name in eager:
+                    declarations.append(f"const auto {name} = {bind(code)};")
+                    continue
+                scalar = result(kind)
+                returned = f"const {scalar}&" if kind.startswith("array:") else scalar
+                inner = "".join(f"{line} " for line in declare(name))
+                declarations.append(
+                    f"bool {name}_ready = false; {scalar} {name}_value{{}}; "
+                    f"const auto {name} = [&]() -> {returned} {{ "
+                    f"if (!{name}_ready) {{ {inner}{name}_value = {bind(code)}; "
+                    f"{name}_ready = true; }} return {name}_value; }};"
+                )
+            return declarations
+
+        return [*declare(None), *(bind(line) for line in lines)]
 
     def trace_outputs(self, method: Any,
                       attributes: dict[str, _Expression] | None = None) -> list[str]:
@@ -5370,7 +5413,7 @@ class _ModelGenerator:
                         assignments.append(f"dy[{index}] = {expression};")
             if after_rhs is not None:
                 assignments.extend(after_rhs())
-        lines.extend(self._term_declarations(prefix, terms, assignments))
+        lines.extend(self._term_declarations(prefix, terms, assignments, closures=False))
         persistent_fields = None
         if direct_guards is not None:
             # A proven DAG needs no warm-start memory. Keep seeds only for actual feedback.
@@ -8543,7 +8586,14 @@ class _CppGenerator:
                     if change.params is not None:
                         validate(change.params)
                 for original, factory, parameters in initializations:
-                    initialized = factory(self.runtime.construction_parameters(parameters))
+                    token = _NETWORK_DECLARATION.set(
+                        hasattr(original, "cfg")
+                        and callable(getattr(type(original), "network", None))
+                    )
+                    try:
+                        initialized = factory(self.runtime.construction_parameters(parameters))
+                    finally:
+                        _NETWORK_DECLARATION.reset(token)
                     # Parameterized factories obey the same named-state restoration contract
                     # as the live owners, including outputs derived from restored loop state.
                     if values := restored_parts.get(id(original)):

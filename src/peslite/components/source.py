@@ -25,7 +25,7 @@ class VoltageSource(Element):
     storage: ClassVar[tuple[StoragePort, ...]] = ()
     has_source: ClassVar[bool] = True
     def __init__(self, output: Any, *, R: float = 0.0, L: float | None = None,
-                 phases: int, electrical_domain: str, breakable: bool) -> None:
+                 phases: int, breakable: bool) -> None:
         self.power_scale, zero, _ = _phase_convention(phases)
         self.phases = phases
         self.state = Empty()
@@ -33,11 +33,10 @@ class VoltageSource(Element):
         self.output = output
         self.emf_port = Port(
             self, "power", voltage=zero, current=zero,
-            scale=self.power_scale, electrical_domain=electrical_domain,
+            scale=self.power_scale,
         )
         self.ports = (self.emf_port,)
         self.branch = RLBranch(R=R, L=L, phases=phases, breakable=breakable)
-        self.branch.port2.electrical_domain = electrical_domain
         self.port = self.branch.port2
 
     def set_parameters(self, *, voltage: float,
@@ -114,7 +113,7 @@ class ACVoltageSource(VoltageSource):
                          if phases == 3 else math.cos)
         super().__init__(
             self.Output(voltage=zero, phi=0.0, theta=0.0),
-            R=R, L=L, phases=phases, electrical_domain="ac", breakable=breakable,
+            R=R, L=L, phases=phases, breakable=breakable,
         )
         self.set_parameters(voltage=e_peak, r=R, l=L, phase=phi)
 
@@ -156,7 +155,7 @@ class DCVoltageSource(VoltageSource):
                  breakable: bool = False) -> None:
         super().__init__(
             self.Output(voltage=0.0), R=R, phases=1,
-            electrical_domain="dc", breakable=breakable,
+            breakable=breakable,
         )
         self.set_parameters(voltage=voltage, r=R, l=None)
 
@@ -178,8 +177,7 @@ class CurrentSource(Element):
     has_source: ClassVar[bool] = True
     signal_fields = {"i": "current"}
 
-    def __init__(self, output: Any, *, phases: int,
-                 electrical_domain: str) -> None:
+    def __init__(self, output: Any, *, phases: int) -> None:
         self.power_scale, zero, _ = _phase_convention(phases)
         self.phases = phases
         self.state = Empty()
@@ -187,7 +185,7 @@ class CurrentSource(Element):
         self.output = output
         self.port = Port(
             self, "power", voltage=zero, current=zero,
-            scale=self.power_scale, electrical_domain=electrical_domain,
+            scale=self.power_scale,
         )
         self.ports = (self.port,)
 
@@ -227,7 +225,7 @@ class ACCurrentSource(CurrentSource):
                          if phases == 3 else math.cos)
         super().__init__(
             self.Output(current=zero, phi=0.0, theta=0.0),
-            phases=phases, electrical_domain="ac",
+            phases=phases,
         )
         self.set_parameters(current=i_peak, phase=phi)
 
@@ -252,7 +250,7 @@ class DCCurrentSource(CurrentSource):
 
     def __init__(self, current: float) -> None:
         super().__init__(
-            self.Output(current=0.0), phases=1, electrical_domain="dc",
+            self.Output(current=0.0), phases=1,
         )
         self.set_parameters(current=current)
 

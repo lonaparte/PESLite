@@ -1192,71 +1192,6 @@ class _UnitAssembly:
             )
 
 
-def _resolve_electrical_domains(
-    endpoints: Mapping[str, _UnitPort],
-    passive_groups: tuple[tuple[tuple[str, Port], ...], ...],
-    physical_bindings: tuple[tuple[str, Port], ...],
-    resolve_bus: Callable[[str], str],
-) -> dict[str, Optional[str]]:
-    """Infer each connected network's domain from its physical-port constraints."""
-    adjacent: dict[str, set[str]] = {}
-
-    def node(name: str) -> str:
-        resolved = resolve_bus(name)
-        adjacent.setdefault(resolved, set())
-        return resolved
-
-    for port in endpoints.values():
-        node(port.bus)
-    for bus, _port in physical_bindings:
-        if bus != GROUND:
-            node(bus)
-    for group in passive_groups:
-        buses = tuple(dict.fromkeys(
-            node(name) for name, _terminal in group if name != GROUND
-        ))
-        if buses:
-            first = buses[0]
-            for other in buses[1:]:
-                adjacent[first].add(other)
-                adjacent[other].add(first)
-
-    constraints: list[tuple[str, str, str]] = []
-    for bus, port in physical_bindings:
-        if bus != GROUND and port.electrical_domain is not None:
-            label = f"{type(port.component).__name__}.{port.name}"
-            constraints.append((node(bus), port.electrical_domain, label))
-
-    by_bus: dict[str, list[tuple[str, str]]] = {}
-    for bus, domain, label in constraints:
-        by_bus.setdefault(bus, []).append((domain, label))
-    resolved: dict[str, Optional[str]] = {}
-    visited: set[str] = set()
-    for start in adjacent:
-        if start in visited:
-            continue
-        pending = [start]
-        connected: list[str] = []
-        domains: dict[str, str] = {}
-        while pending:
-            bus = pending.pop()
-            if bus in visited:
-                continue
-            visited.add(bus)
-            connected.append(bus)
-            pending.extend(adjacent[bus] - visited)
-            for domain, label in by_bus.get(bus, ()):
-                domains.setdefault(domain, label)
-        if len(domains) > 1:
-            raise ConfigError(
-                "electrical-domain conflict: connected network contains "
-                f"AC constraint {domains['ac']!r} and DC constraint {domains['dc']!r}"
-            )
-        domain = next(iter(domains), None)
-        resolved.update(dict.fromkeys(connected, domain))
-    return resolved
-
-
 def _source_scenario(p: Params, path: str, select: Callable[[Params], Any]) -> SourceScenario:
     """Construct a source timeline using one parameter path and selector."""
     paths = {f"{path}.{field}" for field in ("v", "f", "angle")}
@@ -1513,14 +1448,6 @@ class System:
         physical_bindings = assembled.attached_ports + tuple(
             binding for _element, bindings, _series in element_ports for binding in bindings
         )
-        passive_groups = tuple(
-            bindings for element, bindings, _series in element_ports
-            if getattr(element, "domain_transparent", False)
-        )
-        self.electrical_domains = _resolve_electrical_domains(
-            assembled.endpoints, passive_groups, physical_bindings, resolve_bus
-        )
-
         bound_endpoints: dict[int, str] = {}
 
         def attach_bindings(element: Any, bindings: tuple[tuple[str, Port], ...]) -> None:

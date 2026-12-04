@@ -55,7 +55,7 @@ class PortInjectionModel(Element):
     storage: ClassVar[tuple] = ()
     has_source: ClassVar[bool] = True
 
-    def __init__(self, cfg: Any, *, phases: int, domain: str | None) -> None:
+    def __init__(self, cfg: Any, *, phases: int) -> None:
         self.cfg = cfg
         self.phases = phases
         zero = 0j if phases == 3 else 0.0
@@ -67,11 +67,11 @@ class PortInjectionModel(Element):
         self.output = SimpleNamespace(**outputs)
         scale = 1.5 if phases == 3 else 1.0
         self.port = Port(self, "power", voltage=zero, current=zero,
-                         scale=scale, standalone="voltage", electrical_domain=domain)
+                         scale=scale, standalone="voltage")
         self.ports = (self.port,)
         if cfg.kind == "voltage":
             self.inlet = Port(self, "inlet", voltage=zero, current=zero,
-                              scale=scale, standalone="voltage", electrical_domain=domain)
+                              scale=scale, standalone="voltage")
             self.ports += (self.inlet,)
 
     def injection_at(self, t: float) -> complex | float:
@@ -146,7 +146,6 @@ class PortInjection(Element):
         tone_phases: tuple[float, ...] = field(default=(), metadata={"normalize": _numbers})
 
     type = "port_injection"
-    domain_transparent = True
 
     @staticmethod
     def _phases(bus: Any) -> int:
@@ -166,13 +165,7 @@ class PortInjection(Element):
             other = buses[cfg.inlet]
             if self._phases(other) != phases:
                 raise ConfigError("voltage injection inlet and bus must have matching phases")
-            if (getattr(other, "electrical_domain", None) is not None
-                    and getattr(bus, "electrical_domain", None) is not None
-                    and other.electrical_domain != bus.electrical_domain):
-                raise ConfigError("voltage injection inlet and bus must have matching domains")
-        self.model = PortInjectionModel(
-            cfg, phases=phases, domain=getattr(bus, "electrical_domain", None)
-        )
+        self.model = PortInjectionModel(cfg, phases=phases)
         if phases == 1 and cfg.axis not in ("alpha", "d"):
             raise ConfigError("a single-phase injection supports only the alpha/d axis")
 

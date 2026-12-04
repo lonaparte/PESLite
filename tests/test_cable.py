@@ -92,8 +92,8 @@ def test_cable_defaults_to_bergeron_and_rejects_unsupported_shunt_loss():
         ELEMENT_TYPES["cable"](
             "line", CableModel.Params(**values, g_per_km=1.0e-8),
             {
-                "left": SimpleNamespace(phases=3, electrical_domain="ac"),
-                "right": SimpleNamespace(phases=3, electrical_domain="ac"),
+                "left": SimpleNamespace(phases=3),
+                "right": SimpleNamespace(phases=3),
             },
             SimpleNamespace(base=SimpleNamespace(v_phase_peak=1.0)),
         )

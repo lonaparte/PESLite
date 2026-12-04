@@ -69,7 +69,6 @@ class DCLink(Capacitor):
         )
         self.port2.grounded = True
         self.port = self.port1
-        self.port.electrical_domain = "dc"
         self.source = source
         self.k_dc = droop
         self.u_ref = voltage

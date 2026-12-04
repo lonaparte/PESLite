@@ -59,7 +59,6 @@ class Port:
     voltage: complex | float = 0.0
     current: complex | float = 0.0
     scale: float = 1.0
-    electrical_domain: Optional[str] = None
     standalone: Optional[str] = field(default=None, repr=False)
     grounded: bool = field(default=False, repr=False)
     effort: Optional[str] = field(default=None, repr=False)
@@ -71,11 +70,6 @@ class Port:
     def __post_init__(self) -> None:
         if not self.scale > 0.0:
             raise ValueError(f"port scale must be positive, got {self.scale!r}")
-        if self.electrical_domain not in (None, "ac", "dc"):
-            raise ValueError(
-                "port electrical_domain must be 'ac', 'dc' or None, got "
-                f"{self.electrical_domain!r}"
-            )
         if self.standalone not in (None, "voltage", "current"):
             raise ValueError(
                 "port standalone boundary must be 'voltage', 'current' or None, got "

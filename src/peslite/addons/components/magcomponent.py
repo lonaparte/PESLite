@@ -757,10 +757,10 @@ class CompensatedLink(MagComponent):
         self.output_stages = ()
         self.input = Empty()
         self.primary_port = Port(
-            self, "primary", electrical_domain="ac", standalone="voltage",
+            self, "primary", standalone="voltage",
         )
         self.secondary_port = Port(
-            self, "secondary", electrical_domain="ac", standalone="voltage",
+            self, "secondary", standalone="voltage",
         )
         self.ports = (self.primary_port, self.secondary_port)
 

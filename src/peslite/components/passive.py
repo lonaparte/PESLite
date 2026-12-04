@@ -15,7 +15,6 @@ class Passive(Element):
     """Common two-terminal behavior of passive electrical elements."""
 
     Output = record_type("PassiveOutput", ("i", "u", "power"))
-    domain_transparent = True
     outputs_need_inputs: ClassVar[bool] = False
     equation_fields = {"breaker_open": "breaker_open"}
     signal_fields = {"i": "i", "voltage": "u", "power": "power"}
@@ -284,7 +283,6 @@ class Bus(Element):
         self.port: Port | None = Port(
             self, "power", voltage=self.output.u, current=zero,
             scale=self.power_scale,
-            electrical_domain="ac" if C is None and phases == 3 else None,
             standalone="current" if C is not None else None,
         )
         self.ports = (self.port,)

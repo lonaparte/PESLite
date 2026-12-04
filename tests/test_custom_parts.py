@@ -42,7 +42,7 @@ def test_declarative_component_builds_ports_states_and_network_plan(case, tmp_pa
     definition = ELEMENT_TYPES[cfg.type]
     element = definition(
         "rc", cfg,
-        {"dc": SimpleNamespace(phases=1, electrical_domain="dc")},
+        {"dc": SimpleNamespace(phases=1)},
         None,
     )
     component = element.model

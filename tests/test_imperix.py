@@ -14,6 +14,7 @@ import peslite
 from peslite.assembly import imperix
 from peslite.assembly.imperix import build_project
 from peslite.components.bridge import make_topology
+from peslite.control import VSCController
 from peslite.cli import main
 from conftest import EXAMPLES
 from test_cpp_export import _compiler, _run_generated

@@ -239,14 +239,18 @@ def test_generated_cpp_retains_only_consumed_observations_and_reuses_step_storag
 
 
 def test_sampled_measurements_reuse_the_parameterized_unit_adapter(monkeypatch):
-    from peslite.assembly.cpp import (_Expression, _ModelGenerator, _RuntimeParameters,
-                                      _make_unit_generator)
+    from peslite.assembly.cpp import (_CppGenerator, _ModelGenerator, _make_unit_generator,
+                                      _prepare_export)
 
     sim = peslite.Simulation(_quick("pwm_averaging"))
-    unit = sim.units["vsc"]
-    original_cfg, original_ctrl = unit.cfg, unit.ctrl
-    runtime = _RuntimeParameters(sim.p, ("base.v_ll_rms", "units.vsc.dclink.vdc_ref"))
-    generator = _make_unit_generator("vsc", unit, _ModelGenerator(sim, runtime))
+    original = sim.units["vsc"]
+    original_cfg, original_ctrl = original.cfg, original.ctrl
+    variables = ("base.v_ll_rms", "units.vsc.dclink.vdc_ref")
+    prepared, initializations = _prepare_export(sim, variables, False)
+    backend = _CppGenerator(prepared, "test", variables, initializations)
+    model = _ModelGenerator(prepared, backend.runtime, zoh_initial=backend.zoh_initial)
+    unit = prepared.units["vsc"]
+    generator = _make_unit_generator("vsc", unit, model)
     original = type(unit).control_inputs_from
     calls = []
 
@@ -259,14 +263,17 @@ def test_sampled_measurements_reuse_the_parameterized_unit_adapter(monkeypatch):
     assert len(calls) == 1
     assert calls[0][0] is generator.cfg
     assert calls[0][1] is generator.ctrl
-    assert unit.cfg is original_cfg and unit.ctrl is original_ctrl
-    scales = {"u_g": generator.cfg.base.v_phase_peak,
-              "i_c": generator.cfg.base.i_phase_peak, "u_dc": generator.cfg.dc_base.v}
-    for channel, scale in scales.items():
-        reading = _Expression(generator._adc_value(channel), inputs["meas." + channel].kind)
-        assert inputs["meas." + channel].code == (reading / scale).code
-    assert "parameters.param_base_v_ll_rms" in inputs["meas.u_g"].code
-    assert "parameters.param_units_vsc_dclink_vdc_ref" in inputs["meas.u_dc"].code
+    assert sim.units["vsc"].cfg is original_cfg and sim.units["vsc"].ctrl is original_ctrl
+    members = backend.runtime._parameter_members
+    dependencies = {
+        name: tuple(sorted({members[symbol]
+                            for symbol in backend.runtime.expression_symbols(value.code)
+                            if symbol in members}))
+        for name, value in inputs.items()
+    }
+    assert dependencies["meas.u_g"] == ("base.v_ll_rms",)
+    assert dependencies["meas.i_c"] == ("base.v_ll_rms",)
+    assert dependencies["meas.u_dc"] == ("units.vsc.dclink.vdc_ref",)
     assert generator.cfg.dc_base.i.default == pytest.approx(
         unit.cfg.base.s_base / unit.cfg.dclink.vdc_ref)
 

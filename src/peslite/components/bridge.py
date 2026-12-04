@@ -196,7 +196,7 @@ class BridgeModel(Element):
         self.output_stages = getattr(self.topology, "output_stages", type(self).output_stages)
         self.dc_port = Port(
             self, "dc", voltage=0.0, current=0.0,
-            electrical_domain="dc", standalone="voltage"
+            standalone="voltage"
         )
         self.power_port = Port(
             self, "power", voltage=zero, current=zero,
