@@ -6,6 +6,7 @@ import subprocess
 import numpy as np
 import pytest
 
+from peslite.assembly import cpp
 from peslite.assembly.cpp import (_ALGEBRAIC_SOLVER, _ControlGenerator, _ModelGenerator,
                                   _RuntimeParameters, _number, _uses_implementation)
 from peslite.components import Bag
@@ -507,14 +508,14 @@ def test_loop_lowering_copies_each_registered_dynamic_block_once(monkeypatch):
     node.pi = node.state_block("integral", PI(1.0, 2.0, 1.0))
     generator = _control_generator(node)
     calls = []
-    original = generator._copy_block
+    original = cpp._copy_object
 
     def counted(block):
         calls.append(block)
         return original(block)
 
     generator._state = lambda *args: "state_value"
-    monkeypatch.setattr(generator, "_copy_block", counted)
+    monkeypatch.setattr(cpp, "_copy_object", counted)
     cloned = generator._clone_loop("node", node)
     assert calls == [node.pi]
     assert cloned._state_blocks["integral"] is cloned.pi

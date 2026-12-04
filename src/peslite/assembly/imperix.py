@@ -200,7 +200,7 @@ class _ImperixControlGenerator(_ProtectionGenerator, _ControlGenerator):
     export_target = "Imperix export"
 
     def __init__(self, name, unit, model, binding):
-        super().__init__(name, unit, model, "u")
+        super().__init__(name, unit, model)
         self.topology = unit.bridge.topology
         self.binding = binding
 

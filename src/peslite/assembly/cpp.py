@@ -77,6 +77,29 @@ _UNSET = object()
 _TERM_BRACKETS = 128
 _TRACE_WORK_BUDGET = (1 << 13) - 1  # bound work instead of the depth of a narrow equation
 
+
+@contextmanager
+def _isolated_trace():
+    """Suspend expression decisions while compiling one independent native program."""
+    control = _TRACE_CONTROL.set(None)
+    terms = _SCALAR_TERMS.set(None)
+    try:
+        yield
+    finally:
+        _SCALAR_TERMS.reset(terms)
+        _TRACE_CONTROL.reset(control)
+
+
+def _copy_object(value: Any) -> Any:
+    """Copy one runtime object without invoking factories implemented through ``__new__``."""
+    cloned = object.__new__(type(value))
+    if hasattr(value, "__dict__"):
+        vars(cloned).update(vars(value))
+    for name in _record_fields(value):
+        if hasattr(value, name) and not hasattr(cloned, name):
+            setattr(cloned, name, getattr(value, name))
+    return cloned
+
 _CSV_STREAM = r'''class CsvStream {
 public:
     CsvStream() = default;
@@ -2127,7 +2150,7 @@ class _RuntimeParameters:
             return original
         if id(original) in self.object_copies:
             return self.object_copies[id(original)]
-        clone = _ControlGenerator._copy_block(original)
+        clone = _copy_object(original)
         self.object_copies[id(original)] = clone
         updates = self.object_updates[id(original)]
         for name in _record_fields(original):
@@ -2446,8 +2469,9 @@ class _ModelGenerator:
             for name, unit in self.system.units.items()
             for subsystem in unit.enabled_subsystems()
         }
+        self._unit_generators = {}
         self.continuous_units = {
-            id(unit.ctrl): _make_unit_generator(name, unit, self)
+            id(unit.ctrl): self.unit_generator(name, unit)
             for name, unit in self.system.units.items() if unit.continuous and unit.ctrl is not None
         }
         self._algebraic_fields = {}
@@ -2462,6 +2486,12 @@ class _ModelGenerator:
         for circuit in self.system.circuits:
             self._circuit_coefficients(circuit)
         self.resolve_equations()
+
+    def unit_generator(self, name: str, unit: Any) -> Any:
+        """Return the one native lifecycle generator owned by an assembled unit."""
+        if name not in self._unit_generators:
+            self._unit_generators[name] = _make_unit_generator(name, unit, self)
+        return self._unit_generators[name]
 
     def resolve_equations(self) -> None:
         """Lower equations after native lifecycle writers have been bound."""
@@ -3584,12 +3614,8 @@ class _ModelGenerator:
     def _circuit_coefficients(self, circuit):
         """Replay declared coefficients through the ordinary construction bindings once."""
         if id(circuit) not in self._coefficient_plans:
-            control, terms = _TRACE_CONTROL.set(None), _SCALAR_TERMS.set(None)
-            try:
+            with _isolated_trace():
                 self._coefficient_plans[id(circuit)] = self._bind_circuit_coefficients(circuit)
-            finally:
-                _SCALAR_TERMS.reset(terms)
-                _TRACE_CONTROL.reset(control)
         return self._coefficient_plans[id(circuit)]
 
     def _bind_circuit_coefficients(self, circuit):
@@ -4041,17 +4067,14 @@ class _ModelGenerator:
             rows = [set(owners) for owners in decomposition.owners]
 
             def compiled(changed: frozenset[int]):
-                control, terms = _TRACE_CONTROL.set(None), _SCALAR_TERMS.set(None)
-                try:
-                    topology = net._compiled(decomposition.modes[changed])
-                    return self._runtime_network_case(
-                        circuit, topology, shared_scales=True, state_flags=True
-                    )
-                except (_Degenerate, ValueError, np.linalg.LinAlgError) as exc:
-                    return str(exc)
-                finally:
-                    _SCALAR_TERMS.reset(terms)
-                    _TRACE_CONTROL.reset(control)
+                with _isolated_trace():
+                    try:
+                        topology = net._compiled(decomposition.modes[changed])
+                        return self._runtime_network_case(
+                            circuit, topology, shared_scales=True, state_flags=True
+                        )
+                    except (_Degenerate, ValueError, np.linalg.LinAlgError) as exc:
+                        return str(exc)
 
             base = compiled(frozenset())
             if not isinstance(base, tuple):
@@ -4239,18 +4262,15 @@ class _ModelGenerator:
                 continue
             mode = Mode(mode_closed, mode_conducting, samples,
                         mode_gated if net._gate_resistance_sensitive else ())
-            control, terms = _TRACE_CONTROL.set(None), _SCALAR_TERMS.set(None)
-            try:
-                topology = net.resolved_topology(mode, mode_gated)
-                affine, post = self._runtime_network_case(circuit, topology)
-                descriptor["modes"][encoded] = (
-                    affine, *self._runtime_program(post)
-                )
-            except (_Degenerate, ValueError, np.linalg.LinAlgError) as exc:
-                descriptor["modes"][encoded] = str(exc)
-            finally:
-                _SCALAR_TERMS.reset(terms)
-                _TRACE_CONTROL.reset(control)
+            with _isolated_trace():
+                try:
+                    topology = net.resolved_topology(mode, mode_gated)
+                    affine, post = self._runtime_network_case(circuit, topology)
+                    descriptor["modes"][encoded] = (
+                        affine, *self._runtime_program(post)
+                    )
+                except (_Degenerate, ValueError, np.linalg.LinAlgError) as exc:
+                    descriptor["modes"][encoded] = str(exc)
 
         key = " | ".join(
             f"(static_cast<std::size_t>({value.code}) << {index})"
@@ -4383,14 +4403,10 @@ class _ModelGenerator:
     def _equation_topology(circuit, mode):
         if mode.key not in circuit._cpp_topologies:
             matrices = {}
-            control, terms = _TRACE_CONTROL.set(None), _SCALAR_TERMS.set(None)
-            try:
+            with _isolated_trace():
                 topology = Topology(circuit.netlist, mode, matrices=matrices)
                 topology._equation_stamps = matrices
                 topology.projectors()
-            finally:
-                _SCALAR_TERMS.reset(terms)
-                _TRACE_CONTROL.reset(control)
             circuit._cpp_topologies[mode.key] = topology
         return circuit._cpp_topologies[mode.key]
 
@@ -4538,8 +4554,7 @@ class _ModelGenerator:
         roots_by_mode: dict[int, tuple[Any, ...] | str] = {}
         inputs: dict[Any, None] = {}
 
-        control, terms = _TRACE_CONTROL.set(None), _SCALAR_TERMS.set(None)
-        try:
+        with _isolated_trace():
             for changed, mode in decomposition.modes.items():
                 encoded = sum(1 << variable for variable in changed)
                 try:
@@ -4553,9 +4568,6 @@ class _ModelGenerator:
                     inputs.update(dict.fromkeys(self._symbolic_inputs(roots)))
                 except (_Degenerate, ValueError, np.linalg.LinAlgError) as exc:
                     roots_by_mode[encoded] = str(exc)
-        finally:
-            _SCALAR_TERMS.reset(terms)
-            _TRACE_CONTROL.reset(control)
 
         arguments = tuple(inputs)
         input_index = {value: index for index, value in enumerate(arguments)}
@@ -4601,6 +4613,21 @@ class _ModelGenerator:
             values[net.n_x:],
         )
 
+    def _trace_netlist_case(
+        self, circuit: Any, t: Any, states: Sequence[Any], *, direct: bool,
+    ) -> tuple[Sequence[Any], Sequence[Any]]:
+        """Lower one selected circuit case through the common native strategy order."""
+        values = self._trace_runtime_netlist(circuit, t, states)
+        if values is None:
+            values = self._trace_program_netlist(circuit, t, states)
+        if values is None:
+            values = self._trace_switched_netlist(circuit, t, states, not direct)
+        if values is not None:
+            return values
+        if direct:
+            return circuit.scalar_derivatives(t, states), circuit.scalar_outputs(t, states)
+        return self._trace_dynamic_netlist(circuit, t, states)
+
     def _mixture_terms(self, circuit: Any):
         """Yield normalized declared mixture cases without a topology-specific case table."""
         sources = []
@@ -4641,14 +4668,9 @@ class _ModelGenerator:
         outputs = [_Expression("0.0", "real") for _ in range(circuit.netlist.n_out)]
         details = []
         for weight, cases in self._mixture_terms(circuit):
-            values = self._trace_runtime_netlist(circuit, t, states)
-            if values is None:
-                values = self._trace_program_netlist(circuit, t, states)
-            if values is None:
-                values = self._trace_switched_netlist(circuit, t, states, True)
-            if values is None:
-                values = self._trace_dynamic_netlist(circuit, t, states)
-            case_derivatives, case_outputs = values
+            case_derivatives, case_outputs = self._trace_netlist_case(
+                circuit, t, states, direct=False
+            )
             derivatives = [total + weight * value
                            for total, value in zip(derivatives, case_derivatives)]
             outputs = [total + weight * value
@@ -4693,23 +4715,8 @@ class _ModelGenerator:
         direct = (circuit._stage_signature is not None and not circuit._numeric_stages
                   and not circuit._direct_dynamic and circuit._direct_mode_key is None)
         if circuit._mixtures:
-            switched = self._trace_mixture_netlist(circuit, t, states)
-        else:
-            switched = self._trace_runtime_netlist(circuit, t, states)
-            if switched is None:
-                switched = self._trace_program_netlist(circuit, t, states)
-            if switched is None:
-                switched = self._trace_switched_netlist(circuit, t, states, not direct)
-        if switched is not None:
-            derivatives, all_outputs = switched
-        elif direct:
-            # Reuse the direct scalar program selected by assembly.  It was compiled from this
-            # same netlist and preserves the Python execution order in the native backend.
-            derivatives = circuit.scalar_derivatives(t, states)
-            all_outputs = circuit.scalar_outputs(t, states)
-        else:
-            derivatives, all_outputs = self._trace_dynamic_netlist(circuit, t, states)
-        return derivatives, all_outputs
+            return self._trace_mixture_netlist(circuit, t, states)
+        return self._trace_netlist_case(circuit, t, states, direct=direct)
 
     def _trace_circuit_solve(self, circuit: Any, t: Any):
         """Evaluate the circuit's selected netlist execution form with symbolic values."""
@@ -6579,11 +6586,18 @@ class _ControlGenerator:
     """Shared names and configuration expressions for generated unit controllers."""
 
     export_target = "C++ export"
+    prefix = "u"
 
-    def __init__(self, name: str, unit: Any, model: _ModelGenerator, prefix: str) -> None:
+    def __init__(self, name: str, unit: Any, model: _ModelGenerator) -> None:
         self.name, self.unit, self.model = name, unit, model
         self.tag = _identifier(name)
+        self.p = model.p
         self.cfg, self.ctrl = model.runtime.copy(unit.cfg), model.runtime.object(unit.ctrl)
+        self.adc = model.runtime.object(unit.adc)
+        self.protection = model.runtime.object(unit.protection)
+        self.bridge = model.runtime.object(unit.bridge)
+        self.topology = self.bridge.topology
+        self.continuous = unit.continuous
         self.graph = getattr(self.ctrl, "graph", None)
         _validate_native_control_graph(self.ctrl, self.export_target)
         modulator = getattr(unit.bridge, "modulator", None)
@@ -6593,7 +6607,7 @@ class _ControlGenerator:
             raise TypeError(
                 f"C++ export: modulator {type(modulator).__name__!r} has no native adapter"
             )
-        self.prefix = f"{prefix}_{self.tag}_"
+        self.prefix = f"{self.prefix}_{self.tag}_"
         if self.modulation is not None:
             bridge = copy.copy(unit.bridge)
             bridge.phase_clock = lambda: self.modulation.phase_clock(self)
@@ -6607,14 +6621,6 @@ class _ControlGenerator:
             if path.startswith(reference_prefix)
         }
 
-    @property
-    def p(self):
-        return self.model.p
-
-    @property
-    def adc(self):
-        return self.model.runtime.object(self.unit.adc)
-
     def _adc_state_expression(self, local: str) -> str | None:
         """Map the common ADC state contract to this unit's generated members."""
         if local == "integration_time":
@@ -6626,10 +6632,6 @@ class _ControlGenerator:
         if local.startswith("held_"):
             return self.m("adc_held_" + local[5:])
         return None
-
-    @property
-    def protection(self):
-        return self.model.runtime.object(self.unit.protection)
 
     def m(self, name: str) -> str:
         return self.prefix + _identifier(name)
@@ -6848,17 +6850,6 @@ class _ControlGenerator:
                 return self.node(loop_name, public)
         raise KeyError(local)
 
-    @staticmethod
-    def _copy_block(block: Any) -> Any:
-        """Copy a dynamic block without invoking factories implemented through ``__new__``."""
-        cloned = object.__new__(type(block))
-        if hasattr(block, "__dict__"):
-            vars(cloned).update(vars(block))
-        for name in _record_fields(block):
-            if hasattr(block, name) and not hasattr(cloned, name):
-                setattr(cloned, name, getattr(block, name))
-        return cloned
-
     def _clone_loop(self, loop_name: str, node: Any, *, state_values: dict | None = None) -> Any:
         clone = copy.copy(node)
         if node.startup is not None:
@@ -6874,7 +6865,7 @@ class _ControlGenerator:
             )
         owners = {id(owner): owner for owner, _attribute in bindings.values()
                   if owner is not node}
-        cloned_owners = {key: self._copy_block(owner) for key, owner in owners.items()}
+        cloned_owners = {key: _copy_object(owner) for key, owner in owners.items()}
         for public, (owner, attribute) in bindings.items():
             target = clone if owner is node else cloned_owners[id(owner)]
             value = node.get_state()[public]
@@ -6884,7 +6875,7 @@ class _ControlGenerator:
 
         clone._state_blocks = {
             name: (cloned_owners[id(block)] if id(block) in cloned_owners
-                   else self._copy_block(block))
+                   else _copy_object(block))
             for name, block in node._state_blocks.items()
         }
         for attribute, value in vars(node).items():
@@ -8052,6 +8043,24 @@ class _ACControlGenerator(_ProtectionGenerator, _ControlGenerator):
             )
         return lines
 
+    def _base_log_lines(
+        self, current: str, voltage: str, dc_voltage: str, indent: str = "",
+    ) -> list[str]:
+        """Generate the measurements shared by sampled and continuous AC control."""
+        log_i, log_v = self.m("log_i_value"), self.m("log_v_value")
+        return [
+            f"{indent}const Complex {log_i} = {current};",
+            f"{indent}const Complex {log_v} = {voltage};",
+            f"{indent}{self.m('log_id_pu')} = std::real({log_i});",
+            f"{indent}{self.m('log_iq_pu')} = std::imag({log_i});",
+            f"{indent}{self.m('log_vd_pu')} = std::real({log_v});",
+            f"{indent}{self.m('log_vq_pu')} = std::imag({log_v});",
+            f"{indent}{self.m('log_vac_pu')} = std::abs({log_v});",
+            f"{indent}{self.m('log_vdc_pu')} = {dc_voltage};",
+            f"{indent}{self.m('log_in_service')} = {self.m('startup_run')} ? 1.0 : 0.0;",
+            *self._frame_log_lines(indent),
+        ]
+
     def _mode_log_lines(self, indent: str) -> list[str]:
         """Generate the control-family-specific suffix of the AC controller log."""
         sources = self.ctrl.mode_log_sources()
@@ -8103,9 +8112,7 @@ class _ACControlGenerator(_ProtectionGenerator, _ControlGenerator):
 class _ContinuousUnitGenerator(_ACControlGenerator):
     """Lower an ideal averaged controller into the plant RHS without a sampled/PWM path."""
 
-    def __init__(self, name: str, unit: Any, model: _ModelGenerator) -> None:
-        super().__init__(name, unit, model, "c")
-        self.continuous = True
+    prefix = "c"
 
     def declarations(self) -> list[str]:
         return [f"Complex {self.m('meas_u_g')}{{}};", f"Complex {self.m('meas_i_c')}{{}};",
@@ -8113,23 +8120,13 @@ class _ContinuousUnitGenerator(_ACControlGenerator):
                 *super().declarations()]
 
     def members(self) -> list[str]:
-        startup = self.ctrl.startup
-        lines = [
-            *self.unit_members(),
-            *self._flow_values(members=True),
-            *self._loop_members(),
-            f"bool {self.m('startup_run')} = {self.initial_run()};",
-            f"double {self.m('startup_ramp')} = {_number(startup.ramp)};",
-            f"double {self.m('startup_start')} = {_number(startup.start)};",
+        return [
+            *super().members(),
             f"bool {self.m('track_due')} = false;",
             f"double {self.m('theta')} = {_number(self.ctrl.theta)};",
             f"double {self.m('omega')} = {_number(self.ctrl.omega)};",
             f"Complex {self.m('u_cmd')} = {_complex(self.ctrl.u_cmd)};",
-            *[f"double {self.m('log_' + key)} = std::numeric_limits<double>::quiet_NaN();"
-              for key in self.ctrl.log_names()],
         ]
-        lines += self._adc_members()
-        return lines
 
     def limit_observation(self) -> list[str]:
         """Observe ideal-controller limits once per output snapshot, outside the RHS."""
@@ -8179,13 +8176,7 @@ class _ContinuousUnitGenerator(_ACControlGenerator):
         frame = self.source(self.ctrl._frame_path)
         current = f"({self.m('meas_i_c')} * Complex{{std::cos({frame}), -std::sin({frame})}})"
         voltage = f"({self.m('meas_u_g')} * Complex{{std::cos({frame}), -std::sin({frame})}})"
-        log_i, log_v = self.m("log_i_value"), self.m("log_v_value")
-        lines = [f"const Complex {log_i} = {current};", f"const Complex {log_v} = {voltage};",
-                 f"{self.m('log_id_pu')} = std::real({log_i});", f"{self.m('log_iq_pu')} = std::imag({log_i});",
-                 f"{self.m('log_vd_pu')} = std::real({log_v});", f"{self.m('log_vq_pu')} = std::imag({log_v});",
-                 f"{self.m('log_vac_pu')} = std::abs({log_v});", f"{self.m('log_vdc_pu')} = {self.m('meas_u_dc')};",
-                 f"{self.m('log_in_service')} = {self.m('startup_run')} ? 1.0 : 0.0;"]
-        lines += self._frame_log_lines()
+        lines = self._base_log_lines(current, voltage, self.m("meas_u_dc"))
         lines += self._mode_log_lines("")
         return lines
 
@@ -8227,12 +8218,6 @@ class _ContinuousUnitGenerator(_ACControlGenerator):
 class _UnitGenerator(_ACControlGenerator):
     """Lower one sampled controller/PWM unit to allocation-free specialised methods."""
 
-    def __init__(self, name: str, unit: Any, model: _ModelGenerator) -> None:
-        super().__init__(name, unit, model, "u")
-        self.continuous = False
-        self.bridge = model.runtime.object(unit.bridge)
-        self.topology = self.bridge.topology
-
     def members(self) -> list[str]:
         ctrl, stage = self.ctrl, self.ctrl.stage
         first = math.nan if stage is None or stage.first_saturation_t is None else stage.first_saturation_t
@@ -8246,9 +8231,6 @@ class _UnitGenerator(_ACControlGenerator):
             f"double {self.m('mod_first_t')} = {_number(first)};",
             *super().members(),
         ]
-
-    def state_expression(self, part: Any, local: str) -> str:
-        return super().state_expression(part, local)
 
     def controller_method(self) -> str:
         lines = [f"void controller_{self.tag}(double t) {{"]
@@ -8271,19 +8253,10 @@ class _UnitGenerator(_ACControlGenerator):
         frame = self.source(self.ctrl._frame_path)
         current = f"(meas_i_c * Complex{{std::cos({frame}), -std::sin({frame})}})"
         voltage = f"(meas_u_g * Complex{{std::cos({frame}), -std::sin({frame})}})"
-        lines = [f"{indent}const Complex log_i = {current};",
-                 f"{indent}const Complex log_v = {voltage};",
-                 f"{indent}{self.m('log_id_pu')} = std::real(log_i);",
-                 f"{indent}{self.m('log_iq_pu')} = std::imag(log_i);",
-                 f"{indent}{self.m('log_vd_pu')} = std::real(log_v);",
-                 f"{indent}{self.m('log_vq_pu')} = std::imag(log_v);",
-                 f"{indent}{self.m('log_vac_pu')} = std::abs(log_v);",
-                 f"{indent}{self.m('log_vdc_pu')} = meas_u_dc;",
-                 f"{indent}{self.m('log_m_max')} = {self.m('last_m_max')};",
-                 f"{indent}{self.m('log_in_service')} = {self.m('startup_run')} ? 1.0 : 0.0;"]
+        lines = self._base_log_lines(current, voltage, "meas_u_dc", indent)
+        lines.append(f"{indent}{self.m('log_m_max')} = {self.m('last_m_max')};")
         # VSCController._raw_log: the latest ADC reading wherever it differs from the control value.
         names, nan = self.ctrl.log_names(), "std::numeric_limits<double>::quiet_NaN()"
-        lines += self._frame_log_lines(indent)
         bases = {"u_g": self.cfg.base.v_phase_peak, "i_c": self.cfg.base.i_phase_peak}
         if "vd_raw_pu" in names:
             differs = " || ".join(f"{self._adc_reading(c)} != {self._adc_value(c)}" for c in bases)
@@ -8338,11 +8311,6 @@ class _ElectricalUnitGenerator(_ProtectionGenerator, _ControlGenerator):
 
     continuous = True
 
-    def __init__(self, name, unit, model):
-        super().__init__(name, unit, model, "u")
-        self.bridge = model.runtime.object(unit.bridge)
-        self.topology = self.bridge.topology
-
     def members(self):
         return [*self.unit_members(), *self._adc_members()]
 
@@ -8391,7 +8359,6 @@ class _GraphUnitGenerator(_ElectricalUnitGenerator):
 
     def __init__(self, name: str, unit: Any, model: _ModelGenerator) -> None:
         super().__init__(name, unit, model)
-        self.continuous = unit.continuous
         self._control_inputs = model.unit_control_inputs(unit)
         graph_inputs = {path for path in self.graph.interface.inputs if path.startswith("meas.")}
         if set(self._control_inputs) != graph_inputs:
@@ -8591,11 +8558,11 @@ class _CppGenerator:
                         and callable(getattr(type(original), "network", None))
                     )
                     try:
-                        initialized = factory(self.runtime.construction_parameters(parameters))
+                        initialized = factory(
+                            self.runtime.construction_parameters(parameters)
+                        )
                     finally:
                         _NETWORK_DECLARATION.reset(token)
-                    # Parameterized factories obey the same named-state restoration contract
-                    # as the live owners, including outputs derived from restored loop state.
                     if values := restored_parts.get(id(original)):
                         initialized.set_state(values)
                     self.runtime.pair(original, initialized)
@@ -9019,12 +8986,14 @@ class _CppGenerator:
     ) -> str:
         """Return the complete generated translation unit."""
         self.diagnostics = model.diagnostics
-        sampled = {name: _make_unit_generator(name, unit, model)
-                   for name, unit in self.system.units.items() if not unit.continuous}
-        continuous = {name: (model.continuous_units[id(unit.ctrl)] if unit.ctrl is not None
-                             else _make_unit_generator(name, unit, model))
-                      for name, unit in self.system.units.items() if unit.continuous}
-        generators = {**sampled, **continuous}
+        generators = {
+            name: model.unit_generator(name, unit)
+            for name, unit in self.system.units.items()
+        }
+        sampled = {name: generator for name, generator in generators.items()
+                   if not self.system.units[name].continuous}
+        continuous = {name: generator for name, generator in generators.items()
+                      if self.system.units[name].continuous}
         for sub in self.model.subsystems:
             if id(sub) in model.equation_bindings and id(sub) not in model.equation_references:
                 model.equation_references[id(sub)] = model._equation_clone(sub)
