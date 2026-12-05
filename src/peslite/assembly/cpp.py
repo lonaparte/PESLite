@@ -14,6 +14,7 @@ import itertools
 import json
 import math
 import numbers
+import operator
 import os
 import platform
 import re
@@ -88,6 +89,14 @@ def _isolated_trace():
     finally:
         _SCALAR_TERMS.reset(terms)
         _TRACE_CONTROL.reset(control)
+
+
+def _view(value: Any, /, **attributes: Any) -> Any:
+    """A shallow copy with some attributes replaced; the original stays unchanged."""
+    view = copy.copy(value)
+    for name, item in attributes.items():
+        setattr(view, name, item)
+    return view
 
 
 def _copy_object(value: Any) -> Any:
@@ -552,6 +561,17 @@ def _cpp_string(value: str) -> str:
     return json.dumps(str(value), ensure_ascii=True)
 
 
+def _json_finite(stream: str, key: str, value: str) -> str:
+    """Append one summary JSON member whose non-finite value is written as ``null``."""
+    return (f'{stream} << ",\\n  \\"{key}\\": "; '
+            f'if (std::isfinite({value})) {stream} << {value}; else {stream} << "null";')
+
+
+def _json_fraction(stream: str, key: str, count: str, total: str) -> str:
+    return (f'{stream} << ",\\n  \\"{key}\\": " << '
+            f'(static_cast<double>({count}) / std::max<std::size_t>(1, {total}));')
+
+
 def _identifier(value: str) -> str:
     value = re.sub(r"\W", "_", value)
     if not value or value[0].isdigit():
@@ -620,12 +640,56 @@ def _literal(value: Any) -> str:
 
 
 _CPP_TYPES = {"bool": "bool", "complex": "Complex", "real": "double"}  # by ``_Expression`` kind
+_OPERATORS = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv,
+              "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
+              "==": operator.eq, "!=": operator.ne}
+
+
+def _kind(value: Any) -> str:
+    """The ``_Expression`` kind of one plain Python value."""
+    return "bool" if isinstance(value, bool) else "complex" if isinstance(value, complex) else "real"
+
+
+def _cpp_type(value: Any) -> str:
+    return _CPP_TYPES[_Expression.of(value).kind]
+
+
+def _declare(name: str, value: Any) -> str:
+    """Declare one generated member initialized from a Python or traced value."""
+    return f"{_cpp_type(value)} {name} = {_literal(value)};"
+
+
+def _indent(lines: Iterable[str], prefix: str = "    ") -> list[str]:
+    return [prefix + line for line in lines]
+
+
+def _block(head: str, lines: Iterable[str], prefix: str = "") -> list[str]:
+    """One braced C++ statement block, such as ``if (condition) { ... }``."""
+    return [f"{prefix}{head} {{", *_indent(lines, prefix + "    "), prefix + "}"]
+
+
+def _not(value: Any) -> "_Expression":
+    return _Expression(f"!({value.code})", "bool", pure=value.pure)
 
 
 def _weighted_sum(weights, names) -> str:
     """Unroll a shared RK coefficient row; no coefficient lookup reaches the executable."""
     return " + ".join(name if weight == 1.0 else f"{_number(weight)} * {name}"
                       for weight, name in zip(weights, names) if weight) or "0.0"
+
+
+def _fixed_point(name: str, iterations: Any, body: Sequence[str], checks: Sequence[str],
+                 message: str) -> list[str]:
+    """Repeat one generated sweep until every convergence check holds."""
+    return ["{", f"bool {name}_converged = false;",
+            f"for (int {name}_sweep = 0; {name}_sweep < {iterations}; ++{name}_sweep) {{",
+            *_indent(body),
+            "    if (" + " && ".join(checks or ["true"]) + f") {{ {name}_converged = true; break; }}",
+            "}", f"if (!{name}_converged) throw std::runtime_error({message});", "}"]
+
+
+def _sum(terms: Iterable[str]) -> str:
+    return " + ".join(terms) or "0.0"
 
 
 def _assign_values(prefix, assignments):
@@ -670,16 +734,16 @@ def _rk_stability_polynomial(method: str) -> tuple[float, ...]:
             result[index] += scale * value
         return result
 
+    def stage(row):  # 1 + z * sum(coefficient * previous stage)
+        contribution = [0.0]
+        for coefficient, previous in zip(row, stages):
+            contribution = add(contribution, previous, coefficient)
+        return add([1.0], [0.0, *contribution])
+
     stages = [[1.0]]
     for row in rows:
-        contribution = [0.0]
-        for coefficient, stage in zip(row, stages):
-            contribution = add(contribution, stage, coefficient)
-        stages.append(add([1.0], [0.0, *contribution]))
-    contribution = [0.0]
-    for coefficient, stage in zip(weights, stages):
-        contribution = add(contribution, stage, coefficient)
-    return tuple(add([1.0], [0.0, *contribution]))
+        stages.append(stage(row))
+    return tuple(stage(weights))
 
 
 def _explicit_step_check(
@@ -712,15 +776,18 @@ def _explicit_step_check(
         if half_disk > 0.0:
             for bound, expected in regions:
                 matches = " && ".join(
-                    (f"selected[{int(position)}] == {_number(lower)}"
-                     if lower == upper else
-                     f"{_number(lower)} <= selected[{int(position)}]"
-                     f" && selected[{int(position)}] <= {_number(upper)}")
+                    (
+                        f"selected[{int(position)}] == {_number(lower)}"
+                        if lower == upper
+                        else f"{_number(lower)} <= selected[{int(position)}]"
+                        f" && selected[{int(position)}] <= {_number(upper)}"
+                    )
                     for position, lower, upper in expected
                 )
                 certified_modes.append(
                     f"(h * {_number(bound)} <= {_number(half_disk)}"
-                    + (f" && {matches}" if matches else "") + ")"
+                    + (f" && {matches}" if matches else "")
+                    + ")"
                 )
         certified = "(" + " || ".join(certified_modes) + ")" if certified_modes else "false"
         checks.append(
@@ -1021,14 +1088,13 @@ def _implicit_solver(method: str, name: str, arguments: str,
     interface = tuple(map(int, interface))
     if not state_groups or sum(map(len, state_groups)) + len(interface) != n_states:
         state_groups, interface = [tuple(range(n_states))], ()
-    expanded_groups = [tuple(stage * n_states + index
-                             for stage in range(stages) for index in group)
-                       for group in state_groups]
-    expanded_interface = tuple(stage * n_states + index
-                               for stage in range(stages) for index in interface)
-    group_values = ", ".join("{" + ", ".join(map(str, group)) + "}"
-                             for group in expanded_groups)
-    interface_values = ", ".join(map(str, expanded_interface))
+
+    def expanded(indices):
+        """Positions of state indices in every stage of the stacked Newton vector."""
+        return ", ".join(str(stage * n_states + index) for stage in range(stages) for index in indices)
+
+    group_values = ", ".join("{" + expanded(group) + "}" for group in state_groups)
+    interface_values = expanded(interface)
     select_body = '''const StructuralMode selected = structural_mode();
         if (!implicit_jacobian.empty() && implicit_mode_valid && selected == implicit_mode) return;
         auto found = std::find_if(implicit_modes.begin(), implicit_modes.end(),
@@ -1417,34 +1483,23 @@ class _Expression:
     def __eq__(self, other: Any): return self._compare(other, "==")
     def __ne__(self, other: Any): return self._compare(other, "!=")
 
-    def __and__(self, other: Any):
+    def _logical(self, other: Any, op: str, absorbing: str):
+        """``&&`` or ``||``, simplified by its absorbing and identity constants."""
         right = self.of(other)
         if self.kind != "bool" or right.kind != "bool":
             return NotImplemented
-        if self.code == "false" or right.code == "false":
-            return _Expression("false", "bool", pure=True)
-        if self.code == "true" or self.code == right.code:
+        identity = "true" if absorbing == "false" else "false"
+        if absorbing in (self.code, right.code):
+            return _Expression(absorbing, "bool", pure=True)
+        if self.code == identity or self.code == right.code:
             return right
-        if right.code == "true":
+        if right.code == identity:
             return self
-        return _Expression(f"(({self.code}) && ({right.code}))", "bool",
-                           pure=self.pure and right.pure)
+        return _Expression(f"(({self.code}) {op} ({right.code}))", "bool", pure=self.pure and right.pure)
 
+    def __and__(self, other: Any): return self._logical(other, "&&", "false")
     def __rand__(self, other: Any): return self.of(other).__and__(self)
-
-    def __or__(self, other: Any):
-        right = self.of(other)
-        if self.kind != "bool" or right.kind != "bool":
-            return NotImplemented
-        if self.code == "true" or right.code == "true":
-            return _Expression("true", "bool", pure=True)
-        if self.code == "false" or self.code == right.code:
-            return right
-        if right.code == "false":
-            return self
-        return _Expression(f"(({self.code}) || ({right.code}))", "bool",
-                           pure=self.pure and right.pure)
-
+    def __or__(self, other: Any): return self._logical(other, "||", "true")
     def __ror__(self, other: Any): return self.of(other).__or__(self)
 
     def __bool__(self) -> bool:
@@ -1467,6 +1522,18 @@ class _Expression:
     def __float__(self) -> float:
         raise TypeError("a run-time equation value cannot be converted to a Python float")
 
+    _ARITHMETIC = {"add": "+", "subtract": "-", "multiply": "*", "divide": "/", "true_divide": "/"}
+    _COMPARISONS = {"less": "<", "less_equal": "<=", "greater": ">",
+                    "greater_equal": ">=", "equal": "==", "not_equal": "!="}
+    _UNARY = {name: "std::" + name for name in (
+        "sin", "cos", "tan", "exp", "log", "sqrt", "sinh", "cosh", "tanh", "isfinite", "isnan",
+        "floor", "ceil")} | {"rint": "std::nearbyint"}
+    _BINARY = {"arctan2": "std::atan2", "copysign": "std::copysign",
+               "maximum": "std::max", "minimum": "std::min"}
+    _SIMPLE = {"absolute": abs, "fabs": abs, "square": lambda item: item ** 2,
+               **dict.fromkeys(("conjugate", "conj"), lambda item: item.conjugate()),
+               "real": lambda item: item.real, "imag": lambda item: item.imag}
+
     def __array_ufunc__(self, ufunc: Any, method: str, *inputs: Any, **kwargs: Any):
         if method != "__call__" or kwargs:
             return NotImplemented
@@ -1474,55 +1541,26 @@ class _Expression:
             # NumPy's object loop applies the scalar operators below element by element.
             return ufunc(*(np.asarray(value, dtype=object) for value in inputs))
         name = getattr(ufunc, "__name__", "")
-        if name in {"add", "subtract", "multiply", "divide", "true_divide", "power"}:
+        if name == "power":
             left, right = inputs
-            operations = {"add": "+", "subtract": "-", "multiply": "*",
-                          "divide": "/", "true_divide": "/"}
-            if name == "power":
-                return self.of(left).__pow__(right)
-            return self.of(left)._binary(right, operations[name])
+            return self.of(left).__pow__(right)
+        if name in self._ARITHMETIC:
+            left, right = inputs
+            return self.of(left)._binary(right, self._ARITHMETIC[name])
         value = self.of(inputs[0])
-        if name in {"absolute", "fabs"}:
-            return abs(value)
-        if name in {"conjugate", "conj"}:
-            return value.conjugate()
-        if name == "real":
-            return value.real
-        if name == "imag":
-            return value.imag
-        if name == "square":
-            return value ** 2
-        functions = {
-            "sin": "std::sin", "cos": "std::cos", "tan": "std::tan",
-            "exp": "std::exp", "log": "std::log", "sqrt": "std::sqrt",
-            "sinh": "std::sinh", "cosh": "std::cosh", "tanh": "std::tanh",
-            "isfinite": "std::isfinite", "isnan": "std::isnan",
-            "rint": "std::nearbyint", "floor": "std::floor", "ceil": "std::ceil",
-        }
-        if name in functions:
+        if name in self._SIMPLE:
+            return self._SIMPLE[name](value)
+        if name in self._UNARY:
             kind = ("bool" if name in {"isfinite", "isnan"} else
                     "complex" if value.kind == "complex" else "real")
-            return _Expression(f"{functions[name]}({value.code})", kind, pure=value.pure)
-        if name == "arctan2":
+            return _Expression(f"{self._UNARY[name]}({value.code})", kind, pure=value.pure)
+        if name in self._BINARY:
             left, right = (self.of(item) for item in inputs)
-            return _Expression(f"std::atan2({left.code}, {right.code})", "real",
+            kind = self._result(left, right) if name in {"maximum", "minimum"} else "real"
+            return _Expression(f"{self._BINARY[name]}({left.code}, {right.code})", kind,
                                pure=left.pure and right.pure)
-        if name == "copysign":
-            left, right = (self.of(item) for item in inputs)
-            return _Expression(f"std::copysign({left.code}, {right.code})", "real",
-                               pure=left.pure and right.pure)
-        if name in {"maximum", "minimum"}:
-            left, right = (self.of(item) for item in inputs)
-            function = "std::max" if name == "maximum" else "std::min"
-            return _Expression(
-                f"{function}({left.code}, {right.code})",
-                self._result(left, right),
-                pure=left.pure and right.pure,
-            )
-        comparisons = {"less": "<", "less_equal": "<=", "greater": ">",
-                       "greater_equal": ">=", "equal": "==", "not_equal": "!="}
-        if name in comparisons:
-            return self.of(inputs[0])._compare(inputs[1], comparisons[name])
+        if name in self._COMPARISONS:
+            return self.of(inputs[0])._compare(inputs[1], self._COMPARISONS[name])
         return NotImplemented
 
     def __array_function__(self, function, types, args, kwargs):
@@ -1538,7 +1576,7 @@ class _Expression:
                 if left.code == "true" and right.code == "false":
                     return condition
                 if left.code == "false" and right.code == "true":
-                    return _Expression(f"!({condition.code})", "bool", pure=condition.pure)
+                    return _not(condition)
                 if right.code == condition.code:
                     return condition if left.code == "true" else left
                 if left.code == condition.code:
@@ -1619,10 +1657,40 @@ def _normalized_symbolic_inputs(
     return tuple(normalized), tuple(shape), leaves
 
 
+# The generated network interpreter's opcodes, by ``_runtime_program`` operation, and the value
+# each computes from its operand slots ``a``, ``b`` and ``c``. Constants and inputs are table reads.
+_NETWORK_OPERATIONS = {
+    "constant": None, "input": None, "neg": "-values[a]", "abs": "std::abs(values[a])",
+    **{operation: f"values[a] {operation} values[b]" for operation in "+-*/"},
+    "max": "std::max(values[a], values[b])", "min": "std::min(values[a], values[b])",
+    **{operation: f"values[a] {operation} values[b]" for operation in ("<", "<=", ">", ">=", "==", "!=")},
+    "and": "values[a] != 0.0 && values[b] != 0.0", "or": "values[a] != 0.0 || values[b] != 0.0",
+    "select": "values[a] != 0.0 ? values[b] : values[c]",
+}
+
+
+def _bit_key(codes: Iterable[str]) -> str:
+    """Pack generated boolean expressions into one structural mode number."""
+    return " | ".join(f"(static_cast<std::size_t>({code}) << {index})"
+                      for index, code in enumerate(codes)) or "0"
+
+
+def _varying_ratios(net: Any) -> bool:
+    return any(transformer.constant is None for transformer in net._transformers)
+
+
+def _externally_switched(net: Any) -> bool:
+    """Whether commands or run-time ratios, not only diodes, can select a network mode."""
+    return bool(net._switches or net._gates or _varying_ratios(net))
+
+
 def _while_gated(gates: Mapping[int, Any], values: Sequence[Any], gated: Any) -> tuple:
     """Per diode position: the value it takes while its controlled device is gated on."""
     return tuple(np.where(gates[index], gated, value) if index in gates else value
                  for index, value in enumerate(values))
+
+
+_TIME = _Expression("t", "real")  # the generated equation's time argument
 
 
 class _InitializationExpression(_Expression):
@@ -1655,18 +1723,19 @@ class _InitializationExpression(_Expression):
     def wrap(self, expression, default):
         return self.make(expression, default, self.runtime)
 
+    @staticmethod
+    def _traced(value):
+        """A run-time equation value, which has no nominal initialization value."""
+        return isinstance(value, _Expression) and not isinstance(value, _InitializationExpression)
+
     def _binary(self, other, op):
         expression = super()._binary(other, op)
-        if (_TRACE_CONTROL.get() is not None
-                or isinstance(other, _Expression) and not isinstance(other, _InitializationExpression)):
+        if _TRACE_CONTROL.get() is not None or self._traced(other):
             return expression
-        left, right = self.default, self.nominal(other)
-        operations = {"+": lambda: left + right, "-": lambda: left - right,
-                      "*": lambda: left * right, "/": lambda: left / right}
-        return self.wrap(expression, operations[op]())
+        return self.wrap(expression, _OPERATORS[op](self.default, self.nominal(other)))
 
     def _rbinary(self, other, op):
-        if isinstance(other, _Expression) and not isinstance(other, _InitializationExpression):
+        if self._traced(other):
             return super()._rbinary(other, op)
         return self.wrap(self.of(other), self.nominal(other))._binary(self, op)
 
@@ -1691,13 +1760,9 @@ class _InitializationExpression(_Expression):
         if other is None and op in {"==", "!="}:
             return op == "!="
         expression = super()._compare(other, op)
-        if isinstance(other, _Expression) and not isinstance(other, _InitializationExpression):
+        if self._traced(other):
             return expression
-        left, right = self.default, self.nominal(other)
-        operations = {"<": lambda: left < right, "<=": lambda: left <= right,
-                      ">": lambda: left > right, ">=": lambda: left >= right,
-                      "==": lambda: left == right, "!=": lambda: left != right}
-        return self.wrap(expression, operations[op]())
+        return self.wrap(expression, _OPERATORS[op](self.default, self.nominal(other)))
 
     def __bool__(self):
         expected = bool(self.default)
@@ -1721,47 +1786,36 @@ class _InitializationExpression(_Expression):
             return round(self * factor) / factor
         value = round(self.default)
         if not self.runtime.checking_layout:
-            return self.wrap(_Expression(f"std::nearbyint({self.code})", "real"), value)
+            return self._rounded("nearbyint", value)
+        return self._specialized("std::nearbyint", value, str(value))
+
+    def _specialized(self, function, value, literal):
+        """Record that the executable keeps this conversion's specialized result."""
         self.runtime.guards.setdefault(
-            (f"(std::nearbyint({_without_terms(self.code)}) == {value})", True), None
-        )
+            (f"({function}({_without_terms(self.code)}) == {literal})", True), None)
         return value
 
     def __int__(self):
         value = int(self.default)
-        if self.runtime.checking_layout:
-            self.runtime.guards.setdefault(
-                (f"(std::trunc({_without_terms(self.code)}) == {value})", True), None
-            )
-        return value
+        return self._specialized("std::trunc", value, str(value)) if self.runtime.checking_layout else value
 
+    # Unlike a layout count, a converted number keeps no expression the replayed part can pair
+    # with: specialize it during construction, so a changed value is rejected. Numeric analysis
+    # of an already paired model may use the nominal value without fixing it again.
     def __float__(self):
-        # Unlike a layout count, a converted number keeps no expression the replayed part can
-        # pair with: specialize it during construction, so a changed value is rejected. Numeric
-        # analysis of an already paired model may use the nominal value without fixing it again.
         value = float(self.default)
-        if not self.runtime.checking_layout:
-            self.runtime.guards.setdefault(
-                (f"(({_without_terms(self.code)}) == {_number(value)})", True), None
-            )
-        return value
+        return value if self.runtime.checking_layout else self._specialized("", value, _number(value))
 
     def __complex__(self):
         value = complex(self.default)
-        if not self.runtime.checking_layout:
-            self.runtime.guards.setdefault(
-                (f"(({_without_terms(self.code)}) == {_complex(value)})", True), None
-            )
-        return value
+        return value if self.runtime.checking_layout else self._specialized("", value, _complex(value))
 
-    def __trunc__(self):
-        return self.wrap(_Expression(f"std::trunc({self.code})", "real"), int(self.default))
+    def _rounded(self, function, value):
+        return self.wrap(_Expression(f"std::{function}({self.code})", "real"), value)
 
-    def __floor__(self):
-        return self.wrap(_Expression(f"std::floor({self.code})", "real"), math.floor(self.default))
-
-    def __ceil__(self):
-        return self.wrap(_Expression(f"std::ceil({self.code})", "real"), math.ceil(self.default))
+    def __trunc__(self): return self._rounded("trunc", int(self.default))
+    def __floor__(self): return self._rounded("floor", math.floor(self.default))
+    def __ceil__(self): return self._rounded("ceil", math.ceil(self.default))
 
     def __mod__(self, other):
         right = self.of(other)
@@ -1773,17 +1827,18 @@ class _InitializationExpression(_Expression):
         expression = super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
         if expression is NotImplemented:
             return expression
-        if _TRACE_CONTROL.get() is not None or any(isinstance(value, _Expression) and not isinstance(value, _InitializationExpression)
-               for value in inputs):
+        if _TRACE_CONTROL.get() is not None or any(map(self._traced, inputs)):
             return expression
-        default = ufunc(*(self.nominal(value) for value in inputs), **kwargs)
-        return self.wrap(expression, default.item() if hasattr(default, "item") else default)
+        return self._nominal_result(expression, ufunc, inputs, kwargs)
 
     def __array_function__(self, function, types, args, kwargs):
         expression = super().__array_function__(function, types, args, kwargs)
         if expression is NotImplemented:
             return expression
-        default = function(*(self.nominal(value) for value in args), **kwargs)
+        return self._nominal_result(expression, function, args, kwargs)
+
+    def _nominal_result(self, expression, function, arguments, kwargs):
+        default = function(*map(self.nominal, arguments), **kwargs)
         return self.wrap(expression, default.item() if hasattr(default, "item") else default)
 
     def __str__(self): return self.code
@@ -1825,19 +1880,12 @@ class _NativeDelayHistory:
     def __init__(self, member: str, kind: str) -> None:
         self.member, self.kind = member, kind
 
-    def __call__(self, t: Any) -> _Expression:
-        time = _Expression.of(t)
-        return _Expression(f"{self.member}.value({time.code})", self.kind, pure=False)
+    def _read(self, method: str, t: Any, kind: str) -> _Expression:
+        return _Expression(f"{self.member}.{method}({_Expression.of(t).code})", kind, pure=False)
 
-    def integral_squared(self, stop: Any) -> _Expression:
-        time = _Expression.of(stop)
-        return _Expression(
-            f"{self.member}.integral_squared({time.code})", "real", pure=False,
-        )
-
-    def derivative(self, t: Any) -> _Expression:
-        time = _Expression.of(t)
-        return _Expression(f"{self.member}.derivative({time.code})", self.kind, pure=False)
+    def __call__(self, t: Any) -> _Expression: return self._read("value", t, self.kind)
+    def integral_squared(self, stop: Any) -> _Expression: return self._read("integral_squared", stop, "real")
+    def derivative(self, t: Any) -> _Expression: return self._read("derivative", t, self.kind)
 
 
 _TRACE_CONTROL: ContextVar[_TraceControl | None] = ContextVar(
@@ -1852,6 +1900,15 @@ class _RuntimeParameter:
     default: float | int | bool
     derived: bool = False
 
+    @classmethod
+    def named(cls, path: str, default: Any, derived: bool = False) -> "_RuntimeParameter":
+        return cls(path, "param_" + _identifier(path), default, derived)
+
+    @property
+    def given(self) -> bool:
+        """Whether the executable records an explicit value, for defaults or unit commands."""
+        return self.derived or isinstance(self.default, bool)
+
 
 class _RuntimeParameters:
     """Scalar parameters and unit commands selected through the shared export interface."""
@@ -1860,10 +1917,10 @@ class _RuntimeParameters:
         self.source = p
         internal = tuple(internal)
         self.internal = frozenset(internal)
-        available = {path: _RuntimeParameter(path, "param_" + _identifier(path), value, derived)
+        available = {path: _RuntimeParameter.named(path, value, derived)
                      for path, value, derived in parameter_leaves(p)}
         if requested:
-            available.update((path, _RuntimeParameter(path, "param_" + _identifier(path), value))
+            available.update((path, _RuntimeParameter.named(path, value))
                              for path, value in connection_defaults(p))
 
         selected = list(available) if "all" in requested else []
@@ -1883,10 +1940,7 @@ class _RuntimeParameters:
         for path in internal:
             value = self.at(p, path)
             if path not in available and isinstance(value, bool):
-                available[path] = _RuntimeParameter(
-                    path, "param_" + _identifier(path), value
-                )
-        self.available = available
+                available[path] = _RuntimeParameter.named(path, value)
         unknown_internal = [path for path in internal if path not in available]
         if unknown_internal:
             raise ValueError(f"event parameter {unknown_internal[0]!r} is not variable")
@@ -1964,11 +2018,10 @@ class _RuntimeParameters:
             value = value[field] if isinstance(value, dict) else getattr(value, field)
         return value
 
-    @staticmethod
-    def put(value, path, replacement):
-        *head, tail = path.split(".")
-        for field in head:
-            value = value[field] if isinstance(value, dict) else getattr(value, field)
+    @classmethod
+    def put(cls, value, path, replacement):
+        head, _, tail = path.rpartition(".")
+        value = cls.at(value, head) if head else value
         if isinstance(value, dict):
             value[tail] = replacement
         else:
@@ -2250,8 +2303,7 @@ class _RuntimeParameters:
                 else item.default
             )
             + ";"
-            + (f"\n    bool given_{item.member} = false;"
-               if item.derived or isinstance(item.default, bool) else "")
+            + (f"\n    bool given_{item.member} = false;" if item.given else "")
             for item in self.tracked
         )
         return f"struct RuntimeParameters {{\n    {members}\n}};" if members else "struct RuntimeParameters {};"
@@ -2267,8 +2319,7 @@ class _RuntimeParameters:
             cases.append(
                 f"if (path == {_cpp_string(item.path)}) {{ const double value = parse_number(text);"
                 f"{validation} parameters.{item.member} = value;"
-                + (f" parameters.given_{item.member} = true;"
-                   if item.derived or isinstance(item.default, bool) else "")
+                + (f" parameters.given_{item.member} = true;" if item.given else "")
                 + " return true; }"
             )
         return "\n    ".join(cases)
@@ -2297,14 +2348,16 @@ class _RuntimeParameters:
         replacements: list[tuple[str, str]] = []
         public = {item.path for item in self.selected}
 
+        def placeholder(expression):
+            replacements.append((f"__PESLITE_RUNTIME_PARAMETER_{len(replacements)}__", expression))
+            return replacements[-1][0]
+
         def written(value):
             if isinstance(value, _InitializationExpression):
                 dependencies = self.parameter_dependencies((value.code,))[value.code] or ()
                 if public.isdisjoint(dependencies):
                     return value.default
-                marker = f"__PESLITE_RUNTIME_PARAMETER_{len(replacements)}__"
-                replacements.append((marker, f"yaml_number({value.code})"))
-                return marker
+                return placeholder(f"yaml_number({value.code})")
             if isinstance(value, dict):
                 return {key: written(item) for key, item in value.items()}
             if isinstance(value, (list, tuple)):
@@ -2314,12 +2367,11 @@ class _RuntimeParameters:
         tree = written(_written_out(self.p))
         for item in self.selected:
             if isinstance(item.default, bool):
-                marker = f"__PESLITE_RUNTIME_PARAMETER_{len(replacements)}__"
                 original = self.at(self.p, item.path)
                 fallback = "null" if original is None else str(int(original))
-                replacements.append((marker, f"parameters.given_{item.member} ? "
-                                     f"yaml_number(parameters.{item.member}) : {_cpp_string(fallback)}"))
-                self.put(tree, item.path, marker)
+                self.put(tree, item.path, placeholder(
+                    f"parameters.given_{item.member} ? "
+                    f"yaml_number(parameters.{item.member}) : {_cpp_string(fallback)}"))
         try:
             import yaml  # type: ignore
             body = yaml.safe_dump(tree, sort_keys=False)
@@ -2396,27 +2448,23 @@ class _ModelGenerator:
             for component, callback in circuit._hooks:
                 owner = self.component_subsystem.get(id(component), component)
                 self._equation_method_roots.setdefault(id(owner), set()).add(callback.__name__)
+        def state_bindings(owner):
+            read = getattr(owner, "equation_state_bindings", None)
+            return {} if read is None else read()
+
         for sub in self.model.subsystems:
-            read = getattr(sub, "equation_state_bindings", None)
-            if read is None:
-                continue
-            bindings = read()
+            bindings = state_bindings(sub)
             if not bindings:
                 continue
             self.equation_bindings[id(sub)] = bindings
             component = getattr(sub, "equation_owner", sub)
             if component is not sub:
-                component_read = getattr(component, "equation_state_bindings", None)
-                self.equation_bindings[id(component)] = (
-                    {} if component_read is None else component_read()
-                )
+                self.equation_bindings[id(component)] = state_bindings(component)
             for owner, attribute in bindings.values():
                 key = id(owner), attribute
-                value = getattr(owner, attribute)
                 self.equation_members.setdefault(key, (
                     f"{self.prefix[id(sub)]}_memory_{len(self.equation_members)}",
-                    "bool" if isinstance(value, bool) else
-                    "complex" if isinstance(value, complex) else "real", owner, attribute,
+                    _kind(getattr(owner, attribute)), owner, attribute,
                 ))
         self.storage_coefficients = {
             (id(owner.state), storage.state): storage.scale * storage.value
@@ -2442,28 +2490,17 @@ class _ModelGenerator:
         histories = [signal.history for signal in self.accepted_histories]
         if len({id(history) for history in histories}) != len(histories):
             raise TypeError("an accepted history must be bound to exactly one signal")
-        self.history_members = {
-            id(history): f"accepted_history_{index}"
-            for index, history in enumerate(histories)
-        }
-        self.history_proxies = {
-            id(history): _NativeDelayHistory(
-                self.history_members[id(history)],
-                "complex" if isinstance(history.initial, complex) else "real",
-            )
-            for history in histories
-        }
+        self.history_members = {id(history): f"accepted_history_{index}"
+                                for index, history in enumerate(histories)}
+        self.history_proxies = {id(history): _NativeDelayHistory(
+            self.history_members[id(history)], "complex" if isinstance(history.initial, complex) else "real")
+            for history in histories}
         self.equation_references.update(self.history_proxies)
-        physical_ports = tuple(
-            (subsystem, port, voltage, current)
-            for subsystem in self.model.subsystems
-            for port, _group, voltage, current in getattr(subsystem, "port_values", ())
-        )
-        self.physical_port_fields = {
-            id(port): (subsystem.output, voltage, subsystem.output, current)
-            for subsystem, port, voltage, current in physical_ports
-        }
-        self.physical_ports = {id(port): port for _subsystem, port, _voltage, _current in physical_ports}
+        self.physical_port_fields, self.physical_ports = {}, {}
+        for subsystem in self.model.subsystems:
+            for port, _group, voltage, current in getattr(subsystem, "port_values", ()):
+                self.physical_port_fields[id(port)] = (subsystem.output, voltage, subsystem.output, current)
+                self.physical_ports[id(port)] = port
         self.enabled_by = {
             id(subsystem): f"u_{_identifier(name)}_gates"
             for name, unit in self.system.units.items()
@@ -2485,33 +2522,17 @@ class _ModelGenerator:
         # parameter bindings now so structural guards participate in the same diagnostics pass.
         for circuit in self.system.circuits:
             self._circuit_coefficients(circuit)
-        self.resolve_equations()
-
-    def unit_generator(self, name: str, unit: Any) -> Any:
-        """Return the one native lifecycle generator owned by an assembled unit."""
-        if name not in self._unit_generators:
-            self._unit_generators[name] = _make_unit_generator(name, unit, self)
-        return self._unit_generators[name]
-
-    def resolve_equations(self) -> None:
-        """Lower equations after native lifecycle writers have been bound."""
-        self._algebraic_plans.clear()
-        self._algebraic_fields.clear()
-        self.diagnostics.clear()
         # Retain exactly the record fields read at the start of the next iterative solve.
         for loop in self.model.algebraic_loops:
-            if self._algebraic_plan(loop) is not None:
-                continue
-            for record, name in self._algebraic_seeds(loop):
-                self._algebraic_fields[id(record), name] = record
+            if self._algebraic_plan(loop) is None:
+                for record, name in self._algebraic_seeds(loop):
+                    self._algebraic_fields[id(record), name] = record
         for key in self.state_index.keys() | self.zoh_fields.keys():
             self._algebraic_fields.pop(key, None)
         structural = self.runtime.parameter_dependencies(
-            condition for condition, _expected in self.runtime.structural_guards
-        )
-        parameters = tuple(sorted({
-            path for paths in structural.values() if paths is not None for path in paths
-        }))
+            condition for condition, _expected in self.runtime.structural_guards)
+        parameters = tuple(sorted({path for paths in structural.values() if paths is not None
+                                   for path in paths}))
         if parameters:
             self.diagnostics.append({
                 "code": "conditional-network-structure",
@@ -2519,6 +2540,12 @@ class _ModelGenerator:
                 "message": "Retained parameters " + ", ".join(parameters)
                 + " control the declared circuit structure.",
             })
+
+    def unit_generator(self, name: str, unit: Any) -> Any:
+        """Return the one native lifecycle generator owned by an assembled unit."""
+        if name not in self._unit_generators:
+            self._unit_generators[name] = _make_unit_generator(name, unit, self)
+        return self._unit_generators[name]
 
     def breaker_lines(self, branch: SeriesRLC, open_expression: str) -> list[str]:
         """Render the state transition implemented by ``SeriesRLC`` breaker methods."""
@@ -2548,14 +2575,14 @@ class _ModelGenerator:
         """Trace one unit's public control boundary once per export."""
         key = id(unit)
         if key not in self._unit_control_inputs:
-            self._unit_control_inputs[key] = self.trace_element_values(unit, unit.control_inputs)
+            self._unit_control_inputs[key] = self.trace_element_values(unit.control_inputs)
         return self._unit_control_inputs[key]
 
     def unit_measurements(self, unit: Any) -> dict[str, _Expression]:
         """Trace the physical channels read by one unit's ADC once per export."""
         key = id(unit)
         if key not in self._unit_measurements:
-            self._unit_measurements[key] = self.trace_element_values(unit, unit.ports.read)
+            self._unit_measurements[key] = self.trace_element_values(unit.ports.read)
         return self._unit_measurements[key]
 
     def _discover_records(self) -> None:
@@ -2566,11 +2593,7 @@ class _ModelGenerator:
                 mapped = self.record_fields.setdefault(id(record), {})
                 for field in _record_fields(record):
                     mapped.setdefault(field, f"{tag}_{role}_{_identifier(field)}")
-                    value = getattr(record, field)
-                    self.record_types[id(record), field] = (
-                        "bool" if isinstance(value, bool) else
-                        "complex" if isinstance(value, complex) else "real"
-                    )
+                    self.record_types[id(record), field] = _kind(getattr(record, field))
 
     def value(self, record: Any, field: str) -> str:
         try:
@@ -2578,10 +2601,23 @@ class _ModelGenerator:
         except KeyError as exc:  # an exporter bug, not a configuration restriction
             raise RuntimeError(f"C++ export: unregistered record field {field!r}") from exc
 
+    def field_type(self, record: Any, field: str) -> str:
+        return _CPP_TYPES[self.record_types[id(record), field]]
+
+    def field_expression(self, record: Any, field: str) -> _Expression:
+        """The generated variable holding one registered record field."""
+        return _Expression(self.value(record, field), self.record_types[id(record), field])
+
     def state_value(self, key: tuple[int, str]) -> str:
         """Read one declared ODE state in solver scope, outside output evaluation."""
         index, is_complex = self.state_index[key]
         return f"Complex{{y[{index}], y[{index + 1}]}}" if is_complex else f"y[{index}]"
+
+    def state_assignments(self, key: tuple[int, str], value: Any) -> list[tuple[str, Any]]:
+        """Write one declared ODE state, a complex state as its two real entries of ``y``."""
+        index, is_complex = self.state_index[key]
+        return ([(f"y[{index}]", value.real), (f"y[{index + 1}]", value.imag)] if is_complex
+                else [(f"y[{index}]", value)])
 
     @staticmethod
     def _normalise_trace(value: Any) -> Any:
@@ -2650,7 +2686,7 @@ class _ModelGenerator:
             if (left.code, right.code) == ("false", "true"):
                 return condition
             if (left.code, right.code) == ("true", "false"):
-                return _Expression(f"!({condition.code})", "bool", pure=condition.pure)
+                return _not(condition)
             if left.code == condition.code:
                 return condition if right.code == "true" else right
             if right.code == condition.code:
@@ -2698,13 +2734,9 @@ class _ModelGenerator:
         finally:
             _TRACE_CONTROL.reset(token)
         assert branch is not None
-        when_false = self._trace(
-            run, {**decisions, branch.condition.code: False}, budget=budget, guards=guards
-        )
-        when_true = self._trace(
-            run, {**decisions, branch.condition.code: True}, budget=budget, guards=guards
-        )
-        result = self._merge_trace(branch.condition, when_false, when_true)
+        result = self._merge_trace(branch.condition, *(
+            self._trace(run, {**decisions, branch.condition.code: value}, budget=budget, guards=guards)
+            for value in (False, True)))
         if not decisions and isinstance(result, _TraceFailure):
             raise result.error
         return result
@@ -2727,8 +2759,8 @@ class _ModelGenerator:
             finally:
                 _TRACE_CONTROL.reset(token)
             if branch is not None:
-                explore({**decisions, branch.condition.code: False})
-                explore({**decisions, branch.condition.code: True})
+                for selected in (False, True):
+                    explore({**decisions, branch.condition.code: selected})
                 return
             terms = [code if selected else f"!({code})"
                      for code, selected in decisions.items()]
@@ -2775,34 +2807,24 @@ class _ModelGenerator:
                         attributes: dict[str, _Expression] | None = None, *, bound=None,
                         bind_aliased_parts: bool = False) -> Any:
         clone = copy.copy(self.runtime.object(owner))
-        records = {}
-        for name, value in (vars(owner).items() if hasattr(owner, "__dict__") else ()):
-            if getattr(value, "__self__", None) is owner:
-                setattr(clone, name, self._rebind(value, clone))
+        records, ports = {}, {}
         for role in ("state", "input", "output"):
             original = getattr(owner, role)
             record = copy.copy(original)
             for field in _record_fields(original):
-                setattr(record, field, _Expression(self.value(original, field),
-                                                   self.record_types[id(original), field]))
+                setattr(record, field, self.field_expression(original, field))
             setattr(clone, role, record)
             records[id(original)] = record
-        ports = {}
         for name, value in (vars(owner).items() if hasattr(owner, "__dict__") else ()):
-            if isinstance(value, Port) and value.component is owner:
+            if getattr(value, "__self__", None) is owner:
+                setattr(clone, name, self._rebind(value, clone))
+            elif isinstance(value, Port) and value.component is owner:
                 port = copy.copy(value)
                 port.component = clone
                 physical = getattr(self, "physical_port_fields", {}).get(id(value))
                 if physical is not None:
-                    effort_record, effort_field, flow_record, flow_field = physical
-                    port.voltage = _Expression(
-                        self.value(effort_record, effort_field),
-                        self.record_types[id(effort_record), effort_field],
-                    )
-                    port.current = _Expression(
-                        self.value(flow_record, flow_field),
-                        self.record_types[id(flow_record), flow_field],
-                    )
+                    port.voltage = self.field_expression(*physical[:2])
+                    port.current = self.field_expression(*physical[2:])
                 setattr(clone, name, port)
                 ports[id(value)] = port
         # Composite parts may alias a parent's state record (for example a DC capacitor).
@@ -2830,9 +2852,8 @@ class _ModelGenerator:
         circuit = getattr(owner, "_circuit", None)
         netlist = getattr(circuit, "netlist", None)
         if netlist is not None:
-            netlist_copy = copy.copy(netlist)
-            netlist_copy._diodes = [copies.get(id(diode), diode) for diode in netlist._diodes]
-            references[id(netlist)] = netlist_copy
+            references[id(netlist)] = _view(
+                netlist, _diodes=[copies.get(id(diode), diode) for diode in netlist._diodes])
 
         def rebind(original, value):
             if id(original) in references:
@@ -2999,6 +3020,9 @@ class _ModelGenerator:
 
         calls = re.compile(rf"\b({prefix}\d+)\(\)")
 
+        def bind(code):  # ``written`` is the substitution of the selected declaration form
+            return calls.sub(written, code)
+
         def result(kind):
             if kind.startswith("array:"):
                 return f"std::array<double, {kind.partition(':')[2]}>"
@@ -3019,9 +3043,6 @@ class _ModelGenerator:
                     return f"({code})"
                 return (f"({name}_ready ? {name}_value : "
                         f"({name}_value = {code}, {name}_ready = true, {name}_value))")
-
-            def bind(code):
-                return calls.sub(written, code)
 
             declarations = [
                 f"bool {name}_ready = false; {result(retained[name][1])} {name}_value{{}};"
@@ -3048,9 +3069,6 @@ class _ModelGenerator:
             code = bind(code)
             return (f"([&]() -> {result(kind)} {{ {inner}return {code}; }}())"
                     if inner else f"({code})")
-
-        def bind(code):
-            return calls.sub(written, code)
 
         def declare(owner):
             declarations = []
@@ -3082,7 +3100,7 @@ class _ModelGenerator:
         def run():
             bound = {}
             clone = self._equation_clone(owner, attributes, bound=bound)
-            self._rebind(method, clone)(_Expression("t", "real"))
+            self._rebind(method, clone)(_TIME)
             return (tuple(getattr(clone.output, field) for field in fields),
                     tuple(getattr(bound[id(part)], attribute)
                           for part, attribute in self.equation_bindings.get(id(owner), {}).values()))
@@ -3116,36 +3134,38 @@ class _ModelGenerator:
 
         def run():
             clone = self._equation_clone(sub, attributes)
-            return tuple(self._rebind(method, clone)(_Expression("t", "real")))
+            return tuple(self._rebind(method, clone)(_TIME))
 
         return [value.code for value in self._trace(run)]
 
     def trace_scalar_method(self, sub: Any, name: str,
                             attributes: dict[str, _Expression] | None = None) -> str:
-        method = getattr(sub, name)
-
-        def run():
-            clone = self._equation_clone(sub, attributes)
-            return self._rebind(method, clone)()
-
-        with self._shared_terms() as (prefix, terms):
-            value = self._trace(run)
-        lines = self._term_declarations(prefix, terms, [f"return {value.code};"])
-        return value.code if len(lines) == 1 else f"([&]() {{ {' '.join(lines)} }}())"
+        return self.trace_scalar_call(sub, name, attributes=attributes)
 
     def trace_scalar_call(self, sub: Any, name: str, *arguments: Any,
                           attributes: dict[str, _Expression] | None = None) -> str:
         """Trace a scalar method call whose arguments belong to the generated equation."""
         method = getattr(sub, name)
+        return self._scalar_code(
+            lambda: self._rebind(method, self._equation_clone(sub, attributes))(*arguments))
 
-        def run():
-            clone = self._equation_clone(sub, attributes)
-            return self._rebind(method, clone)(*arguments)
-
+    def _scalar_code(self, run: Callable[[], Any]) -> str | None:
+        """Trace one scalar with its own shared terms, scoped in an immediate lambda."""
         with self._shared_terms() as (prefix, terms):
             value = self._trace(run)
+        if value is None:
+            return None
         lines = self._term_declarations(prefix, terms, [f"return {value.code};"])
         return value.code if len(lines) == 1 else f"([&]() {{ {' '.join(lines)} }}())"
+
+    def _output_assignments(self, run: Callable[[], Any], record: Any, fields) -> list[str]:
+        """Assign traced values to the changed generated fields of one output record."""
+        with self._shared_terms() as (prefix, terms):
+            values = self._trace(run)
+        lines = [f"{self.value(record, field)} = {value.code};"
+                 for field, value in zip(fields, values)
+                 if value.code != self.value(record, field)]
+        return self._term_declarations(prefix, terms, lines)
 
     def trace_solver_method(self, sub: Any, name: str,
                             attributes: dict[str, _Expression] | None = None) -> str:
@@ -3155,28 +3175,27 @@ class _ModelGenerator:
             return hook(self)
         return self.solver_expression(self.trace_scalar_method(sub, name, attributes))
 
-    def solver_expression(self, code):
-        """Translate whole local identifiers to persistent solver-scope values."""
+    @cached_property
+    def _solver_scope(self) -> dict[str, Callable[[], str]]:
+        """Solver-scope readers of local record identifiers: observations, holds and states."""
         values: dict[str, Callable[[], str]] = {}
         for subsystem in self.model.subsystems:
-            subsystem_name = self.subsystem_name[id(subsystem)]
             for role in ("input", "output"):
                 record = getattr(subsystem, role)
                 for field in _record_fields(record):
-                    values[self.record_fields[id(record)][field]] = partial(
-                        self.solver_observation, record, field, subsystem_name, role
-                    )
+                    values[self.value(record, field)] = partial(
+                        self.solver_observation, record, field, self.subsystem_name[id(subsystem)], role)
         for (record_id, field), held in self.zoh_fields.items():
             values[self.record_fields[record_id][field]] = partial(str, held)
-        for record_id, field in self.state_index:
-            values[self.record_fields[record_id][field]] = partial(
-                self.state_value, (record_id, field)
-            )
-        return re.sub(
-            r"\b[A-Za-z_]\w*\b",
-            lambda match: values[match.group(0)]() if match.group(0) in values else match.group(0),
-            code,
-        )
+        for key in self.state_index:
+            values[self.record_fields[key[0]][key[1]]] = partial(self.state_value, key)
+        return values
+
+    def solver_expression(self, code):
+        """Translate whole local identifiers to persistent solver-scope values."""
+        values = self._solver_scope
+        return re.sub(r"\b[A-Za-z_]\w*\b",
+                      lambda match: values[match[0]]() if match[0] in values else match[0], code)
 
     def _trace_transition_call(self, sub, callback, arguments, label, *, bind_callback_owner=False):
         """Trace one state-changing callback with its explicit arguments."""
@@ -3200,14 +3219,8 @@ class _ModelGenerator:
             values = self._trace(run)
         assignments = [(self.equation_members[id(part), attribute][0], value)
                        for (part, attribute), value in zip(bindings.values(), values)]
-        offset = len(bindings)
-        for field, value in zip(sub.state_names, values[offset:]):
-            key = id(sub.state), field
-            index, complex_value = self.state_index[key]
-            if complex_value:
-                assignments.extend(((f"y[{index}]", value.real), (f"y[{index + 1}]", value.imag)))
-            else:
-                assignments.append((f"y[{index}]", value))
+        for field, value in zip(sub.state_names, values[len(bindings):]):
+            assignments += self.state_assignments((id(sub.state), field), value)
         assignments = [(target, value) for target, value in assignments
                        if target != self.solver_expression(value.code)]
         lines = _assign_values(label, assignments)
@@ -3219,7 +3232,7 @@ class _ModelGenerator:
         hook = getattr(sub, f"cpp_{name}", None)
         if hook is not None:
             return hook(self)
-        arguments = (_Expression("t", "real"),) if timed else ()
+        arguments = (_TIME,) if timed else ()
         callback = getattr(sub, name)
         return self._trace_transition_call(
             sub,
@@ -3242,17 +3255,13 @@ class _ModelGenerator:
                 if owner is not component:
                     continue
                 local = f"commutation_{tag}_before_{hook_index}_{state_index}"
-                value = (f"Complex{{y[{self.state_index[id(owner.state), name][0]}], "
-                         f"y[{self.state_index[id(owner.state), name][0] + 1}]}}"
-                         if complex_value else
-                         f"y[{self.state_index[id(owner.state), name][0]}]")
-                declarations.append(f"const auto {local} = {value};")
+                declarations.append(f"const auto {local} = {self.state_value((id(owner.state), name))};")
                 before[name] = _Expression(local, "complex" if complex_value else "real")
             with self._netlist_symbols(circuit):
                 transitions.extend(self._trace_transition_call(
                     subsystem,
                     callback,
-                    (_Expression("t", "real"), before),
+                    (_TIME, before),
                     f"commutation_{tag}_hook_{hook_index}",
                     bind_callback_owner=True,
                 ))
@@ -3262,16 +3271,10 @@ class _ModelGenerator:
         """Trace one pure discrete-state sample without committing it."""
         def run():
             clone = self._equation_clone(sub)
-            return tuple(clone.next_state(_Expression("t", "real")))
+            return tuple(clone.next_state(_TIME))
 
-        label = self.subsystem_name.get(id(sub), type(sub).__name__)
-        try:
+        with self._lowering("discrete update", sub):
             values = self._trace(run)
-        except Exception as exc:
-            raise TypeError(
-                f"C++ export: cannot lower the discrete update of subsystem {label!r} "
-                f"({type(sub).__name__}): {exc}"
-            ) from exc
         targets = [self.value(sub.state, field) for field in sub.get_state()]
         if len(values) != len(targets):
             raise TypeError("a discrete update changed its registered state dimension")
@@ -3304,9 +3307,9 @@ class _ModelGenerator:
         return self.observation(self._solver_observations[key][0])
 
     def trace_element_signals(self, element: Any) -> dict[str, _Expression]:
-        return self.trace_element_values(element, element.signals)
+        return self.trace_element_values(element.signals)
 
-    def trace_element_values(self, element: Any, read: Any) -> dict[str, _Expression]:
+    def trace_element_values(self, read: Any) -> dict[str, _Expression]:
         """Trace values returned by an assembly object from its subsystem records."""
         # An assembly object's public boundary may read a connected subsystem record or physical
         # port which it does not own. Rebind both so the generic trace follows those references.
@@ -3319,20 +3322,13 @@ class _ModelGenerator:
                     for role in ("state", "input", "output"):
                         record = getattr(sub, role)
                         for field in _record_fields(record):
-                            value = getattr(record, field)
-                            saved.append((record, field, value))
-                            setattr(record, field, _Expression(
-                                self.value(record, field), self.record_types[id(record), field]))
+                            saved.append((record, field, getattr(record, field)))
+                            setattr(record, field, self.field_expression(record, field))
                 for key, fields in self.physical_port_fields.items():
                     port = self.physical_ports[key]
-                    for quantity, record, field in (
-                        ("voltage", fields[0], fields[1]),
-                        ("current", fields[2], fields[3]),
-                    ):
+                    for quantity, record, field in (("voltage", *fields[:2]), ("current", *fields[2:])):
                         saved.append((port, quantity, getattr(port, quantity)))
-                        setattr(port, quantity, _Expression(
-                            self.value(record, field), self.record_types[id(record), field]
-                        ))
+                        setattr(port, quantity, self.field_expression(record, field))
                 return read()
             finally:
                 for record, field, value in reversed(saved):
@@ -3363,7 +3359,7 @@ class _ModelGenerator:
                     if (id(record), field) in persistent_fields:
                         continue
                     state = self.state_index.get((id(record), field))
-                    kind = _CPP_TYPES[self.record_types[id(record), field]]
+                    kind = self.field_type(record, field)
                     if state is not None:
                         initial = self.state_value((id(record), field))
                     elif (id(record), field) in self.zoh_fields:
@@ -3379,8 +3375,7 @@ class _ModelGenerator:
         _dst, _field, source, source_field, fanin = item
         if fanin is None:
             return self.value(source, source_field)
-        terms = [f"({_number(gain)} * {self.value(out, name)})" for out, name, gain in fanin]
-        return " + ".join(terms) if terms else "0.0"
+        return _sum(f"({_number(gain)} * {self.value(out, name)})" for out, name, gain in fanin)
 
     def _source_values(self, source: ACVoltageSource) -> tuple[str, str]:
         entry = next(((name, item) for name, item in self.system.sources.items()
@@ -3430,7 +3425,7 @@ class _ModelGenerator:
         generated = getattr(function, "_peslite_netlist_outputs", None)
         if generated is not None:
             circuit, fields = generated
-            return self.trace_netlist_outputs(owner, method, circuit, fields)
+            return self.trace_netlist_outputs(owner, circuit, fields)
         stage_hook = getattr(owner, "cpp_output_stage", None)
         if stage_hook is not None:
             rendered = stage_hook(self, method)
@@ -3439,13 +3434,18 @@ class _ModelGenerator:
         generator = self.continuous_units.get(id(owner))
         if generator is not None:
             return generator.output_lines()
-        label = self.subsystem_name.get(id(owner), type(owner).__name__)
-        try:
+        with self._lowering("output equation", owner):
             return self.trace_outputs(method, self._equation_attributes(owner))
+
+    @contextmanager
+    def _lowering(self, equation: str, sub: Any):
+        """Name the subsystem whose ordinary equation cannot be lowered."""
+        try:
+            yield
         except Exception as exc:
             raise TypeError(
-                f"C++ export: cannot lower the output equation of subsystem {label!r} "
-                f"({type(owner).__name__}): {exc}"
+                f"C++ export: cannot lower the {equation} of subsystem "
+                f"{self.subsystem_name.get(id(sub), type(sub).__name__)!r} ({type(sub).__name__}): {exc}"
             ) from exc
 
     def _equation_attributes(self, owner: Any) -> dict:
@@ -3479,8 +3479,7 @@ class _ModelGenerator:
         source = self.runtime.object(value)
         ramp = self.ramp_member_names(owner, value)
         if ramp is not None:
-            source = copy.copy(source)
-            source.ramp = lambda t: _Expression(f"{ramp[2]}({t.code})", "real", pure=True)
+            source = _view(source, ramp=lambda t: _Expression(f"{ramp[2]}({t.code})", "real", pure=True))
         return source
 
     def ramp_equation_members(self, owner: Any, source: Any,
@@ -3512,14 +3511,17 @@ class _ModelGenerator:
         coefficients = self._circuit_coefficients(circuit)
         ratio_samples = tuple(transformer.ratio().copy() for transformer in circuit.netlist._transformers)
         restored = []
+
+        def override(owner, name, value):
+            restored.append((owner, name, getattr(owner, name)))
+            setattr(owner, name, value)
+
         for element, attribute, value in coefficients:
-            restored.append((element, attribute, getattr(element, attribute)))
-            setattr(element, attribute, value)
+            override(element, attribute, value)
         if coefficients:
             original = circuit.netlist
             net = copy.copy(original)
-            restored.append((circuit, "netlist", original))
-            circuit.netlist = net
+            override(circuit, "netlist", net)
             net._compiled = lambda mode: self._equation_topology(circuit, mode)
             net.scalar_output_values = lambda t, y, topology=None: self._trace_dynamic_netlist(
                 circuit, t, y, topology=topology
@@ -3540,11 +3542,9 @@ class _ModelGenerator:
 
             for component in circuit.components:
                 for field in _record_fields(component):
-                    before = getattr(component, field)
-                    after = remap_netlist(before)
-                    if after is not before:
-                        restored.append((component, field, before))
-                        setattr(component, field, after)
+                    after = remap_netlist(getattr(component, field))
+                    if after is not getattr(component, field):
+                        override(component, field, after)
         circuit._cpp_coefficients = coefficients
         circuit._cpp_topologies = self._coefficient_topologies.setdefault(id(circuit), {})
         records = []
@@ -3554,8 +3554,7 @@ class _ModelGenerator:
                 if record is not None and id(record) in self.record_fields:
                     records.append(record)
             for name, value in self._equation_attributes(owner).items():
-                restored.append((owner, name, getattr(owner, name)))
-                setattr(owner, name, value)
+                override(owner, name, value)
         seen_ports = set()
         for port, _group, _voltage, _current in circuit.port_values:
             if id(port) in seen_ports:
@@ -3577,10 +3576,8 @@ class _ModelGenerator:
             seen.add(id(record))
             for field in _record_fields(record):
                 key = id(record), field
-                if key not in self.record_types:
-                    continue
-                restored.append((record, field, getattr(record, field)))
-                setattr(record, field, _Expression(self.value(record, field), self.record_types[key]))
+                if key in self.record_types:
+                    override(record, field, self.field_expression(record, field))
         bound = set()
         for component in (*circuit.components, circuit):
             for owner, attribute in self.equation_bindings.get(id(component), {}).values():
@@ -3589,23 +3586,19 @@ class _ModelGenerator:
                     continue
                 bound.add(key)
                 member, kind, _owner, _attribute = self.equation_members[key]
-                restored.append((owner, attribute, getattr(owner, attribute)))
-                setattr(owner, attribute, _Expression(member, kind))
+                override(owner, attribute, _Expression(member, kind))
+        # Transient evaluation caches start empty and are restored with every other override.
         net = circuit.netlist
-        transient = (circuit.derivatives, circuit.t, circuit._stored,
-                     net._last, net._mode, net._frozen_mode, net._frozen_topology, net._frozen_scalar,
-                     net._scalar_functions, net._scalar_topology, net._ratio_override)
-        circuit._stored = None
-        net._scalar_functions = type(net._scalar_functions)()
-        net._scalar_topology = None
-        net._mode = net._frozen_mode = net._frozen_topology = net._frozen_scalar = None
-        net._ratio_override = ratio_samples
+        restored += [(circuit, name, getattr(circuit, name)) for name in ("derivatives", "t")]
+        restored += [(net, "_last", net._last)]
+        override(circuit, "_stored", None)
+        for name in ("_mode", "_frozen_mode", "_frozen_topology", "_frozen_scalar", "_scalar_topology"):
+            override(net, name, None)
+        override(net, "_scalar_functions", type(net._scalar_functions)())
+        override(net, "_ratio_override", ratio_samples)
         try:
             yield
         finally:
-            (circuit.derivatives, circuit.t, circuit._stored,
-             net._last, net._mode, net._frozen_mode, net._frozen_topology, net._frozen_scalar,
-             net._scalar_functions, net._scalar_topology, net._ratio_override) = transient
             del circuit._cpp_coefficients
             del circuit._cpp_topologies
             for owner, name, value in reversed(restored):
@@ -4050,17 +4043,12 @@ class _ModelGenerator:
         post_owners = decomposition.structure.post_owners(net, len(states))
         if any(len(owners) > 1 for owners in post_owners):
             return None
-        physical_count = net.n_x + net.n_out
-        count = physical_count + 2 * len(net._diodes) + net.n_x + 1
         descriptor = self._runtime_network(
-            circuit, count=count, bits=len(flags), physical_count=physical_count,
-            groups=(width, clusters), moved=net.n_x,
+            circuit, bits=len(flags), groups=(width, clusters), moved=net.n_x,
             scales=(net.n_x, net.n_e, net.n_bd, net.n_out,
                     tuple(net.n_x + int(net._e_off[vertex])
                           for vertex in range(1, net.n_vertices))),
-            parameters=(*(f"x{index}" for index in range(net.n_x)),
-                        *(f"u{index}" for index in range(net.n_u)),
-                        *(f"du{index}" for index in range(net.n_u))),
+            **self._affine_layout(net),
         )
 
         if not descriptor["modes"]:
@@ -4119,13 +4107,7 @@ class _ModelGenerator:
                                 matrix[row] = affine[row] - base_affine[row]
                     register(key, case, number, matrix)
 
-        codes = (
-            " | ".join(
-                f"(static_cast<std::size_t>(!({flags[variable].code})) << {position})"
-                for position, variable in enumerate(cluster)
-            ) or "0"
-            for cluster in clusters
-        )
+        codes = (_bit_key(f"!({flags[variable].code})" for variable in cluster) for cluster in clusters)
         key = f"std::array<std::size_t, {len(clusters)}>{{{{{', '.join(codes)}}}}}"
         return self._runtime_network_result(
             net, descriptor, key, t, states, postprocess=postprocess
@@ -4142,18 +4124,10 @@ class _ModelGenerator:
         state_values = tuple(_Expression.of(states[int(index)]) for index in net.states)
         arguments = ", ".join(value.code for value in (*state_values, *inputs, *rates))
         method = descriptor["name"] if postprocess else descriptor["name"] + "_physical"
-        call = f"{method}({key}{', ' if arguments else ''}{arguments})"
         descriptor["physical_uses"] = descriptor.get("physical_uses", 0) + 1
         physical_count = descriptor["physical_count"]
-        value_count = descriptor["count"] if postprocess else physical_count
-        pool = _SCALAR_TERMS.get()
-        if pool is not None:
-            prefix, terms, _runtime, _results = pool
-            if call not in terms:
-                terms[call] = f"{prefix}{len(terms)}", True, f"array:{value_count}"
-            call = terms[call][0] + "()"
-        values = tuple(_Expression(f"{call}[{index}]", "real", pure=True)
-                       for index in range(value_count))
+        values = self._array_values(f"{method}({key}{', ' if arguments else ''}{arguments})",
+                                    descriptor["count"] if postprocess else physical_count)
         if not postprocess:
             return (net._place_scalar_derivatives(values[:net.n_x], len(states)),
                     values[net.n_x:physical_count])
@@ -4164,6 +4138,27 @@ class _ModelGenerator:
         impulses = values[impulses_start:impulses_start + len(net._diodes)]
         return (net._place_scalar_derivatives(values[:net.n_x], len(states)),
                 values[net.n_x:physical_count], margins, projected, impulses, values[-1])
+
+    @staticmethod
+    def _array_values(call: str, count: int) -> tuple[_Expression, ...]:
+        """Evaluate one generated array-valued call once per term pool and read its entries."""
+        pool = _SCALAR_TERMS.get()
+        if pool is not None:
+            prefix, terms, _runtime, _results = pool
+            if call not in terms:
+                terms[call] = f"{prefix}{len(terms)}", True, f"array:{count}"
+            call = terms[call][0] + "()"
+        return tuple(_Expression(f"{call}[{index}]", "real", pure=True) for index in range(count))
+
+    @staticmethod
+    def _affine_layout(net: Netlist) -> dict:
+        """Physical rows, post-processed values and arguments of an affine network function."""
+        physical_count = net.n_x + net.n_out
+        return dict(count=physical_count + 2 * len(net._diodes) + net.n_x + 1,
+                    physical_count=physical_count,
+                    parameters=(*(f"x{index}" for index in range(net.n_x)),
+                                *(f"u{index}" for index in range(net.n_u)),
+                                *(f"du{index}" for index in range(net.n_u))))
 
     @staticmethod
     def _symbolic_inputs(values: Sequence[Any]) -> tuple[Any, ...]:
@@ -4194,8 +4189,7 @@ class _ModelGenerator:
     ):
         """Select Python-compiled affine maps for the current exact network mode."""
         net = circuit.netlist
-        if (not net._diodes or circuit._cpp_coefficients
-                or any(transformer.constant is None for transformer in net._transformers)):
+        if not net._diodes or circuit._cpp_coefficients or _varying_ratios(net):
             return None
         selected = self._runtime_mode_decomposition(circuit)
         if selected is not None:
@@ -4243,14 +4237,7 @@ class _ModelGenerator:
 
         samples = (net._ratio_override if net._ratio_override is not None else
                    tuple(transformer.ratio() for transformer in net._transformers))
-        physical_count = net.n_x + net.n_out
-        count = physical_count + 2 * len(net._diodes) + net.n_x + 1
-        descriptor = self._runtime_network(
-            circuit, count=count, bits=len(mode_values), physical_count=physical_count,
-            parameters=(*(f"x{index}" for index in range(net.n_x)),
-                        *(f"u{index}" for index in range(net.n_u)),
-                        *(f"du{index}" for index in range(net.n_u))),
-        )
+        descriptor = self._runtime_network(circuit, bits=len(mode_values), **self._affine_layout(net))
 
         for mode_closed, mode_conducting, mode_gated in reachable:
             selected = (
@@ -4272,13 +4259,9 @@ class _ModelGenerator:
                 except (_Degenerate, ValueError, np.linalg.LinAlgError) as exc:
                     descriptor["modes"][encoded] = str(exc)
 
-        key = " | ".join(
-            f"(static_cast<std::size_t>({value.code}) << {index})"
-            for index, value in enumerate(mode_values)
-        ) or "0"
         return self._runtime_network_result(
-            net, descriptor, key, t, states, postprocess=postprocess
-        )
+            net, descriptor, _bit_key(value.code for value in mode_values), t, states,
+            postprocess=postprocess)
 
     def _runtime_network(self, circuit: Any, **layout: Any) -> dict:
         """The circuit's generated network function: its value count, mode bits, physical
@@ -4289,10 +4272,6 @@ class _ModelGenerator:
         if any(descriptor[key] != value for key, value in layout.items()):
             raise RuntimeError("C++ export: a circuit changed its generated netlist layout")
         return descriptor
-
-    def _trace_runtime_netlist(self, circuit: Any, t: Any, states: Sequence[Any]):
-        """Evaluate derivatives and outputs for the current exact network mode."""
-        return self._trace_runtime_values(circuit, t, states, postprocess=False)
 
     def _trace_dynamic_netlist(
         self, circuit: Any, t: Any, states: list[Any], *, topology=None, raw=False,
@@ -4313,13 +4292,9 @@ class _ModelGenerator:
         cached = self._dynamic_netlist_traces.get(cache_key)
         if cached is not None:
             return cached
-        topology, resolved = self._resolved_equation_topology(
-            circuit, topology, ratios
-        )
-        ratio_codes = tuple(
-            _Expression.of(entry).code
-            for ratio in resolved for entry in np.asarray(ratio, dtype=object).flat
-        )
+        topology, resolved = self._resolved_equation_topology(circuit, topology, ratios)
+        ratio_codes = tuple(_Expression.of(entry).code
+                            for ratio in resolved for entry in np.asarray(ratio, dtype=object).flat)
         factor_key = id(circuit), topology.mode.key, ratio_codes
         factored = self._dynamic_netlist_factors.get(factor_key)
         if factored is None:
@@ -4375,24 +4350,20 @@ class _ModelGenerator:
             derivative, output = solved
             result = tuple(derivative), tuple(output)
         else:
+            def program(vectors):
+                derivative, output = solve(vectors)
+                return _symbolic_source((*derivative, *output), language="cpp",
+                                        shared_name=lambda index: f"$n{index:06d}")
+
             normalized = _normalized_symbolic_inputs(tuple(zip(originals, vectors)))
             if normalized is None:
-                derivative, output = solve(vectors)
-                leaves = None
-                source = _symbolic_source(
-                    (*derivative, *output), language="cpp",
-                    shared_name=lambda index: f"$n{index:06d}",
-                )
+                leaves, source = None, program(vectors)
             else:
                 generic, shape, leaves = normalized
                 program_key = factor_key, shape
                 source = self._dynamic_netlist_programs.get(program_key)
                 if source is None:
-                    derivative, output = solve(generic)
-                    source = self._dynamic_netlist_programs[program_key] = _symbolic_source(
-                        (*derivative, *output), language="cpp",
-                        shared_name=lambda index: f"$n{index:06d}",
-                    )
+                    source = self._dynamic_netlist_programs[program_key] = program(generic)
             values = _generated_symbolic(source, leaves)
             count = len(topology.xd_index)
             result = net._place_scalar_derivatives(values[:count], len(states)), values[count:]
@@ -4455,7 +4426,7 @@ class _ModelGenerator:
                 continue
             variables.append(("conducting", index))
             # The reference mode is blocking; this flag is true while it remains selected.
-            flags.append(_Expression(f"!({effective.code})", "bool", pure=effective.pure))
+            flags.append(_not(effective))
             conducting.append(False)
 
         decomposition = _mode_decomposition(
@@ -4594,20 +4565,9 @@ class _ModelGenerator:
                 continue
             descriptor["modes"][encoded] = compiled
 
-        key = " | ".join(
-            f"(static_cast<std::size_t>(!({flag.code})) << {index})"
-            for index, flag in enumerate(flags)
-        ) or "0"
-        call = f"{descriptor['name']}({key}{', ' if arguments else ''}{', '.join(arguments)})"
-        pool = _SCALAR_TERMS.get()
-        if pool is not None:
-            prefix, shared, _runtime, _results = pool
-            if call not in shared:
-                shared[call] = f"{prefix}{len(shared)}", True, f"array:{count}"
-            call = shared[call][0] + "()"
-        values = tuple(
-            _Expression(f"{call}[{index}]", "real", pure=True) for index in range(count)
-        )
+        key = _bit_key(f"!({flag.code})" for flag in flags)
+        values = self._array_values(
+            f"{descriptor['name']}({key}{', ' if arguments else ''}{', '.join(arguments)})", count)
         return (
             net._place_scalar_derivatives(values[:net.n_x], len(states)),
             values[net.n_x:],
@@ -4617,7 +4577,7 @@ class _ModelGenerator:
         self, circuit: Any, t: Any, states: Sequence[Any], *, direct: bool,
     ) -> tuple[Sequence[Any], Sequence[Any]]:
         """Lower one selected circuit case through the common native strategy order."""
-        values = self._trace_runtime_netlist(circuit, t, states)
+        values = self._trace_runtime_values(circuit, t, states, postprocess=False)
         if values is None:
             values = self._trace_program_netlist(circuit, t, states)
         if values is None:
@@ -4700,7 +4660,7 @@ class _ModelGenerator:
                 top = net._compiled(mode)
                 net._frozen_mode, net._frozen_topology = top.mode, top
                 projected, loss, supply = net.projected_jump(
-                    _Expression("t", "real"), states
+                    _TIME, states
                 )
                 variants[opened] = (*projected, loss, supply)
         finally:
@@ -4745,7 +4705,7 @@ class _ModelGenerator:
                     for index in range(circuit.n_states)
                 ]
                 derivatives, _outputs = self._trace_circuit_equations(
-                    circuit, _Expression("t", "real"), states
+                    circuit, _TIME, states
                 )
                 return tuple(_Expression.of(value) for value in derivatives)
 
@@ -4763,7 +4723,7 @@ class _ModelGenerator:
         """Share one electrical evaluation across the roots of the current function scope."""
         def run():
             with self._netlist_symbols(circuit):
-                return self._trace_circuit_solve(circuit, _Expression("t", "real"))
+                return self._trace_circuit_solve(circuit, _TIME)
 
         results = _SCALAR_TERMS.get()[3]
         if id(circuit) not in results:
@@ -4776,15 +4736,10 @@ class _ModelGenerator:
 
         def run():
             with self._netlist_symbols(circuit):
-                self._trace_circuit_solve(circuit, _Expression("t", "real"))
+                self._trace_circuit_solve(circuit, _TIME)
                 return tuple(getattr(circuit.output, field) for field in fields)
 
-        with self._shared_terms() as (prefix, terms):
-            values = self._trace(run)
-        lines = [f"{self.value(circuit.output, field)} = {value.code};"
-                 for field, value in zip(fields, values)
-                 if value.code != self.value(circuit.output, field)]
-        return self._term_declarations(prefix, terms, lines)
+        return self._output_assignments(run, circuit.output, fields)
 
     def trace_circuit_component_power(
         self, circuit: Any, component: Any, *, supplied: bool
@@ -4802,11 +4757,13 @@ class _ModelGenerator:
                     sources = {id(element) for element, _offset in circuit.netlist._sources}
                     elements = tuple(element for element in elements if id(element) in sources)
                 details = _SCALAR_TERMS.get()[3].get(("mixture", id(circuit)))
+
+                def power_of(values):
+                    return (circuit.netlist.scalar_power(values, elements) if supplied else
+                            circuit.netlist.scalar_dissipated_power(values, elements, t=_TIME))
+
                 if details is None:
-                    power = (circuit.netlist.scalar_power(outputs, elements) if supplied else
-                             circuit.netlist.scalar_dissipated_power(
-                                 outputs, elements, t=_Expression("t", "real")
-                             ))
+                    power = power_of(outputs)
                 else:
                     power = _Expression("0.0", "real")
                     selectors = tuple(select for _cases, select in circuit._mixtures)
@@ -4814,11 +4771,7 @@ class _ModelGenerator:
                         for weight, cases, case_outputs in details:
                             for case, select in zip(cases, selectors):
                                 select(case)
-                            value = (circuit.netlist.scalar_power(case_outputs, elements)
-                                     if supplied else circuit.netlist.scalar_dissipated_power(
-                                         case_outputs, elements, t=_Expression("t", "real")
-                                     ))
-                            power = power + weight * value
+                            power = power + weight * power_of(case_outputs)
                     finally:
                         for select in selectors:
                             select(None)
@@ -4826,12 +4779,12 @@ class _ModelGenerator:
 
         return self._trace(run).code
 
-    def trace_netlist_outputs(self, owner: Any, method: Any, circuit: Any,
+    def trace_netlist_outputs(self, owner: Any, circuit: Any,
                               fields: tuple[str, ...]) -> list[str]:
         """Trace one dependency stage generated from a component's local netlist."""
         def run():
             with self._netlist_symbols(circuit):
-                self._trace_circuit_solve(circuit, _Expression("t", "real"))
+                self._trace_circuit_solve(circuit, _TIME)
                 for field in fields:
                     setattr(
                         owner.output,
@@ -4840,12 +4793,7 @@ class _ModelGenerator:
                     )
                 return tuple(getattr(owner.output, field) for field in fields)
 
-        with self._shared_terms() as (prefix, terms):
-            values = self._trace(run)
-        lines = [f"{self.value(owner.output, field)} = {value.code};"
-                 for field, value in zip(fields, values)
-                 if value.code != self.value(owner.output, field)]
-        return self._term_declarations(prefix, terms, lines)
+        return self._output_assignments(run, owner.output, fields)
 
     def trace_netlist_rhs(self, circuit: Any, entries: tuple[tuple[int, bool], ...]) -> list[str]:
         """Trace state derivatives generated from the same component or circuit netlist."""
@@ -4939,43 +4887,34 @@ class _ModelGenerator:
         """Trace the minimum diode guard from the circuit's own netlist primitives."""
         diodes = circuit.commutating_diodes
 
+        def mirror_changed(net, conducting):
+            changed = _Expression("false", "bool", pure=True)
+            if circuit._hooks:
+                changed = _not(_Expression.of(circuit._mirrored_valid))
+                for index in circuit._watched:
+                    changed |= _Expression.of(conducting[index] != net._diodes[index].mirrored)
+            return changed
+
         def runtime_value():
             with self._netlist_symbols(circuit):
                 net = circuit.netlist
                 circuit.receive()
-                states = circuit._states()
-                values = self._trace_runtime_values(
-                    circuit, _Expression("t", "real"), states
-                )
+                values = self._trace_runtime_values(circuit, _TIME, circuit._states())
                 if values is None:
                     return None
-                (_derivatives, _outputs, raw_margins, _projected,
-                 _impulses, projection_changed) = values
+                raw_margins, projection_changed = values[2], values[5]
                 gates, effective = self._gated_conduction(net)
                 margins = _while_gated(gates, raw_margins, math.inf)
                 margin = math.inf
                 for diode in diodes:
-                    index = net._diodes.index(diode)
-                    margin = np.minimum(margin, margins[index] - diode.residual)
-                changed = _Expression("false", "bool", pure=True)
-                if circuit._hooks:
-                    valid = _Expression.of(circuit._mirrored_valid)
-                    changed = _Expression(f"!({valid.code})", "bool", pure=valid.pure)
-                    for index in circuit._watched:
-                        changed |= effective[index] != net._diodes[index].mirrored
-                elif net._switches or net._gates or any(
-                        transformer.constant is None for transformer in net._transformers):
+                    margin = np.minimum(margin, margins[net._diodes.index(diode)] - diode.residual)
+                changed = mirror_changed(net, effective)
+                if not circuit._hooks and _externally_switched(net):
                     changed |= projection_changed != 0.0
                 return np.where(changed, -math.inf, margin)
 
-        with self._shared_terms() as (runtime_prefix, runtime_terms):
-            runtime_margin = self._trace(runtime_value)
-        if runtime_margin is not None:
-            runtime_lines = self._term_declarations(
-                runtime_prefix, runtime_terms, [f"return {runtime_margin.code};"]
-            )
-            runtime_code = (runtime_margin.code if len(runtime_lines) == 1 else
-                            f"([&]() {{ {' '.join(runtime_lines)} }}())")
+        runtime_code = self._scalar_code(runtime_value)
+        if runtime_code is not None:
             return self.solver_expression(runtime_code)
 
         def run():
@@ -4983,43 +4922,23 @@ class _ModelGenerator:
                 net = circuit.netlist
                 circuit.receive()
                 states = circuit._states()
-                t = _Expression("t", "real")
                 previous = tuple(diode.conducting for diode in net._diodes)
                 topology = net.topology()
                 mode_changed = _Expression("false", "bool", pure=True)
                 for before, diode in zip(previous, net._diodes):
                     mode_changed |= _Expression.of(before != diode.conducting)
-                outputs = net.scalar_output_values(t, states, topology=topology)
+                outputs = net.scalar_output_values(_TIME, states, topology=topology)
                 margins = net._diode_margins(topology, outputs)
                 margin = math.inf
                 for index, diode in enumerate(diodes):
                     margin = np.minimum(margin, margins[index] - diode.residual)
-                mirror_changed = _Expression("false", "bool", pure=True)
-                if circuit._hooks:
-                    valid = _Expression.of(circuit._mirrored_valid)
-                    mirror_changed = _Expression(
-                        f"!({valid.code})", "bool", pure=valid.pure
-                    )
-                    for index in circuit._watched:
-                        mirror_changed |= _Expression.of(
-                            topology.mode.conducting[index] != net._diodes[index].mirrored
-                        )
-                externally_switched = bool(
-                    net._switches or net._gates
-                    or any(transformer.constant is None for transformer in net._transformers)
-                )
-                inconsistent = (
-                    net.projection_inconsistent(t, states)
-                    if externally_switched and not circuit._hooks else False
-                )
-                changed = mode_changed | mirror_changed | _Expression.of(inconsistent)
+                changed = mirror_changed(net, topology.mode.conducting)
+                inconsistent = (net.projection_inconsistent(_TIME, states)
+                                if _externally_switched(net) and not circuit._hooks else False)
+                changed = mode_changed | changed | _Expression.of(inconsistent)
                 return np.where(changed, -math.inf, margin)
 
-        with self._shared_terms() as (prefix, terms):
-            value = self._trace(run)
-        lines = self._term_declarations(prefix, terms, [f"return {value.code};"])
-        code = value.code if len(lines) == 1 else f"([&]() {{ {' '.join(lines)} }}())"
-        return self.solver_expression(code)
+        return self.solver_expression(self._scalar_code(run))
 
     def trace_circuit_commutation(self, circuit: Any, *, audit: str = "true") -> list[str]:
         """Emit one topology-independent diode-pattern transition from netlist equations."""
@@ -5036,9 +4955,7 @@ class _ModelGenerator:
                 net = circuit.netlist
                 for diode, name in zip(net._diodes, previous):
                     diode.conducting = _Expression(name, "bool")
-                runtime = self._trace_runtime_values(
-                    circuit, _Expression("t", "real"), states
-                )
+                runtime = self._trace_runtime_values(circuit, _TIME, states)
                 if runtime is not None:
                     (_derivatives, outputs, raw_margins, local_projected,
                      raw_impulses, _projection_changed) = runtime
@@ -5051,31 +4968,21 @@ class _ModelGenerator:
                     scales = _while_gated(gates, tuple(
                         np.where(value, current_scale, voltage_scale) for value in effective
                     ), 0.0)
-                    impulses = _while_gated(
-                        gates, tuple(value != 0.0 for value in raw_impulses), False
-                    )
+                    impulses = _while_gated(gates, tuple(value != 0.0 for value in raw_impulses), False)
                     tolerances = tuple(_MARGIN_RTOL * value for value in scales)
-                    delta = tuple(value - previous
-                                  for value, previous in zip(projected, states))
-                    jump_loss = net._scalar_energy(delta)
-                    jump_supply = (
-                        net._scalar_energy(projected) - net._scalar_energy(states)
-                        + jump_loss
-                    )
+                    jump_loss = net._scalar_energy(tuple(value - previous
+                                                         for value, previous in zip(projected, states)))
+                    jump_supply = net._scalar_energy(projected) - net._scalar_energy(states) + jump_loss
                 else:
                     switched = self._switched_jump(circuit, states)
                     if switched is None:
-                        impulses = net.impulse_flags(_Expression("t", "real"), states)
-                        projected, jump_loss, jump_supply = net.projected_jump(
-                            _Expression("t", "real"), states
-                        )
+                        impulses = net.impulse_flags(_TIME, states)
+                        projected, jump_loss, jump_supply = net.projected_jump(_TIME, states)
                     else:
                         impulses = ()
                         projected, jump_loss, jump_supply = switched
                     projected = list(projected)
-                    margins, tolerances, scales = net.scalar_margins(
-                        _Expression("t", "real"), projected
-                    )
+                    margins, tolerances, scales = net.scalar_margins(_TIME, projected)
                     _gates, effective = self._gated_conduction(net)
                 conducting = tuple(diode.conducting for diode in net._diodes)
                 if circuit._transforms:
@@ -5089,62 +4996,44 @@ class _ModelGenerator:
         with self._shared_terms() as (prefix, terms):
             (projected, margins, tolerances, scales, impulses,
              effective, conducting, jump_loss, jump_supply) = self._trace(run)
-        snapshots = [f"const bool {name} = {self.equation_members[id(diode), 'conducting'][0]};"
+        def member(owner: Any, attribute: str) -> str:
+            return self.equation_members[id(owner), attribute][0]
+
+        snapshots = [f"const bool {name} = {member(diode, 'conducting')};"
                      for diode, name in zip(net._diodes, previous)]
-        settlements = [f"{self.equation_members[id(diode), 'conducting'][0]} = {value.code};"
+        settlements = [f"{member(diode, 'conducting')} = {value.code};"
                        for diode, value in zip(net._diodes, conducting)]
         state_assignments = []
         for component, name, complex_value, index in circuit.layout:
-            target, _declared_complex = self.state_index[id(component.state), name]
-            if complex_value:
-                state_assignments.extend(((f"y[{target}]", projected[index]),
-                                          (f"y[{target + 1}]", projected[index + 1])))
-            else:
-                state_assignments.append((f"y[{target}]", projected[index]))
+            target = self.state_index[id(component.state), name][0]
+            state_assignments += [(f"y[{target + part}]", projected[index + part])
+                                  for part in range(1 + complex_value)]
         state_assignments = [(target, value) for target, value in state_assignments
                              if target != value.code]
         projected_lines = _assign_values(f"commutation_{tag}_state", state_assignments)
         before_lines, hook_lines = self.trace_circuit_hooks(circuit, tag)
-        jump_lines = [
-            f"{self.equation_members[id(circuit), 'impulsive_dissipated_energy'][0]} += "
-            f"{jump_loss.code};",
-            f"{self.equation_members[id(circuit), 'impulsive_supplied_energy'][0]} += "
-            f"{jump_supply.code};",
-        ]
+        jump_lines = [f"{member(circuit, f'impulsive_{kind}_energy')} += {value.code};"
+                      for kind, value in (("dissipated", jump_loss), ("supplied", jump_supply))]
         bad = [f"commutation_{tag}_bad_{index}" for index in range(len(diodes))]
         any_impulse = " || ".join(impulses[index].code for index in indices) or "false"
         declarations = [
             f"const bool {name} = (commutation_attempt == 0) ? "
-            f"(({impulse.code}) || (!({any_impulse}) && "
-            f"({margin.code}) - ({self.equation_members[id(diode), 'residual'][0]}) < 0.0)) : "
-            f"(({impulse.code}) || (!({any_impulse}) && "
-            f"({margin.code}) < -({tolerance.code})));"
+            f"(({impulses[index].code}) || (!({any_impulse}) && "
+            f"({margins[index].code}) - ({member(diode, 'residual')}) < 0.0)) : "
+            f"(({impulses[index].code}) || (!({any_impulse}) && "
+            f"({margins[index].code}) < -({tolerances[index].code})));"
             for name, diode, index in zip(bad, diodes, indices)
-            for margin, tolerance, impulse in (
-                (margins[index], tolerances[index], impulses[index]),
-            )
         ]
         invalid = " || ".join(bad) or "false"
-        residuals = [
-            f"{self.equation_members[id(diode), 'residual'][0]} = "
-            f"std::min({margin.code}, 0.0) - {_number(_FLOAT_RTOL)} * ({scale.code});"
-            for diode, index in zip(diodes, indices)
-            for margin, scale in ((margins[index], scales[index]),)
-        ]
-        flips = [
-            f"if ({name}) {self.equation_members[id(diode), 'conducting'][0]} = "
-            f"!{self.equation_members[id(diode), 'conducting'][0]};"
-            for name, diode in zip(bad, diodes)
-        ]
-        mirrors = [
-            f"{self.equation_members[id(net._diodes[index]), 'mirrored'][0]} = "
-            f"{effective[index].code};"
-            for index in circuit._watched
-        ]
+        residuals = [f"{member(diode, 'residual')} = std::min({margins[index].code}, 0.0) - "
+                     f"{_number(_FLOAT_RTOL)} * ({scales[index].code});"
+                     for diode, index in zip(diodes, indices)]
+        flips = [f"if ({name}) {member(diode, 'conducting')} = !{member(diode, 'conducting')};"
+                 for name, diode in zip(bad, diodes)]
+        mirrors = [f"{member(net._diodes[index], 'mirrored')} = {effective[index].code};"
+                   for index in circuit._watched]
         if circuit._hooks:
-            mirrors.append(
-                f"{self.equation_members[id(circuit), '_mirrored_valid'][0]} = true;"
-            )
+            mirrors.append(f"{member(circuit, '_mirrored_valid')} = true;")
         inner = self._term_declarations(prefix, terms, [
             *declarations,
             *settlements,
@@ -5178,7 +5067,7 @@ class _ModelGenerator:
                    direct_guards: dict[int, str] | None = None) -> list[str]:
         kind, item = operation
         if kind == "output":
-            return [indent + line for line in self._output(item)]
+            return _indent(self._output(item), indent)
         if kind == "copy":
             return [indent + f"{self.value(item[0], item[1])} = {self._copy_expression(item)};"]
         if kind == "algebraic":
@@ -5189,7 +5078,7 @@ class _ModelGenerator:
                    direct_guards: dict[int, str] | None = None) -> list[str]:
         straight = self._algebraic_plan(loop)
         if straight is not None:
-            return [indent + line for line in straight]
+            return _indent(straight, indent)
         if self.runtime.tracked:
             coefficients = {}
             token = _ZERO_COEFFICIENTS.set(coefficients)
@@ -5203,11 +5092,9 @@ class _ModelGenerator:
                     _Expression(condition, "bool"), True, self.runtime)).code
                 if direct_guards is not None:
                     direct_guards[id(loop)] = guard
-                    return [indent + line for line in straight]
-                return [indent + f"if ({guard}) {{",
-                        *[indent + "    " + line for line in straight],
-                        indent + "} else {", *self._algebraic_solve(loop, indent + "    "),
-                        indent + "}"]
+                    return _indent(straight, indent)
+                return [*_block(f"if ({guard})", straight, indent)[:-1],
+                        indent + "} else {", *self._algebraic_solve(loop, indent + "    "), indent + "}"]
         return self._algebraic_solve(loop, indent)
 
     def _algebraic_solve(self, loop: Any, indent: str) -> list[str]:
@@ -5227,25 +5114,16 @@ class _ModelGenerator:
                       f"{_number(loop.rtol)}, {_number(loop.atol)}, "
                       f"{_number(loop.step_limit)}, {label});"]
             return lines
-        lines = [indent + "{", indent + "bool algebraic_converged = false;",
-                 indent + f"for (int algebraic_sweep = 0; algebraic_sweep < {loop.max_sweeps}; ++algebraic_sweep) {{"]
-        for tear in loop.tears:
-            lines.append(indent + "    " + f"{self.value(tear[0], tear[1])} = {self._copy_expression(tear)};")
+        body = [f"{self.value(tear[0], tear[1])} = {self._copy_expression(tear)};" for tear in loop.tears]
         for operation in loop.operations:
-            lines.extend(self._operation(operation, indent + "    "))
+            body.extend(self._operation(operation))
         checks = []
-        for index, tear in enumerate(loop.tears):
-            current = self.value(tear[0], tear[1])
-            target = self._copy_expression(tear)
-            delta = f"std::abs({current} - ({target}))"
-            scale = f"std::max({{1.0, std::abs({current}), std::abs({target})}})"
-            checks.append(f"({delta} <= {_number(loop.atol)} + {_number(loop.rtol)} * {scale})")
-        lines += [indent + "    if (" + " && ".join(checks or ["true"])
-                  + ") { algebraic_converged = true; break; }",
-                  indent + "}",
-                  indent + f"if (!algebraic_converged) throw std::runtime_error({label});",
-                  indent + "}"]
-        return lines
+        for tear in loop.tears:
+            current, target = self.value(tear[0], tear[1]), self._copy_expression(tear)
+            checks.append(f"(std::abs({current} - ({target})) <= {_number(loop.atol)} + "
+                          f"{_number(loop.rtol)} * std::max({{1.0, std::abs({current}), "
+                          f"std::abs({target})}}))")
+        return _indent(_fixed_point("algebraic", loop.max_sweeps, body, checks, label), indent)
 
     def _algebraic_plan(self, loop: Any) -> tuple[str, ...] | None:
         """Remove only feedback dependencies eliminated by parameter specialization.
@@ -5304,15 +5182,11 @@ class _ModelGenerator:
         )
         if graph.residual:
             if conditional_by_target:
-                self._parameter_dependencies(
-                    loop, assignments, conditional_by_target, names, graph
-                )
+                self._parameter_dependencies(loop, conditional_by_target, names, graph)
             return None
         return tuple(assignments[names[position]][0] for position in graph.order)
 
-    def _parameter_dependencies(
-        self, loop, assignments, conditional_by_target, names, graph
-    ):
+    def _parameter_dependencies(self, loop, conditional_by_target, names, graph):
         """Associate conditional edges with parameters, only inside actual scalar SCCs."""
         expressions = {coefficient for _rhs, conditional in conditional_by_target.values()
                        for contributions in conditional.values()
@@ -5383,14 +5257,8 @@ class _ModelGenerator:
                 and hasattr(sub, "state_names")):
             label = self.subsystem_name.get(id(sub), "controller")
             raise TypeError(f"C++ export: continuous controller {label!r} is not yet lowered")
-        label = self.subsystem_name.get(id(sub), type(sub).__name__)
-        try:
+        with self._lowering("state equation", sub):
             return self.trace_rhs(sub, method, self._equation_attributes(sub))
-        except Exception as exc:
-            raise TypeError(
-                f"C++ export: cannot lower the state equation of subsystem {label!r} "
-                f"({type(sub).__name__}): {exc}"
-            ) from exc
 
     def body(self, derivatives: bool = True, *,
              direct_guards: dict[int, str] | None = None, all_outputs: bool = False,
@@ -5432,39 +5300,40 @@ class _ModelGenerator:
 
     def runtime_network_methods(self) -> list[str]:
         """Render one data-driven evaluator shared by every compiled structural mode."""
-        def initializer(values: Sequence[Any], render=str, width: int = 16) -> str:
+        def table(kind: str, name: str, values: Sequence[Any], render=str, width: int = 16) -> list[str]:
             rendered = [render(value) for value in values]
-            return ",\n        ".join(
-                ", ".join(rendered[start:start + width])
-                for start in range(0, len(rendered), width)
-            )
+            rows = (", ".join(rendered[start:start + width]) for start in range(0, len(rendered), width))
+            return [f"    static constexpr std::array<{kind}, {len(values)}> {name}{{{{",
+                    "        " + ",\n        ".join(rows), "    }};"]
 
-        operations = {
-            "constant": 0, "input": 1, "neg": 2, "abs": 3,
-            "+": 4, "-": 5, "*": 6, "/": 7, "max": 8, "min": 9,
-            "<": 10, "<=": 11, ">": 12, ">=": 13, "==": 14, "!=": 15,
-            "and": 16, "or": 17, "select": 18,
-        }
+        operations = {operation: code for code, operation in enumerate(_NETWORK_OPERATIONS)}
         methods = []
         for descriptor in self._runtime_networks.values():
+            name, physical_count = descriptor["name"], descriptor["physical_count"]
             argument_names = list(descriptor["parameters"])
-            arguments = [f"double {name}" for name in argument_names]
+            count = len(argument_names)
             mode_keys = tuple(sorted(descriptor["modes"]))
-            mode_count = len(mode_keys)
             groups = descriptor.get("groups")
             grouped = groups is not None
             selector = (f"const std::array<std::size_t, {len(groups[1])}>& mode"
                         if grouped else "std::size_t mode")
+            signature = selector + "".join(f", double {argument}" for argument in argument_names)
             if grouped:
                 width, clusters = groups
-                slot_expressions = [f"{descriptor['name']}_slot(0)"] + [
-                    f"{descriptor['name']}_slot(({number + 1}ull << {width}) | mode[{number}])"
+                slot_expressions = [f"{name}_slot(0)"] + [
+                    f"{name}_slot(({number + 1}ull << {width}) | mode[{number}])"
                     for number in range(len(clusters))
                 ]
+                slot = (f"    const std::array<std::size_t, {len(slot_expressions)}> slots{{{{"
+                        f"{', '.join(slot_expressions)}}}}};")
             else:
-                slot_expressions = [f"{descriptor['name']}_slot(mode)"]
-            slots = (f"    const std::array<std::size_t, {len(slot_expressions)}> slots{{{{"
-                     f"{', '.join(slot_expressions)}}}}};")
+                slot = f"    const std::size_t slot = {name}_slot(mode);"
+
+            def per_slot(lines: list[str]) -> list[str]:
+                return (["    for (const std::size_t slot : slots) {", *_indent(lines, " " * 8), "    }"]
+                        if grouped else _indent(lines))
+
+            inputs = f"    const std::array<double, {count}> inputs{{{{{', '.join(argument_names)}}}}};"
             physical_offsets, positions, physical_values = [0], [], []
             program_offsets, opcodes, first, second, third = [0], [], [], [], []
             roots, errors = [], []
@@ -5478,7 +5347,7 @@ class _ModelGenerator:
                     coefficient_values.append(numeric)
                 return coefficient_indices[numeric]
 
-            post_count = descriptor["count"] - descriptor["physical_count"]
+            post_count = descriptor["count"] - physical_count
             moved = descriptor.get("moved")
             internal_count = post_count if moved is None else post_count - 1 + moved
             maximum_program = 0
@@ -5491,76 +5360,49 @@ class _ModelGenerator:
                 if usable:
                     matrix, program, mode_roots = compiled
                     row, column = np.nonzero(matrix)
-                    positions.extend(
-                        int(r) * len(argument_names) + int(c)
-                        for r, c in zip(row, column)
-                    )
-                    physical_values.extend(
-                        coefficient(matrix[r, c]) for r, c in zip(row, column)
-                    )
+                    positions.extend(int(r) * count + int(c) for r, c in zip(row, column))
+                    physical_values.extend(coefficient(matrix[r, c]) for r, c in zip(row, column))
                     for instruction in program:
                         operation, *operands = instruction
                         opcodes.append(operations[operation])
                         if operation == "constant":
                             operands = [coefficient(operands[0])]
-                        first.append(int(operands[0]) if operands else 0)
-                        second.append(int(operands[1]) if len(operands) > 1 else 0)
-                        third.append(int(operands[2]) if len(operands) > 2 else 0)
+                        operands = [*map(int, operands), 0, 0, 0]
+                        first.append(operands[0])
+                        second.append(operands[1])
+                        third.append(operands[2])
                     roots.extend(None if root is None else int(root) for root in mode_roots)
                     maximum_program = max(maximum_program, len(program))
                 else:
                     roots.extend([None] * internal_count)
                 physical_offsets.append(len(positions))
                 program_offsets.append(len(opcodes))
-            entry_count, instruction_count = len(positions), len(opcodes)
             unused = max(1, maximum_program)
             roots = [unused if root is None else root for root in roots]
-            error_values = ",\n        ".join(_cpp_string(value) for value in errors)
-            coefficients_method = "\n".join([
-                f"double {descriptor['name']}_coefficient(std::size_t index) {{",
-                f"    static constexpr std::array<double, {len(coefficient_values)}> values{{{{",
-                f"        {initializer(coefficient_values, _number, 8)}",
-                "    }};",
+            methods.append("\n".join([
+                f"double {name}_coefficient(std::size_t index) {{",
+                *table("double", "values", coefficient_values, _number, 8),
                 "    return values[index];",
                 "}",
-            ])
-            methods.append(coefficients_method)
+            ]))
             methods.append("\n".join([
-                f"std::size_t {descriptor['name']}_slot(std::size_t mode) {{",
-                f"    static constexpr std::array<std::size_t, {mode_count}> modes{{{{",
-                f"        {initializer(mode_keys)}",
-                "    }};",
+                f"std::size_t {name}_slot(std::size_t mode) {{",
+                *table("std::size_t", "modes", mode_keys),
                 "    const auto found = std::lower_bound(modes.begin(), modes.end(), mode);",
                 "    if (found == modes.end() || *found != mode)",
                 "        throw std::runtime_error(\"unregistered netlist structural mode\");",
                 "    return static_cast<std::size_t>(found - modes.begin());",
                 "}",
             ]))
-            column_count = max(1, len(argument_names))
-            accumulate = [
-                "for (std::size_t index = physical_offsets[slot]; "
-                "index < physical_offsets[slot + 1]; ++index) {",
-                f"    const std::size_t row = positions[index] / {column_count};",
-                f"    const std::size_t column = positions[index] % {column_count};",
-                f"    result[row] += {descriptor['name']}_coefficient(coefficients[index])",
-                "        * inputs[column];",
-                "}",
-            ]
-            physical_accumulation = (
-                [f"    {line}" for line in accumulate]
-                if not grouped else
-                ["    for (const std::size_t slot : slots) {",
-                 *(f"        {line}" for line in accumulate),
-                 "    }"]
-            )
+            column_count = max(1, count)
             cached = descriptor.get("physical_uses", 0) > 1
             cache_type = (f"std::array<std::size_t, {len(groups[1])}>"
                           if grouped else "std::size_t")
             cache_lines = ([
                 "    static thread_local bool cache_valid = false;",
                 f"    static thread_local {cache_type} cached_mode{{}};",
-                f"    static thread_local std::array<double, {len(argument_names)}> cached_inputs{{}};",
-                f"    static thread_local std::array<double, {descriptor['physical_count']}> cached_result{{}};",
+                f"    static thread_local std::array<double, {count}> cached_inputs{{}};",
+                f"    static thread_local std::array<double, {physical_count}> cached_result{{}};",
                 "    bool same_inputs = true;",
                 "    for (std::size_t index = 0; index < inputs.size(); ++index)",
                 "        same_inputs = same_inputs && std::memcmp(&inputs[index], &cached_inputs[index],",
@@ -5574,42 +5416,36 @@ class _ModelGenerator:
                 "    cached_result = result;",
             ] if cached else [])
             methods.append("\n".join([
-                f"std::array<double, {descriptor['physical_count']}> "
-                f"{descriptor['name']}_physical({selector}"
-                f"{', ' if arguments else ''}{', '.join(arguments)}) {{",
-                f"    static constexpr std::array<std::size_t, {len(physical_offsets)}> physical_offsets{{{{",
-                f"        {initializer(physical_offsets)}",
-                "    }};",
-                f"    static constexpr std::array<std::size_t, {entry_count}> positions{{{{",
-                f"        {initializer(positions)}",
-                "    }};",
-                f"    static constexpr std::array<std::size_t, {entry_count}> coefficients{{{{",
-                f"        {initializer(physical_values)}",
-                "    }};",
-                f"    const std::array<double, {len(argument_names)}> inputs{{{{"
-                f"{', '.join(argument_names)}}}}};",
+                f"std::array<double, {physical_count}> {name}_physical({signature}) {{",
+                *table("std::size_t", "physical_offsets", physical_offsets),
+                *table("std::size_t", "positions", positions),
+                *table("std::size_t", "coefficients", physical_values),
+                inputs,
                 *cache_lines,
-                slots if grouped else f"    const std::size_t slot = {slot_expressions[0]};",
-                f"    std::array<double, {descriptor['physical_count']}> result{{}};",
-                *physical_accumulation,
+                slot,
+                f"    std::array<double, {physical_count}> result{{}};",
+                *per_slot([
+                    "for (std::size_t index = physical_offsets[slot]; "
+                    "index < physical_offsets[slot + 1]; ++index) {",
+                    f"    const std::size_t row = positions[index] / {column_count};",
+                    f"    const std::size_t column = positions[index] % {column_count};",
+                    f"    result[row] += {name}_coefficient(coefficients[index])",
+                    "        * inputs[column];",
+                    "}",
+                ]),
                 *cache_store,
                 "    return result;",
                 "}",
             ]))
 
-            argument_end = len(argument_names) + descriptor["physical_count"]
+            argument_end = count + physical_count
+            read_input = [f"    case 1: values[index] = a < {count} ? inputs[a]"]
+            scale_lines = []
             if descriptor.get("scales") is None:
-                read_input = [
-                    f"        case 1: values[index] = a < {len(argument_names)} ? inputs[a]",
-                    f"            : physical[a - {len(argument_names)}]; break;",
-                ]
-                scale_lines = []
+                read_input.append(f"        : physical[a - {count}]; break;")
             else:
-                read_input = [
-                    f"        case 1: values[index] = a < {len(argument_names)} ? inputs[a]",
-                    f"            : a < {argument_end} ? physical[a - {len(argument_names)}]",
-                    f"            : scales[a - {argument_end}]; break;",
-                ]
+                read_input += [f"        : a < {argument_end} ? physical[a - {count}]",
+                               f"        : scales[a - {argument_end}]; break;"]
                 first_state, nodes, branches, outputs, potentials = descriptor["scales"]
                 scale_lines = [
                     "    double voltage_scale = 0.0, current_scale = 0.0, potential_scale = 0.0;",
@@ -5631,73 +5467,40 @@ class _ModelGenerator:
                 "    const std::size_t index = absolute - begin;",
                 "    const auto a = first[absolute], b = second[absolute], c = third[absolute];",
                 "    switch (operations[absolute]) {",
-                f"    case 0: values[index] = {descriptor['name']}_coefficient(a); break;",
-                *(line[4:] for line in read_input),
-                "    case 2: values[index] = -values[a]; break;",
-                "    case 3: values[index] = std::abs(values[a]); break;",
-                "    case 4: values[index] = values[a] + values[b]; break;",
-                "    case 5: values[index] = values[a] - values[b]; break;",
-                "    case 6: values[index] = values[a] * values[b]; break;",
-                "    case 7: values[index] = values[a] / values[b]; break;",
-                "    case 8: values[index] = std::max(values[a], values[b]); break;",
-                "    case 9: values[index] = std::min(values[a], values[b]); break;",
-                "    case 10: values[index] = values[a] < values[b]; break;",
-                "    case 11: values[index] = values[a] <= values[b]; break;",
-                "    case 12: values[index] = values[a] > values[b]; break;",
-                "    case 13: values[index] = values[a] >= values[b]; break;",
-                "    case 14: values[index] = values[a] == values[b]; break;",
-                "    case 15: values[index] = values[a] != values[b]; break;",
-                "    case 16: values[index] = values[a] != 0.0 && values[b] != 0.0; break;",
-                "    case 17: values[index] = values[a] != 0.0 || values[b] != 0.0; break;",
-                "    case 18: values[index] = values[a] != 0.0 ? values[b] : values[c]; break;",
+                f"    case 0: values[index] = {name}_coefficient(a); break;",
+                *read_input,
+                *(f"    case {code}: values[index] = {expression}; break;"
+                  for code, expression in enumerate(_NETWORK_OPERATIONS.values()) if expression),
                 "    default: throw std::runtime_error(\"invalid netlist instruction\");",
                 "    }",
                 "}",
             ]
             kept = post_count if moved is None else post_count - 1
-            common = [
-                slots if grouped else f"    const std::size_t slot = {slot_expressions[0]};",
+            source = "post[index]" if grouped else f"values[roots[slot * {internal_count} + index]]"
+            evaluation = [
+                slot,
                 *(["    for (const std::size_t slot : slots)",
                    "        if (*errors[slot]) throw std::runtime_error(errors[slot]);"]
                   if grouped else
                   ["    if (*errors[slot]) throw std::runtime_error(errors[slot]);"]),
-                f"    const std::array<double, {len(argument_names)}> inputs{{{{"
-                f"{', '.join(argument_names)}}}}};",
-                f"    const auto physical = {descriptor['name']}_physical(mode"
-                f"{', ' if argument_names else ''}{', '.join(argument_names)});",
+                inputs,
+                f"    const auto physical = {name}_physical("
+                + "".join(["mode", *(", " + argument for argument in argument_names)]) + ");",
                 *scale_lines,
                 f"    std::array<double, {unused}> values{{}};",
+                *([f"    std::array<double, {max(1, internal_count)}> post{{}};"] if grouped else []),
+                *per_slot(interpret + ([
+                    f"for (std::size_t index = 0; index < {internal_count}; ++index) {{",
+                    f"    const std::size_t root = roots[slot * {internal_count} + index];",
+                    f"    if (root < {unused}) post[index] = values[root];",
+                    "}",
+                ] if grouped else [])),
+                f"    std::array<double, {descriptor['count']}> result{{}};",
+                "    std::copy(physical.begin(), physical.end(), result.begin());",
+                f"    for (std::size_t index = 0; index < {kept}; ++index)",
+                f"        result[{physical_count} + index] = {source};",
             ]
-            if grouped:
-                evaluation = [
-                    *common,
-                    f"    std::array<double, {max(1, internal_count)}> post{{}};",
-                    "    for (const std::size_t slot : slots) {",
-                    *(f"        {line}" for line in interpret),
-                    f"        for (std::size_t index = 0; index < {internal_count}; ++index) {{",
-                    f"            const std::size_t root = roots[slot * {internal_count} + index];",
-                    f"            if (root < {unused}) post[index] = values[root];",
-                    "        }",
-                    "    }",
-                    f"    std::array<double, {descriptor['count']}> result{{}};",
-                    "    std::copy(physical.begin(), physical.end(), result.begin());",
-                    f"    for (std::size_t index = 0; index < {kept}; ++index)",
-                    f"        result[{descriptor['physical_count']} + index] = post[index];",
-                ]
-            else:
-                evaluation = [
-                    *common,
-                    *(f"    {line}" for line in interpret),
-                    f"    std::array<double, {descriptor['count']}> result{{}};",
-                    "    std::copy(physical.begin(), physical.end(), result.begin());",
-                    f"    for (std::size_t index = 0; index < {kept}; ++index)",
-                    f"        result[{descriptor['physical_count']} + index] = "
-                    f"values[roots[slot * {internal_count} + index]];",
-                ]
             if moved is not None:
-                source = "post[index]" if grouped else (
-                    f"values[roots[slot * {internal_count} + index]]"
-                )
                 evaluation.extend([
                     "    bool changed = false;",
                     f"    for (std::size_t index = {kept}; index < {internal_count}; ++index)",
@@ -5705,29 +5508,14 @@ class _ModelGenerator:
                     f"    result[{descriptor['count'] - 1}] = changed ? 1.0 : 0.0;",
                 ])
             methods.append("\n".join([
-                f"std::array<double, {descriptor['count']}> {descriptor['name']}("
-                f"{selector}{', ' if arguments else ''}{', '.join(arguments)}) {{",
-                f"    static constexpr std::array<std::size_t, {len(program_offsets)}> program_offsets{{{{",
-                f"        {initializer(program_offsets)}",
-                "    }};",
-                f"    static constexpr std::array<unsigned char, {instruction_count}> operations{{{{",
-                f"        {initializer(opcodes)}",
-                "    }};",
-                f"    static constexpr std::array<std::size_t, {instruction_count}> first{{{{",
-                f"        {initializer(first)}",
-                "    }};",
-                f"    static constexpr std::array<std::size_t, {instruction_count}> second{{{{",
-                f"        {initializer(second)}",
-                "    }};",
-                f"    static constexpr std::array<std::size_t, {instruction_count}> third{{{{",
-                f"        {initializer(third)}",
-                "    }};",
-                f"    static constexpr std::array<std::size_t, {len(roots)}> roots{{{{",
-                f"        {initializer(roots)}",
-                "    }};",
-                f"    static constexpr std::array<const char*, {mode_count}> errors{{{{",
-                f"        {error_values}",
-                "    }};",
+                f"std::array<double, {descriptor['count']}> {name}({signature}) {{",
+                *table("std::size_t", "program_offsets", program_offsets),
+                *table("unsigned char", "operations", opcodes),
+                *table("std::size_t", "first", first),
+                *table("std::size_t", "second", second),
+                *table("std::size_t", "third", third),
+                *table("std::size_t", "roots", roots),
+                *table("const char*", "errors", errors, _cpp_string, 1),
                 *evaluation,
                 "    return result;",
                 "}",
@@ -5739,31 +5527,23 @@ class _ModelGenerator:
             id(getattr(control.unit.dclink, "equation_owner", control.unit.dclink)): control
             for control in controllers
         }
-        persistent = {
-            **self._algebraic_fields,
-            **self._discrete_fields,
-        }
-        lines = [f"{_CPP_TYPES[self.record_types[key]]} {self.value(record, key[1])} = "
-                 f"{_literal(getattr(record, key[1]))};"
-                 for key, record in persistent.items()]
+        persistent = {**self._algebraic_fields, **self._discrete_fields}
+        lines = [f"{self.field_type(record, field)} {self.value(record, field)} = "
+                 f"{_literal(getattr(record, field))};" for (_id, field), record in persistent.items()]
         lines += [f"{_CPP_TYPES[kind]} {name} = {_literal(getattr(self.runtime.object(owner), attribute))};"
                   for name, kind, owner, attribute in self.equation_members.values()]
         for loop in self.model.algebraic_loops:
             if len(loop.tears) == 1 and self._algebraic_plan(loop) is None:
                 tear, = loop.tears
                 index = self._algebraic_index[id(loop)]
-                kind = _CPP_TYPES[self.record_types[id(tear[0]), tear[1]]]
                 inverse = loop._inverse
-                lines += [f"{kind} algebraic_inverse_{index} = "
+                lines += [f"{self.field_type(tear[0], tear[1])} algebraic_inverse_{index} = "
                           f"{_literal(0.0 if inverse is None else inverse)};",
                           f"bool algebraic_has_inverse_{index} = "
                           f"{'false' if inverse is None else 'true'};"]
-        for label, targets in self.model._zoh_targets.items():
-            record, field = targets[0]
-            value = self.zoh_initial[label]
-            lines.append(
-                f"{_CPP_TYPES[self.record_types[id(record), field]]} hold_{_identifier(label)} = {_literal(value)};"
-            )
+        lines += [f"{self.field_type(*targets[0])} hold_{_identifier(label)} = "
+                  f"{_literal(self.zoh_initial[label])};"
+                  for label, targets in self.model._zoh_targets.items()]
         for sub in self.model.subsystems:
             equation_objects = getattr(sub, "equation_objects", None)
             if equation_objects is not None:
@@ -5778,22 +5558,20 @@ class _ModelGenerator:
 
     def observations(self, generators: dict) -> None:
         """Register values that generated scheduling and public output may consume."""
-        self._observation_entries.clear()
-        self._observed_values = {}
-
-        def add(name: str, expression: str, kind: str) -> None:
+        def add(name: str, value: _Expression) -> None:
             member = self.observation_member(name)
-            entry = (
-                f"{_CPP_TYPES[kind]} {member}{{}};",
-                f"{member} = {expression};",
-            )
+            entry = (f"{_CPP_TYPES[value.kind]} {member}{{}};", f"{member} = {value.code};")
             previous = self._observation_entries.get(member)
             if previous is not None and previous != entry:
                 raise ValueError(
                     f"C++ export: observation name {name!r} collides with another signal"
                 )
             self._observation_entries[member] = entry
-            self._observed_values.setdefault(expression, member)
+            self._observed_values.setdefault(value.code, member)
+
+        def add_all(values: Mapping[str, _Expression], prefix: str = "") -> None:
+            for key, value in values.items():
+                add(prefix + key, value)
 
         self._add_observation = add
 
@@ -5804,33 +5582,24 @@ class _ModelGenerator:
                 record, field = self.physical_port_fields[id(node.port)][:2]
             else:
                 record, field = node.output, node.voltage_field
-            add(f"{name}.u", self.value(record, field),
-                self.record_types[id(record), field])
+            add(f"{name}.u", self.field_expression(record, field))
         for name, branch in self.system.branches.items():
-            add(f"{name}.i", self.value(branch.output, "i"),
-                self.record_types[id(branch.output), "i"])
+            add(f"{name}.i", self.field_expression(branch.output, "i"))
         for source in self.system.sources.values():
-            for signal, value in self.trace_element_signals(source).items():
-                add(signal, value.code, value.kind)
+            add_all(self.trace_element_signals(source))
         for name, unit in self.system.units.items():
-            for signal, value in self.trace_element_signals(unit).items():
-                add(signal, value.code, value.kind)
+            add_all(self.trace_element_signals(unit))
             if hasattr(unit.ctrl, "log_sources"):
-                for port, value in self.unit_control_inputs(unit).items():
-                    add(f"{name}.ctrl.{port}", value.code, value.kind)
+                add_all(self.unit_control_inputs(unit), f"{name}.ctrl.")
             if not unit.continuous or unit.adc is not None or unit.cfg.meas.sources:
-                for channel, value in self.unit_measurements(unit).items():
-                    add(f"{name}.adc.{channel}", value.code, value.kind)
-            if unit.adc is not None and unit.adc.rms:
-                generator = generators[name]
-                for channel in unit.adc.rms:
-                    add(f"{name}.meas.{channel}_rms", generator._rms_value(channel), "real")
-            if unit.adc is not None and unit.adc.independent:
-                generator = generators[name]
-                for channel, value in unit.adc.values.items():
-                    public = channel + "_mean" if channel in unit.adc.means else channel
-                    add(f"{name}.meas.{public}", generator.m("adc_held_" + channel),
-                        _Expression.of(value).kind)
+                add_all(self.unit_measurements(unit), f"{name}.adc.")
+            adc = unit.adc
+            for channel in (adc.rms if adc is not None else ()):
+                add(f"{name}.meas.{channel}_rms", _Expression(generators[name]._rms_value(channel), "real"))
+            for channel, value in (adc.values.items() if adc is not None and adc.independent else ()):
+                public = channel + "_mean" if channel in adc.means else channel
+                add(f"{name}.meas.{public}",
+                    _Expression(generators[name].m("adc_held_" + channel), _Expression.of(value).kind))
         for name, element in self.system.named_elements.items():
             if hasattr(element, "signals"):
                 try:
@@ -5842,13 +5611,11 @@ class _ModelGenerator:
                             f"({type(element).__name__}): {exc}"
                         ) from exc
                     continue
-                for signal, value in traced.items():
-                    add(signal, value.code, value.kind)
+                add_all(traced)
         for source in self.system.composite_signal_sources:
-            for signal, value in self.trace_element_signals(source).items():
-                add(signal, value.code, value.kind)
+            add_all(self.trace_element_signals(source))
         for name, record, field in self._solver_observations.values():
-            add(name, self.value(record, field), self.record_types[id(record), field])
+            add(name, self.field_expression(record, field))
 
     @staticmethod
     def observation_member(name: str) -> str:
@@ -5877,7 +5644,7 @@ class _ModelGenerator:
         """Reuse an existing observation store for a traced lifecycle input."""
         if value.code not in self._observed_values:
             name = f"initial_{len(self._observed_values)}"
-            self._add_observation(name, value.code, value.kind)
+            self._add_observation(name, value)
         member = self._observed_values[value.code]
         self._required_observations.add(member)
         return _Expression(member, value.kind)
@@ -6276,7 +6043,7 @@ class _CarrierModulatorGenerator:
         generator._hold()  # validates the single held bridge command
         values = tuple(f"q[{index}]" for index in range(generator.bridge.modulation_width))
         encoded = generator._topology_expression(generator.topology.switching_state, values)
-        q_kind = _CPP_TYPES[_Expression.of(generator.topology.zero).kind]
+        q_kind = _cpp_type(generator.topology.zero)
         minimum_interval = _number(generator.bridge.modulator.min_interval)
         pulse = generator.bridge.pulse_update
         raw_required = pulse is not None or generator.bridge._dead_time_sequence is not None
@@ -6376,47 +6143,33 @@ class _CarrierModulatorGenerator:
     {finish}
 }}
 '''
-        if pulse is not None:
-            width = len(pulse.entry)
-            kind = _CPP_TYPES[_Expression.of(generator.topology.zero).kind]
+        if raw_required:
+            # Turn the raw edges into timed segments; a pulse update looks one period ahead.
+            if pulse is not None:
+                width, horizon, raw = len(pulse.entry), "horizon", "raw"
+                prefix = ("    const double period = 1.0 / frequency;\n"
+                          "    const double horizon = span + period;\n")
+                tail = _pulse_application(generator, "raw", "period")
+            else:
+                width, horizon, raw, prefix = generator.bridge.modulation_width, "span", "segments", ""
+                encoded = generator._topology_expression(
+                    generator.topology.switching_state, tuple(f"word[{index}]" for index in range(width)))
+                tail = "\n".join((_dead_time_application(generator),
+                                  _sequence_schedule(generator, encoded, 'word')))
             result += f'''void make_switches_{generator.tag}(double t, double span, double frequency,
-        double phase, {kind}& held) {{
+        double phase, {_cpp_type(generator.topology.zero)}& held) {{
     using Word = std::array<double, {width}>;
     Word initial{{}};
     std::vector<std::pair<double, Word>> edges;
-    const double period = 1.0 / frequency;
-    const double horizon = span + period;
-    raw_switches_{generator.tag}(t, horizon, frequency, phase, initial, edges);
-    std::vector<std::pair<double, Word>> raw;
+{prefix}    raw_switches_{generator.tag}(t, {horizon}, frequency, phase, initial, edges);
+    std::vector<std::pair<double, Word>> {raw};
     double previous = t;
     for (const auto& edge : edges) {{
-        raw.emplace_back(edge.first - previous, initial);
+        {raw}.emplace_back(edge.first - previous, initial);
         previous = edge.first; initial = edge.second;
     }}
-    raw.emplace_back(t + horizon - previous, initial);
-{_pulse_application(generator, "raw", "period")}
-}}
-'''
-        elif generator.bridge._dead_time_sequence is not None:
-            width = generator.bridge.modulation_width
-            kind = _CPP_TYPES[_Expression.of(generator.topology.zero).kind]
-            values = tuple(f"word[{index}]" for index in range(width))
-            encoded = generator._topology_expression(generator.topology.switching_state, values)
-            result += f'''void make_switches_{generator.tag}(double t, double span, double frequency,
-        double phase, {kind}& held) {{
-    using Word = std::array<double, {width}>;
-    Word initial{{}};
-    std::vector<std::pair<double, Word>> edges;
-    raw_switches_{generator.tag}(t, span, frequency, phase, initial, edges);
-    std::vector<std::pair<double, Word>> segments;
-    double previous = t;
-    for (const auto& edge : edges) {{
-        segments.emplace_back(edge.first - previous, initial);
-        previous = edge.first; initial = edge.second;
-    }}
-    segments.emplace_back(t + span - previous, initial);
-{_dead_time_application(generator)}
-{_sequence_schedule(generator, encoded, 'word')}
+    {raw}.emplace_back(t + {horizon} - previous, initial);
+{tail}
 }}
 '''
         return result
@@ -6451,7 +6204,7 @@ class _PhaseShiftModulatorGenerator:
                 f"        {generator.m('load_end')} = t + {_number(generator.bridge.load_period)};"]
 
     def method(self, generator):
-        kind = _CPP_TYPES[_Expression.of(generator.topology.zero).kind]
+        kind = _cpp_type(generator.topology.zero)
         indices = [generator.bridge.register_names.index(name)
                    for name in generator.bridge.modulator.pattern_registers]
         values = ", ".join(f"{generator.m('active')}[{index}]" for index in indices)
@@ -6494,6 +6247,11 @@ class _PhaseShiftModulatorGenerator:
 {_sequence_schedule(generator, encoded, 'level')}
 }}
 '''
+
+
+def _port_expression(code: str, spec: Any) -> _Expression:
+    """A generated value of one typed control port."""
+    return _Expression(code, "complex" if spec.complex_value else "real")
 
 
 def _pulse_application(generator, raw, period):
@@ -6609,11 +6367,10 @@ class _ControlGenerator:
             )
         self.prefix = f"{self.prefix}_{self.tag}_"
         if self.modulation is not None:
-            bridge = copy.copy(unit.bridge)
-            bridge.phase_clock = lambda: self.modulation.phase_clock(self)
-            bridge.register = lambda name: _Expression(
-                f"{self.m('active')}[{unit.bridge.register_names.index(name)}]", "real")
-            model.equation_references[id(unit.bridge)] = bridge
+            model.equation_references[id(unit.bridge)] = _view(
+                unit.bridge, phase_clock=lambda: self.modulation.phase_clock(self),
+                register=lambda name: _Expression(
+                    f"{self.m('active')}[{unit.bridge.register_names.index(name)}]", "real"))
         reference_prefix = f"units.{name}.ctrl.references."
         self._changing_references = {
             path[len(reference_prefix):]
@@ -6625,12 +6382,9 @@ class _ControlGenerator:
         """Map the common ADC state contract to this unit's generated members."""
         if local == "integration_time":
             return self.m("adc_integration_time")
-        if local.startswith("x_"):
-            return self.m("adc_acc_" + local[2:])
-        if local.startswith("last_"):
-            return self.m("adc_last_" + local[5:])
-        if local.startswith("held_"):
-            return self.m("adc_held_" + local[5:])
+        for prefix, member in (("x_", "adc_acc_"), ("last_", "adc_last_"), ("held_", "adc_held_")):
+            if local.startswith(prefix):
+                return self.m(member + local.removeprefix(prefix))
         return None
 
     def m(self, name: str) -> str:
@@ -6639,17 +6393,7 @@ class _ControlGenerator:
     def g(self, key: str) -> str:
         return self.m("g_" + key)
 
-    @staticmethod
-    def number(value: Any) -> str:
-        return _number(value)
-
-    @staticmethod
-    def literal(value: Any) -> str:
-        return _literal(value)
-
-    @staticmethod
-    def cpp_type(value: Any) -> str:
-        return _CPP_TYPES[_Expression.of(value).kind]
+    number, literal, cpp_type = map(staticmethod, (_number, _literal, _cpp_type))
 
     def node(self, name: str, field: str) -> str:
         return self.m(f"n_{name}_{field}")
@@ -6666,9 +6410,7 @@ class _ControlGenerator:
                 lines += native.members(self, loop_name, node)
                 continue
             states = {} if self.continuous else node.get_state()
-            for local, value in states.items():
-                lines.append(f"{_CPP_TYPES[_Expression.of(value).kind]} "
-                             f"{self.node(loop_name, local)} = {_literal(value)};")
+            lines += [_declare(self.node(loop_name, local), value) for local, value in states.items()]
             for carried in node.carried:
                 value = _Expression.of(getattr(node, carried))
                 lines.append(f"{_CPP_TYPES[value.kind]} {self.node(loop_name, carried)} = {value.code};")
@@ -6684,7 +6426,7 @@ class _ControlGenerator:
         lines: list[str] = []
         if on:
             lines += [f"if ({effective} && !{self.m('startup_run')}) {{",
-                      *["    " + line for line in self._reset_integrators()], "}"]
+                      *_indent(self._reset_integrators()), "}"]
         lines.append(f"{self.m('startup_run')} = {effective};")
         if self.continuous:
             lines += [f"{self.m('startup_ramp')} = {_number(ramp)};",
@@ -6783,10 +6525,12 @@ class _ControlGenerator:
         return lines
 
     def _sampled_control_inputs(self) -> dict[str, _Expression]:
-        channels = {name: _Expression(self._adc_value(name), value.kind)
-                    for name, value in self.model.unit_measurements(self.unit).items()}
-        unit = copy.copy(self.unit)
-        unit.cfg, unit.ctrl = self.cfg, self.ctrl
+        return self._inputs_from_channels({name: _Expression(self._adc_value(name), value.kind)
+                                     for name, value in self.model.unit_measurements(self.unit).items()})
+
+    def _inputs_from_channels(self, channels: Mapping[str, Any]) -> dict[str, _Expression]:
+        """Trace the unit's public control inputs from the given ADC channel values."""
+        unit = _view(self.unit, cfg=self.cfg, ctrl=self.ctrl)
         return self.model._trace(lambda: unit.control_inputs_from(channels))
 
     def _sampled_measurement_lines(self) -> list[str]:
@@ -6853,10 +6597,8 @@ class _ControlGenerator:
     def _clone_loop(self, loop_name: str, node: Any, *, state_values: dict | None = None) -> Any:
         clone = copy.copy(node)
         if node.startup is not None:
-            startup = copy.copy(node.startup)
-            startup.run = _Expression(self.m("startup_run"), "bool")
-            startup.value = _Expression(self.m("startup_value"), "real")
-            clone.startup = startup
+            clone.startup = _view(node.startup, run=_Expression(self.m("startup_run"), "bool"),
+                                  value=_Expression(self.m("startup_value"), "real"))
 
         bindings = node.flow_state_bindings()
         if bindings is None:
@@ -6898,8 +6640,7 @@ class _ControlGenerator:
 
     def _trace_loop(self, loop_name: str, node: Any) -> tuple[tuple[_Expression, ...],
                                                                tuple[str, ...], bool, bool]:
-        inputs = tuple(_Expression(self.input(loop_name, port),
-                                   "complex" if spec.complex_value else "real")
+        inputs = tuple(_port_expression(self.input(loop_name, port), spec)
                        for port, spec in node.inputs.items())
         input_map = dict(zip(node.inputs, inputs))
         state_names = tuple(node.flow_state() if self.continuous else node.get_state())
@@ -6912,14 +6653,14 @@ class _ControlGenerator:
             external_saturated: Any = False
             if self.continuous:
                 if node.flow_inputs is None:
-                    outputs, derivatives = clone.flow(_Expression("t", "real"), input_map)
+                    outputs, derivatives = clone.flow(_TIME, input_map)
                     values = tuple(outputs[name] for name in node.outputs) + tuple(
                         derivatives[name] for name in node.flow_state()
                     )
                 else:
                     values = tuple(clone.flow_path(*inputs))
             else:
-                outputs = clone.sample(_Expression("t", "real"), input_map)
+                outputs = clone.sample(_TIME, input_map)
                 if external_limit:
                     port, original = self.graph._limits[loop_name]
                     limit = copy.copy(original)
@@ -6936,7 +6677,7 @@ class _ControlGenerator:
                             _Expression(self.source("meas.u_dc"), "real")
                         )
                     limit.active = lambda: clone.startup.active
-                    outputs[port] = limit.sample(_Expression("t", "real"), outputs[port])
+                    outputs[port] = limit.sample(_TIME, outputs[port])
                     external_saturated = limit.saturated
                 state = clone.get_state()
                 values = tuple(outputs[name] for name in node.outputs) + tuple(
@@ -6955,29 +6696,24 @@ class _ControlGenerator:
         native = _native_loop_generator(node)
         if native is not None:
             lines = native.lines(self, loop_name, node)
-            guard = self._sampled_due(loop_name)
-            return lines if guard == "true" else [
-                f"if ({guard}) {{", *["    " + line for line in lines], "}"
-            ]
-        with self.model._shared_terms() as (prefix, terms):
-            values, carried, internal_limit, external_limit = self._trace_loop(loop_name, node)
-        targets = [self.g(loop_name + '.' + port) for port in node.outputs]
-        state_names = tuple(node.flow_state() if self.continuous else node.get_state())
-        targets += [self.d(loop_name, local) if self.continuous else self._state(loop_name, local)
-                    for local in state_names]
-        targets += [self.node(loop_name, name) for name in carried]
-        if internal_limit:
-            targets.append(self.node(loop_name, "limit_exceeded"))
-        if external_limit:
-            targets.append(self.m('command_saturated'))
-        lines = self.model._term_declarations(prefix, terms, self._assign_values(
-            f"value_{loop_name}", zip(targets, values, strict=True)))
-        if self.continuous:
-            return lines
+        else:
+            with self.model._shared_terms() as (prefix, terms):
+                values, carried, internal_limit, external_limit = self._trace_loop(loop_name, node)
+            targets = [self.g(loop_name + '.' + port) for port in node.outputs]
+            state_names = tuple(node.flow_state() if self.continuous else node.get_state())
+            targets += [self.d(loop_name, local) if self.continuous else self._state(loop_name, local)
+                        for local in state_names]
+            targets += [self.node(loop_name, name) for name in carried]
+            if internal_limit:
+                targets.append(self.node(loop_name, "limit_exceeded"))
+            if external_limit:
+                targets.append(self.m('command_saturated'))
+            lines = self.model._term_declarations(prefix, terms, self._assign_values(
+                f"value_{loop_name}", zip(targets, values, strict=True)))
+            if self.continuous:
+                return lines
         guard = self._sampled_due(loop_name)
-        if guard == "true":
-            return lines
-        return [f"if ({guard}) {{", *["    " + line for line in lines], "}"]
+        return lines if guard == "true" else _block(f"if ({guard})", lines)
 
     def _assign_values(self, prefix: str, assignments) -> list[str]:
         """Evaluate every new value before writing any destination, including aliased states."""
@@ -6987,15 +6723,14 @@ class _ControlGenerator:
         """Only actual control-feedback outputs need warm-start storage across RHS calls."""
         cyclic = {key for keys in self.graph._flow_cycle_keys.values() for key in keys}
         values = self.graph.values if values is None else values
-        return [f"{_CPP_TYPES[_Expression.of(value).kind]} "
-                f"{self.g(key)} = {_literal(value)};"
-                for key, value in values.items() if (key in cyclic) == members]
+        return [_declare(self.g(key), value) for key, value in values.items()
+                if (key in cyclic) == members]
 
     def declarations(self) -> list[str]:
         """RHS locals of a continuous controller: acyclic outputs and loop-state derivatives."""
         lines = self._flow_values(members=False)
         for loop_name, node in self.graph.nodes.items():
-            lines += [f"{_CPP_TYPES[_Expression.of(value).kind]} {self.d(loop_name, local)}{{}};"
+            lines += [f"{_cpp_type(value)} {self.d(loop_name, local)}{{}};"
                       for local, value in node.flow_state().items()]
         return lines
 
@@ -7010,19 +6745,14 @@ class _ControlGenerator:
                 lines.extend(emitted)
                 continue
             keys = graph._flow_cycle_keys[group]
-            lines += ["{", "bool control_converged = false;",
-                      f"for (int control_sweep = 0; control_sweep < {graph._cycle_iterations}; ++control_sweep) {{"]
-            lines += [f"    const auto previous_{i} = {self.g(key)};"
-                      for i, key in enumerate(keys)]
-            lines += ["    " + line for line in emitted]
             checks = [f"std::abs({self.g(key)} - previous_{i}) <= {_number(graph._cycle_atol)} + "
                       f"{_number(graph._cycle_rtol)} * std::max({{1.0, std::abs({self.g(key)}), "
                       f"std::abs(previous_{i})}})" for i, key in enumerate(keys)]
-            lines += ["    if (" + " && ".join(checks or ["true"])
-                      + ") { control_converged = true; break; }", "}",
-                      "if (!control_converged) throw std::runtime_error("
-                      + _cpp_string("continuous control algebraic loop did not converge: "
-                                    + ", ".join(group)) + ");", "}"]
+            lines += _fixed_point(
+                "control", graph._cycle_iterations,
+                [*(f"const auto previous_{i} = {self.g(key)};" for i, key in enumerate(keys)), *emitted],
+                checks, _cpp_string("continuous control algebraic loop did not converge: "
+                                    + ", ".join(group)))
         return lines
 
     def _reset_integrators(self) -> list[str]:
@@ -7034,11 +6764,7 @@ class _ControlGenerator:
                 lines += native.reset(self, loop_name, node)
                 continue
             state_names = tuple(node.get_state())
-            state_values = {
-                local: (self.model.state_value((id(self.ctrl.state), f"{loop_name}.{local}"))
-                        if self.continuous else self._state(loop_name, local))
-                for local in state_names
-            }
+            state_values = self._state_values(loop_name, state_names)
 
             def run():
                 clone = self._clone_loop(loop_name, node, state_values=state_values)
@@ -7056,6 +6782,11 @@ class _ControlGenerator:
             lines += self._assign_values(f"reset_{loop_name}", assignments)
         return lines
 
+    def _state_values(self, loop_name, names):
+        """Current loop state, read from ``y`` for an ODE controller."""
+        return {local: (self.model.state_value((id(self.ctrl.state), f"{loop_name}.{local}"))
+                        if self.continuous else self._state(loop_name, local)) for local in names}
+
     def _state_assignments(self, loop_name, state_values, values):
         """Commit traced loop state through the existing sampled or ODE storage layout."""
         assignments = []
@@ -7063,9 +6794,8 @@ class _ControlGenerator:
             if value.code == current:
                 continue
             if self.continuous:
-                index, is_complex = self.model.state_index[id(self.ctrl.state), f"{loop_name}.{local}"]
-                assignments += ([(f"y[{index}]", value.real), (f"y[{index + 1}]", value.imag)]
-                                if is_complex else [(f"y[{index}]", value)])
+                assignments += self.model.state_assignments(
+                    (id(self.ctrl.state), f"{loop_name}.{local}"), value)
             else:
                 assignments.append((current, value))
         return assignments
@@ -7074,10 +6804,7 @@ class _ControlGenerator:
         """One lowering of the existing tracking operation for cold starts and reconnects."""
         if not hasattr(self.ctrl, "track"):
             return ""
-        unit = copy.copy(self.unit)
-        unit.cfg, unit.ctrl = self.cfg, self.ctrl
-        channels = self.model.unit_measurements(self.unit)
-        measurements = self.model._trace(lambda: unit.control_inputs_from(channels))
+        measurements = self._inputs_from_channels(self.model.unit_measurements(self.unit))
         outputs = self._tracked_outputs()
         values = dict(self.graph.values)
         held_outputs = {}
@@ -7097,23 +6824,16 @@ class _ControlGenerator:
                 source = self.graph.connections[f"{name}.{port}"]
                 if (self.continuous and source in self.graph.values
                         and source not in cyclic and source not in held_outputs):
-                    values[source] = self.model.observed(_Expression(
-                        self.source(source), "complex" if spec.complex_value else "real"))
+                    values[source] = self.model.observed(_port_expression(self.source(source), spec))
                 code = (self.model.observed(measurements[source]).code
-                        if source.startswith("meas.")
-                        else self.source(source))
-                inputs[port] = _Expression(code, "complex" if spec.complex_value else "real")
-            state_values = {
-                local: (self.model.state_value((id(self.ctrl.state), f"{name}.{local}"))
-                        if self.continuous else self._state(name, local))
-                for local in node.get_state()
-            }
+                        if source.startswith("meas.") else self.source(source))
+                inputs[port] = _port_expression(code, spec)
+            state_values = self._state_values(name, node.get_state())
 
             def run():
                 clone = self._clone_loop(name, node, state_values=state_values)
                 out = clone.track(inputs)
-                return (*[out[port] if out is not None else _Expression(self.g(f"{name}.{port}"),
-                             "complex" if spec.complex_value else "real")
+                return (*[out[port] if out is not None else _port_expression(self.g(f"{name}.{port}"), spec)
                           for port, spec in node.outputs.items()],
                         *clone.get_state().values(),
                         *[getattr(clone, field) for field in node.carried], out is not None)
@@ -7135,7 +6855,7 @@ class _ControlGenerator:
         lines += [f"if ({self.m('startup_run')}) {{", *self._reset_integrators(), "}"]
         locals_ = self._flow_values(members=False, values=values) if self.continuous else []
         return (f"void track_{self.tag}() {{\n"
-                + "\n".join("    " + line for line in (*locals_, *lines)) + "\n}")
+                + "\n".join(_indent([*locals_, *lines])) + "\n}")
 
     def _tracked_outputs(self):
         return []
@@ -7173,9 +6893,8 @@ class _ControlGenerator:
             held = self.name not in self.model.simulation._windows_given
             index = adc.sampling_clock.start_index(self.p.simulation.initial.t, not held)
             lines.append(f"long long {self.m('adc_clock_index')} = static_cast<long long>({_number(index)});")
-            for channel, value in adc.values.items():
-                lines.append(f"{_CPP_TYPES[_Expression.of(value).kind]} "
-                             f"{self.m('adc_held_' + channel)} = {_literal(value)};")
+            lines += [_declare(self.m('adc_held_' + channel), value)
+                      for channel, value in adc.values.items()]
         if adc is not None:
             # Oversample scheduling and history layout are specialized; numerical periods may
             # change together, but not the number of samples represented by this executable.
@@ -7193,7 +6912,7 @@ class _ControlGenerator:
                  f"{'true' if adc.window_open else 'false'};"]
         for channel in adc.channels:
             value = adc.accumulated[channel]
-            kind = _CPP_TYPES[_Expression.of(value).kind]
+            kind = _cpp_type(value)
             lines += [
                 f"{kind} {self.m('adc_acc_' + channel)} = {_literal(value)};",
                 f"{kind} {self.m('adc_last_' + channel)} = "
@@ -7350,7 +7069,7 @@ class _ControlGenerator:
                 f"if (std::abs(t - {_number(conversion)}) < time_eps) {{",
                 *[f"    {self.m('adc_held_' + channel)} = {self._adc_conversion(channel)};"
                   for channel in adc.values],
-                *["    " + line for line in (self._rms_sample_lines() if adc.clocked else [])],
+                *_indent(self._rms_sample_lines() if adc.clocked else []),
                 f"    ++{self.m('adc_clock_index')};",
                 "}",
             ]
@@ -7370,25 +7089,15 @@ class _ControlGenerator:
         interrupt = self.m('t_interrupt') if interrupt is None else interrupt
         lines: list[str] = []
         if adc.averaging:
-            lines += [
-                f"if ({due}) {{",
-                *[f"    {self.m('adc_acc_' + channel)} = {_literal(adc._zero[channel])};"
-                  for channel in adc.channels],
-                f"    {self.m('adc_window_open')} = {'true' if adc._full else 'false'};",
-                *([f"    {self.m('adc_n_samp')} = 1;"] if not adc.independent else []),
-                "}",
-            ]
+            reset = [f"{self.m('adc_acc_' + channel)} = {_literal(adc._zero[channel])};"
+                     for channel in adc.channels]
+            lines += _block(f"if ({due})", [
+                *reset, f"{self.m('adc_window_open')} = {'true' if adc._full else 'false'};",
+                *([f"{self.m('adc_n_samp')} = 1;"] if not adc.independent else [])])
             if not adc._full:
-                lines += [
-                    f"const double window_at = {interrupt} - {_number(adc.length)};",
-                    f"if (!{self.m('adc_window_open')} && "
-                    "std::abs(t - window_at) < time_eps) {",
-                    *[f"    {self.m('adc_acc_' + channel)} = "
-                      f"{_literal(adc._zero[channel])};"
-                      for channel in adc.channels],
-                    f"    {self.m('adc_window_open')} = true;",
-                    "}",
-                ]
+                lines += [f"const double window_at = {interrupt} - {_number(adc.length)};",
+                          *_block(f"if (!{self.m('adc_window_open')} && std::abs(t - window_at) < time_eps)",
+                                  [*reset, f"{self.m('adc_window_open')} = true;"])]
         elif adc.samples > 1 and not adc.independent:
             lines.append(f"if ({due}) {self.m('adc_n_samp')} = 1;")
         return lines
@@ -7420,18 +7129,24 @@ class _ControlGenerator:
                 *((_SHORT_INTERVALS, _DEAD_TIME_KERNEL)
                   if self.bridge._dead_time_sequence is not None else ()))
 
+    @staticmethod
+    def _sequence_member(declaration, state, *arrays, prefix=()):
+        """Declare one shared pulse or dead-time sequence state with its restored fields."""
+        values = [*prefix, *("{" + ", ".join(map(_number, getattr(state, name))) + "}" for name in arrays),
+                  _number(state.time) if state.time is not None
+                  else "-std::numeric_limits<double>::infinity()", str(state.restored).lower()]
+        return [f"{declaration}{{" + ", ".join(values) + "};"]
+
     def _pulse_members(self):
         pulse = self.bridge.pulse_update
         if pulse is None:
             return []
-        literal = lambda values: "{" + ", ".join(_number(x) for x in values) + "}"
         groups = [next(k for k, group in enumerate(pulse.groups) if index in group)
                   for index in range(len(pulse.entry))]
-        return [f"PulseSequenceState<{len(pulse.entry)}, {len(pulse.groups)}> "
-                f"{self.m('pulse_sequence')}{{{{{', '.join(map(str, groups))}}}, {literal(pulse.entry)}, "
-                f"{literal(pulse.next)}, {literal(pulse.remaining)}, {literal(pulse.next_remaining)}, "
-                f"{_number(pulse.time) if pulse.time is not None else '-std::numeric_limits<double>::infinity()'}, "
-                f"{str(pulse.restored).lower()}" + "};"]
+        return self._sequence_member(
+            f"PulseSequenceState<{len(pulse.entry)}, {len(pulse.groups)}> {self.m('pulse_sequence')}",
+            pulse, "entry", "next", "remaining", "next_remaining",
+            prefix=("{" + ", ".join(map(str, groups)) + "}",))
 
     def _dead_time_currents(self):
         if self.bridge.dead_time <= 0.0:
@@ -7448,14 +7163,9 @@ class _ControlGenerator:
         dead_time = self.bridge._dead_time_sequence
         if dead_time is None:
             return []
-        literal = lambda values: "{" + ", ".join(_number(x) for x in values) + "}"
-        return [f"DeadTimeSequenceState<{len(dead_time.entry)}> {self.m('dead_time')}{{"
-                f"{literal(dead_time.entry)}, {literal(dead_time.next)}, "
-                f"{literal(dead_time.command)}, {literal(dead_time.next_command)}, "
-                f"{literal(dead_time.remaining)}, {literal(dead_time.next_remaining)}, "
-                f"{literal(dead_time.direction)}, "
-                f"{_number(dead_time.time) if dead_time.time is not None else '-std::numeric_limits<double>::infinity()'}, "
-                f"{str(dead_time.restored).lower()}" + "};"]
+        return self._sequence_member(
+            f"DeadTimeSequenceState<{len(dead_time.entry)}> {self.m('dead_time')}", dead_time,
+            "entry", "next", "command", "next_command", "remaining", "next_remaining", "direction")
 
     def _timing_state_expression(self, local):
         if local.startswith("pulse.") and self.bridge.pulse_update is not None:
@@ -7468,9 +7178,6 @@ class _ControlGenerator:
                       "direction": "direction"}[field]
             return f"{self.m('dead_time')}.{member}[{int(index)}]"
         return self.modulation.state_expression(self, local)
-
-    def _load_modulation(self, hold, switching):
-        return self.modulation.load(self, hold, switching)
 
     def switching_method(self):
         return self.modulation.method(self)
@@ -7491,7 +7198,7 @@ class _ControlGenerator:
                 if isinstance(value, _InitializationExpression):
                     bool(value == value.default)
         control_index, load_index = self._pwm_start_indices()
-        q_kind = _CPP_TYPES[_Expression.of(self.topology.zero).kind]
+        q_kind = _cpp_type(self.topology.zero)
         schedule = ", ".join(
             "{" + _number(at) + ", " + _literal(q) + "}" for at, q in bridge.schedule
         )
@@ -7503,12 +7210,9 @@ class _ControlGenerator:
             f"long long {self.m('pwm_j')} = static_cast<long long>({_number(load_index)});",
             f"double {self.m('t_interrupt')} = {_number(bridge.interrupt(control_index))};",
             f"double {self.m('t_load')} = {_number(bridge.load_time(load_index))};",
-            f"std::array<double, {self.width + 1}> {self.m('active')}"
-            f"{{{', '.join(_number(x) for x in bridge.active)}}};",
-            f"std::array<double, {self.width + 1}> {self.m('shadow')}"
-            f"{{{', '.join(_number(x) for x in bridge.shadow)}}};",
-            f"std::array<double, {self.width + 1}> {self.m('completed')}"
-            f"{{{', '.join(_number(x) for x in bridge.completed)}}};",
+            *(f"std::array<double, {self.width + 1}> {self.m(bank)}"
+              f"{{{', '.join(map(_number, getattr(bridge, bank)))}}};"
+              for bank in ("active", "shadow", "completed")),
             f"std::vector<std::pair<double, {q_kind}>> {self.m('switches')}"
             f"{{{schedule}}};",
             f"std::size_t {self.m('switch_index')} = 0;",
@@ -7563,7 +7267,7 @@ class _ControlGenerator:
             f"{_number(bridge.interrupt(_Expression(self.m('pwm_k'), 'real') - 1) + bridge.computation)};",
             f"        if (completed <= t + time_eps) {self.m('active')} = {self.m('shadow')};",
             f"        else {self.m('active')} = {self.m('completed')};",
-            *self._load_modulation(hold, switching),
+            *self.modulation.load(self, hold, switching),
             f"        ++{self.m('pwm_j')}; {self.m('t_load')} = "
             f"{_number(bridge.load_time(_Expression(self.m('pwm_j'), 'real')))};",
             f"        {self.m('gates')} = {gates};",
@@ -7582,6 +7286,15 @@ class _ControlGenerator:
             f"{self.m('switches')}[{self.m('switch_index')}].first : "
             "std::numeric_limits<double>::infinity();",
         ]
+
+    def _blocked_hold(self, hold: str) -> str:
+        """Hold the bridge at its zero state while its gates are blocked."""
+        return f"if (!{self.m('gates')}) {hold} = {_literal(self.topology.zero)};"
+
+    def _controller_end(self, lines: list[str]) -> str:
+        """Finish a sampled controller method by posting its command to the next PWM write."""
+        return "\n".join([*lines, f"    {self.m('pending_on')} = {self.m('startup_run')};",
+                           f"    {self.m('pending_valid')} = true;", "}"])
 
     def _stage_condition(self, active: str) -> str:
         """Add the only extra enable required by a direct, breaker-less power port."""
@@ -7626,8 +7339,7 @@ class _ControlGenerator:
             f"bool {self.m('pending_on')} = false;",
             f"bool {self.m('pending_valid')} = false;",
         ]
-        for key, value in self.graph.values.items():
-            lines.append(f"{_CPP_TYPES[_Expression.of(value).kind]} {self.g(key)} = {_literal(value)};")
+        lines += [_declare(self.g(key), value) for key, value in self.graph.values.items()]
         lines += [*self._pwm_members(), *self._adc_members()]
         return lines
 
@@ -7651,51 +7363,36 @@ class _ControlGenerator:
         hold = self._hold()
         bridge = self.bridge
         switching = not isinstance(bridge.modulator, ZOH)
-        next_values = [
-            self.m("t_interrupt"), self.m("t_load"), self.m("next_switch"),
-            *self._adc_next_values(),
-        ]
+        next_values = [self.m("t_interrupt"), self.m("t_load"), self.m("next_switch"),
+                       *self._adc_next_values()]
         lines = [
-            f"double next_{self.tag}() const noexcept {{ return "
-            f"std::min({{{', '.join(next_values)}}}); }}",
+            f"double next_{self.tag}() const noexcept {{ return std::min({{{', '.join(next_values)}}}); }}",
             f"bool sense_{self.tag}(double t) {{",
-            f"    const bool control_due = "
-            f"std::abs(t - {self.m('t_interrupt')}) < time_eps;",
-            *["    " + line for line in self._adc_sense_lines()],
+            f"    const bool control_due = std::abs(t - {self.m('t_interrupt')}) < time_eps;",
+            *_indent(self._adc_sense_lines()),
             f"    if (control_due) controller_{self.tag}(t);",
             "    return false;",
             "}",
             f"bool actuate_{self.tag}(double t) {{",
-            *["    " + line for line in self._pending_trip_lines()],
+            *_indent(self._pending_trip_lines()),
             f"    const bool control_due = std::abs(t - {self.m('t_interrupt')}) < time_eps;",
             f"    const bool load_due = std::abs(t - {self.m('t_load')}) < time_eps;",
         ]
-        write = self._pwm_write_lines(self._stage_condition(self.m("pending_on")))
+        write = [f"    if (control_due && {self.m('pending_valid')}) {{",
+                 *self._pwm_write_lines(self._stage_condition(self.m("pending_on"))), "    }"]
         if bridge.computation == 0.0:
-            lines += [f"    if (control_due && {self.m('pending_valid')}) {{",
-                      *write, "    }"]
-        if self.unit.branch_f is None:
-            tail = (f"        if (!{self.m('gates')}) "
-                    f"{hold} = {_literal(self.topology.zero)};",)
-        else:
-            tail = tuple("        " + line for line in self._terminal_lines)
+            lines += write
+        tail = (self._blocked_hold(hold),) if self.unit.branch_f is None else self._terminal_lines
         lines += self._pwm_load_lines(
-            hold,
-            switching,
-            self._stage_condition(f"{self.m('active')}[{self.width}] != 0.0"),
-            tail,
-        )
+            hold, switching, self._stage_condition(f"{self.m('active')}[{self.width}] != 0.0"),
+            tuple(_indent(tail, " " * 8)))
         if bridge.computation > 0.0:
-            lines += [f"    if (control_due && {self.m('pending_valid')}) {{",
-                      *write, "    }"]
+            lines += write
         if switching:
             lines += self._pwm_switch_lines(hold)
             if self.unit.branch_f is None:
-                lines.append(
-                    f"    if (!{self.m('gates')}) "
-                    f"{hold} = {_literal(self.topology.zero)};"
-                )
-        lines += ["    " + line for line in self._adc_actuate_lines()]
+                lines.append("    " + self._blocked_hold(hold))
+        lines += _indent(self._adc_actuate_lines())
         lines += [f"    if (control_due) {self.m('pending_valid')} = false;",
                   "    return tripped_now;", "}"]
         return "\n".join(lines)
@@ -7729,12 +7426,9 @@ class _ProtectionGenerator:
         return [
             f"bool {self.m('tripped')} = {'true' if unit.tripped else 'false'};",
             f"bool {self.m('fault')} = {'true' if unit.protection.fault else 'false'};",
-            f"double {self.m('trip_time')} = "
-            f"{_number(trip.t if trip is not None else math.nan)};",
-            f"std::string {self.m('trip_cause')} = "
-            f"{_cpp_string(trip.cause if trip is not None else '')};",
-            f"double {self.m('max_current')} = "
-            f"{_number(unit.protection.stats.max_current_pu)};",
+            f"double {self.m('trip_time')} = {_number(trip.t if trip is not None else math.nan)};",
+            f"std::string {self.m('trip_cause')} = {_cpp_string(trip.cause if trip is not None else '')};",
+            f"double {self.m('max_current')} = {_number(unit.protection.stats.max_current_pu)};",
             *[f"double {self.m('prot_' + key)} = {_number(value)};"
               for key, value in unit.protection.get_state().items()],
             *([f"long long {self.m('clock_index')} = "
@@ -7753,7 +7447,7 @@ class _ProtectionGenerator:
     def _clock_lines(self, *lines: str) -> list[str]:
         """Run a continuous unit's sampled work only when its own clock is due."""
         return [f"if (std::abs(t - {self._clock_time()}) < time_eps) {{",
-                f"    ++{self.m('clock_index')};", *("    " + line for line in lines), "}"]
+                *_indent([f"++{self.m('clock_index')};", *lines]), "}"]
 
     def initial_connection(self) -> str:
         """The initial command, with past event writes taking their normal precedence."""
@@ -7764,18 +7458,15 @@ class _ProtectionGenerator:
         return self.model.runtime.value(path, self.unit._initially_connected)
 
     def initial_run(self) -> str:
-        if self.ctrl is None:
-            return f"({self.initial_connection()}) && !{self.m('tripped')}"
-        if (f"units.{self.name}.connected" not in self.model.runtime.by_path
+        if self.ctrl is not None and (
+                f"units.{self.name}.connected" not in self.model.runtime.by_path
                 or f"{self.name}.ctrl.startup.run" in self.p.simulation.initial.states):
             return _literal(self.ctrl.startup.run)
         return f"({self.initial_connection()}) && !{self.m('tripped')}"
 
     def protection_state(self, local: str) -> str | None:
-        if local == "tripped":
-            return self.m("tripped")
-        if local == "fault":
-            return self.m("fault")
+        if local in ("tripped", "fault"):
+            return self.m(local)
         if local.startswith("prot."):
             return self.m("prot_" + local[5:])
         return None
@@ -7816,10 +7507,8 @@ class _ProtectionGenerator:
             f"bool {self.m('sampled_trip_due')} = false;",
             *(f"double {self.m(name)} = {observed(getattr(stats, name))};" for name in self._FIRST_TIMES),
             f"double {self.m('rocof_max')} = {_number(stats.rocof_max)};",
-            f"double {self.m('terminal_voltage_min')} = "
-            f"{observed(stats.terminal_voltage_min_pu)};",
-            f"double {self.m('terminal_voltage_max')} = "
-            f"{observed(stats.terminal_voltage_max_pu)};",
+            *(f"double {self.m(name)} = {observed(getattr(stats, name + '_pu'))};"
+              for name in ("terminal_voltage_min", "terminal_voltage_max")),
             *([f"MovingWindow<{protection._rocof_count}> {self.m('rocof_window')};"]
               if self._observes_rocof() else []),
             *self.alarm_members(),
@@ -7904,38 +7593,26 @@ class _ProtectionGenerator:
         if enabled("rms_current", cfg.rms_current) != "false":
             channel = unit_type(self.cfg.type).current_channel
             rms = f"({self._rms_value(channel)} / {_number(self.protection.i_base)})"
-            sampled += ["    " + line for line in timed(
+            sampled += _indent(timed(
                 cfg.rms_current,
                 f"std::isfinite({rms}) && {rms} > {limit(cfg.rms_current, 'limit_pu')}",
-                "rms_current", "RMS_OVERCURRENT", "hold_rms", "rms_current")]
-        sampled += ["    " + line for line in timed(
-            cfg.dc_voltage,
-            f"std::abs(vdc_error) >= {limit(cfg.dc_voltage, 'limit_pu')}",
-            "dc_voltage", "VDC_BAND", "hold_vdc", "vdc")]
-        sampled += ["    " + line for line in timed(
-            cfg.frequency,
-            f"std::abs(freq_dev) >= {limit(cfg.frequency, 'limit')}",
-            "frequency", "FREQ_BAND", "hold_freq", "freq")]
-        sampled += [
-            f"    {self.m('terminal_voltage_min')} = "
-            f"std::isfinite({self.m('terminal_voltage_min')}) ? "
-            f"std::min({self.m('terminal_voltage_min')}, terminal_voltage) : terminal_voltage;",
-            f"    {self.m('terminal_voltage_max')} = "
-            f"std::isfinite({self.m('terminal_voltage_max')}) ? "
-            f"std::max({self.m('terminal_voltage_max')}, terminal_voltage) : terminal_voltage;",
-        ]
-        sampled += ["    " + line for line in timed(
-            cfg.undervoltage,
-            f"terminal_voltage <= {limit(cfg.undervoltage, 'limit_pu')}",
-            "undervoltage", "VOLTAGE_UNDER", "hold_uv", "voltage_uv")]
-        sampled += ["    " + line for line in timed(
-            cfg.overvoltage,
-            f"terminal_voltage >= {limit(cfg.overvoltage, 'limit_pu')}",
-            "overvoltage", "VOLTAGE_OVER", "hold_ov", "voltage_ov")]
-        sampled += ["    return false;", "}"]
+                "rms_current", "RMS_OVERCURRENT", "hold_rms", "rms_current"))
+        sampled += _indent([
+            *timed(cfg.dc_voltage, f"std::abs(vdc_error) >= {limit(cfg.dc_voltage, 'limit_pu')}",
+                   "dc_voltage", "VDC_BAND", "hold_vdc", "vdc"),
+            *timed(cfg.frequency, f"std::abs(freq_dev) >= {limit(cfg.frequency, 'limit')}",
+                   "frequency", "FREQ_BAND", "hold_freq", "freq"),
+            *(f"{self.m(name)} = std::isfinite({self.m(name)}) ? "
+              f"std::{bound}({self.m(name)}, terminal_voltage) : terminal_voltage;"
+              for name, bound in (("terminal_voltage_min", "min"), ("terminal_voltage_max", "max"))),
+            *timed(cfg.undervoltage, f"terminal_voltage <= {limit(cfg.undervoltage, 'limit_pu')}",
+                   "undervoltage", "VOLTAGE_UNDER", "hold_uv", "voltage_uv"),
+            *timed(cfg.overvoltage, f"terminal_voltage >= {limit(cfg.overvoltage, 'limit_pu')}",
+                   "overvoltage", "VOLTAGE_OVER", "hold_ov", "voltage_ov"),
+            "return false;"])
+        sampled.append("}")
 
-        apply = [f"void apply_trip_{self.tag}(double t) {{",
-                 *["    " + line for line in self._trip_body()], "}"]
+        apply = [f"void apply_trip_{self.tag}(double t) {{", *_indent(self._trip_body()), "}"]
         sections = [self._protection_helpers(), apply, sampled]
         if not sampled_only:
             current = self.model.observation(self.name + ".i_c")
@@ -7993,25 +7670,14 @@ class _ProtectionGenerator:
         """C++ statements which append this unit's protection result to a JSON object."""
         lines = [
             f'{stream} << ",\\n  \\"{self.name}.tripped\\": " << ({self.m("tripped")} ? 1 : 0);',
-            f'{stream} << ",\\n  \\"{self.name}.trip_time\\": "; if (std::isfinite({self.m("trip_time")})) {stream} << {self.m("trip_time")}; else {stream} << "null";',
+            _json_finite(stream, f"{self.name}.trip_time", self.m("trip_time")),
             f'{stream} << ",\\n  \\"{self.name}.trip_cause\\": "; if ({self.m("trip_cause")}.empty()) {stream} << "null"; else {stream} << \'"\' << {self.m("trip_cause")} << \'"\';',
             f'{stream} << ",\\n  \\"{self.name}.max_current_pu\\": " << {self.m("max_current")};',
             f'{stream} << ",\\n  \\"{self.name}.rocof_max\\": " << {self.m("rocof_max")};',
+            *(_json_finite(stream, f"{self.name}.{name}", self.m(name)) for name in self._FIRST_TIMES),
+            *(_json_finite(stream, f"{self.name}.{key}_pu", self.m(key))
+              for key in ("terminal_voltage_min", "terminal_voltage_max")),
         ]
-        for name in self._FIRST_TIMES:
-            value = self.m(name)
-            lines.append(
-                f'{stream} << ",\\n  \\"{self.name}.{name}\\": "; '
-                f'if (std::isfinite({value})) {stream} << {value}; else {stream} << "null";'
-            )
-        for key, value in (
-            ("terminal_voltage_min_pu", self.m("terminal_voltage_min")),
-            ("terminal_voltage_max_pu", self.m("terminal_voltage_max")),
-        ):
-            lines.append(
-                f'{stream} << ",\\n  \\"{self.name}.{key}\\": "; '
-                f'if (std::isfinite({value})) {stream} << {value}; else {stream} << "null";'
-            )
         lines += [
             f'{stream} << ",\\n  \\"{self.name}.alarms\\": [";',
             f'for (std::size_t i = 0; i < {self.m("alarms")}.size(); ++i) {{ if (i) {stream} << ", "; {stream} << \'"\' << {self.m("alarms")}[i] << \'"\'; }}',
@@ -8082,25 +7748,16 @@ class _ACControlGenerator(_ProtectionGenerator, _ControlGenerator):
                 f'\\n  \\"{name}.modulation_saturation_first_t\\": null";'
             ]
         else:
-            lines = [
-                f'{stream} << ",\\n  \\"{name}.modulation_saturation_fraction\\": " << '
-                f'(static_cast<double>({self.m("mod_saturated")}) / '
-                f'std::max<std::size_t>(1, {self.m("mod_updates")}));',
-                f'{stream} << ",\\n  \\"{name}.modulation_saturation_first_t\\": "; '
-                f'if (std::isfinite({self.m("mod_first_t")})) '
-                f'{stream} << {self.m("mod_first_t")}; else {stream} << "null";',
-            ]
+            lines = [_json_fraction(stream, f"{name}.modulation_saturation_fraction",
+                                    self.m("mod_saturated"), self.m("mod_updates")),
+                     _json_finite(stream, f"{name}.modulation_saturation_first_t", self.m("mod_first_t"))]
         loop_name = self.ctrl._dc
         if loop_name is not None:
-            checks = self.node(loop_name, "n_updates")
-            exceeded = self.node(loop_name, "n_limit_exceeded")
-            first = self.node(loop_name, "first_limit_t")
-            lines += [
-                f'{stream} << ",\\n  \\"{name}.id_ref_limit_fraction\\": " << '
-                f'(static_cast<double>({exceeded}) / std::max<std::size_t>(1, {checks}));',
-                f'{stream} << ",\\n  \\"{name}.id_ref_limit_first_t\\": "; '
-                f'if (std::isfinite({first})) {stream} << {first}; else {stream} << "null";',
-            ]
+            lines += [_json_fraction(stream, f"{name}.id_ref_limit_fraction",
+                                     self.node(loop_name, "n_limit_exceeded"),
+                                     self.node(loop_name, "n_updates")),
+                      _json_finite(stream, f"{name}.id_ref_limit_first_t",
+                                   self.node(loop_name, "first_limit_t"))]
         sync_node = self.graph.nodes.get(self.ctrl._sync)
         if sync_node is not None:
             lines.append(
@@ -8147,12 +7804,10 @@ class _ContinuousUnitGenerator(_ACControlGenerator):
         return lines
 
     def output_lines(self) -> list[str]:
-        lines: list[str] = [
-            f"{self.m('meas_u_g')} = {self.model.value(self.ctrl.input, 'u_g')} / {_number(self.cfg.base.v_phase_peak)};",
-            f"{self.m('meas_i_c')} = {self.model.value(self.ctrl.input, 'i_c')} / {_number(self.cfg.base.i_phase_peak)};",
-            f"{self.m('meas_u_dc')} = {self.model.value(self.ctrl.input, 'u_dc')} / {_number(self.cfg.dc_base.v)};",
-            self._startup_value_line(),
-        ]
+        lines = [f"{self.m('meas_' + name)} = {self.model.value(self.ctrl.input, name)} / {_number(base)};"
+                 for name, base in (("u_g", self.cfg.base.v_phase_peak), ("i_c", self.cfg.base.i_phase_peak),
+                                    ("u_dc", self.cfg.dc_base.v))]
+        lines.append(self._startup_value_line())
         lines += self._flow_lines()
         theta = self.source(self.graph.outputs["theta"])
         omega = self.source(self.graph.outputs["omega"])
@@ -8201,19 +7856,17 @@ class _ContinuousUnitGenerator(_ACControlGenerator):
         else:
             observed = self.model.observation(self.name + ".u_g")
             dc = self.model.observation(self.name + ".u_dc")
-        lines = [f"bool sense_{self.tag}(double t) {{",
-                 "    bool changed = false;",
-                 f"    if ({self.m('track_due')}) {{"]
-        lines += [f"        track_{self.tag}();", "        changed = true;"]
-        lines += [f"        {self.m('track_due')} = false;", "    }"]
-        lines += ["    " + line for line in self._clock_lines(
-            *self._rms_sample_lines(),
-            f"sampled_protect_{self.tag}(t, std::abs({observed}) / {_number(self.cfg.base.v_phase_peak)},",
-            f"    {self._frequency_deviation()},",
-            f"    {dc} / {_number(self.cfg.dc_base.v)} - {self._reference('vdc_ref_pu', 1.0)},",
-            f"    {self._startup_complete()});")]
-        lines += ["    return changed;", "}"]
-        return "\n".join(lines)
+        return "\n".join([f"bool sense_{self.tag}(double t) {{", *_indent([
+            "bool changed = false;",
+            *_block(f"if ({self.m('track_due')})",
+                    [f"track_{self.tag}();", "changed = true;", f"{self.m('track_due')} = false;"]),
+            *self._clock_lines(
+                *self._rms_sample_lines(),
+                f"sampled_protect_{self.tag}(t, std::abs({observed}) / {_number(self.cfg.base.v_phase_peak)},",
+                f"    {self._frequency_deviation()},",
+                f"    {dc} / {_number(self.cfg.dc_base.v)} - {self._reference('vdc_ref_pu', 1.0)},",
+                f"    {self._startup_complete()});"),
+            "return changed;"]), "}"])
 
 class _UnitGenerator(_ACControlGenerator):
     """Lower one sampled controller/PWM unit to allocation-free specialised methods."""
@@ -8233,21 +7886,17 @@ class _UnitGenerator(_ACControlGenerator):
         ]
 
     def controller_method(self) -> str:
-        lines = [f"void controller_{self.tag}(double t) {{"]
-        lines += ["    " + line for line in self._sampled_measurement_lines()]
-        lines += ["    " + line for line in self._sampled_loop_lines()]
-        lines += ["    " + line for line in self._sampled_vsc_command_lines()]
+        lines = [f"void controller_{self.tag}(double t) {{", *_indent([
+            *self._sampled_measurement_lines(), *self._sampled_loop_lines(),
+            *self._sampled_vsc_command_lines()])]
         lines += self._modulation_lines(indent="    ")
         lines += self._dead_time_compensation_lines(self.m("pending_d"), "    ")
         lines += self._log_lines("    ")
-        lines += ["    " + line for line in self._rms_sample_lines()]
+        lines += _indent(self._rms_sample_lines())
         lines += [f"    sampled_protect_{self.tag}(t, std::abs(meas_u_g),",
                   f"        {self._frequency_deviation()},",
-                  f"        meas_u_dc - {self._reference('vdc_ref_pu', 1.0)}, {self.m('startup_complete')});",
-                  f"    {self.m('pending_on')} = {self.m('startup_run')};",
-                  f"    {self.m('pending_valid')} = true;",
-                  "}"]
-        return "\n".join(lines)
+                  f"        meas_u_dc - {self._reference('vdc_ref_pu', 1.0)}, {self.m('startup_complete')});"]
+        return self._controller_end(lines)
 
     def _log_lines(self, indent: str) -> list[str]:
         frame = self.source(self.ctrl._frame_path)
@@ -8315,24 +7964,18 @@ class _ElectricalUnitGenerator(_ProtectionGenerator, _ControlGenerator):
         return [*self.unit_members(), *self._adc_members()]
 
     def state_expression(self, _part: Any, local: str) -> str:
-        protected = self.protection_state(local)
-        if protected is not None:
-            return protected
-        expression = self._adc_state_expression(local)
-        if expression is not None:
-            return expression
+        for expression in (self.protection_state(local), self._adc_state_expression(local)):
+            if expression is not None:
+                return expression
         raise KeyError(local)
 
     def sense_method(self):
-        lines = [f"bool sense_{self.tag}(double t) {{",
-                 *("    " + line for line in self._adc_sense_lines())]
+        sense = self._adc_sense_lines()
         voltage = self.model.observation(self.name + ".u_g")
         dc = self.model.observation(self.name + ".u_dc")
-        lines += ["    " + line for line in self._clock_lines(
+        return "\n".join([f"bool sense_{self.tag}(double t) {{", *_indent([*sense, *self._clock_lines(
             f"sampled_protect_{self.tag}(t, std::abs({voltage}) / {_number(self.cfg.dc_base.v)}, "
-            f"0.0, {dc} / {_number(self.cfg.dc_base.v)} - 1.0, true);")]
-        lines += ["    return false;", "}"]
-        return "\n".join(lines)
+            f"0.0, {dc} / {_number(self.cfg.dc_base.v)} - 1.0, true);"), "return false;"]), "}"])
 
     def actuate_method(self):
         lines = [f"bool actuate_{self.tag}(double t) {{", *self._pending_trip_lines()]
@@ -8419,10 +8062,7 @@ class _GraphUnitGenerator(_ElectricalUnitGenerator):
 
     def _command_registers(self) -> tuple[_Expression, ...]:
         output = SimpleNamespace(commands={
-            port: _Expression(
-                self.source(port),
-                "complex" if self.graph.interface.outputs[port].complex_value else "real",
-            )
+            port: _port_expression(self.source(port), self.graph.interface.outputs[port])
             for port in self.graph.outputs
         })
         return tuple(_Expression.of(value) for value in self.bridge.command_registers(output))
@@ -8434,25 +8074,17 @@ class _GraphUnitGenerator(_ElectricalUnitGenerator):
 
     def controller_method(self) -> str:
         dc = self.model.observation(self.name + ".u_dc")
-        lines = [f"void controller_{self.tag}(double t) {{"]
-        lines += ["    " + line for line in self._rms_sample_lines()]
-        lines += ["    " + line for line in self._sampled_measurement_lines()]
-        lines += ["    " + line for line in self._sampled_loop_lines()]
+        lines = [f"void controller_{self.tag}(double t) {{", *_indent([
+            *self._rms_sample_lines(), *self._sampled_measurement_lines(), *self._sampled_loop_lines()])]
         for index, duty in enumerate(self._command_registers()):
             lines.append(f"    {self.m('pending_d')}[{index}] = {duty.code};")
         lines += self._dead_time_compensation_lines(self.m("pending_d"), "    ")
-        lines += ["    " + line for line in self._log_lines()]
-        lines += [
-            f"    sampled_protect_{self.tag}(t, "
-            f"std::abs({self._measurement_name('meas.voltage')}) / "
-            f"{_number(self.cfg.dc_base.v)}, {self._frequency_deviation()}, "
-            f"{dc} / "
-            f"{_number(self.cfg.dc_base.v)} - 1.0, {self.m('startup_complete')});",
-            f"    {self.m('pending_on')} = {self.m('startup_run')};",
-            f"    {self.m('pending_valid')} = true;",
-            "}",
-        ]
-        return "\n".join(lines)
+        lines += _indent(self._log_lines())
+        lines.append(f"    sampled_protect_{self.tag}(t, "
+                     f"std::abs({self._measurement_name('meas.voltage')}) / "
+                     f"{_number(self.cfg.dc_base.v)}, {self._frequency_deviation()}, {dc} / "
+                     f"{_number(self.cfg.dc_base.v)} - 1.0, {self.m('startup_complete')});")
+        return self._controller_end(lines)
 
     members = _ControlGenerator.members  # not the controller-less members
     state_expression = _ControlGenerator.state_expression  # not the controller-less mapping
@@ -8465,14 +8097,9 @@ class _GraphUnitGenerator(_ElectricalUnitGenerator):
             lines.append(f"{self.m('gates')} = {effective};")
         else:
             active = f"{self.m('active')}[{self.width}] != 0.0"
-            lines.append(
-                f"{self.m('gates')} = {self._stage_condition(active)};"
-            )
+            lines.append(f"{self.m('gates')} = {self._stage_condition(active)};")
             if self.unit.branch_f is None:
-                lines.append(
-                    f"if (!{self.m('gates')}) "
-                    f"{self._hold()} = {_literal(self.topology.zero)};"
-                )
+                lines.append(self._blocked_hold(self._hold()))
         return lines + self._terminal_lines
 
     def sense_method(self) -> str:
@@ -8484,7 +8111,7 @@ class _GraphUnitGenerator(_ElectricalUnitGenerator):
             f"    0.0, {dc} / {_number(self.cfg.dc_base.v)} - 1.0,",
             f"    {self._startup_complete()});")
         return "\n".join([f"bool sense_{self.tag}(double t) {{",
-                          *("    " + line for line in lines), "    return false;", "}"])
+                          *_indent([*lines, "return false;"]), "}"])
 
 def _controller_implementation(controller: Any, *operations: str) -> type:
     """Check the execution callbacks replaced by a native target and their dependencies."""
@@ -8528,15 +8155,8 @@ class _CppGenerator:
             for label, targets in self.model._zoh_targets.items()
         }
         self.name = name
-        internal = tuple(dict.fromkeys(
-            path
-            for change in self.p.changes
-            for path in change.values
-            if path not in change.connections
-        ))
         self.runtime = _RuntimeParameters(
-            self.p, variables, internal=internal, exclude=exclude
-        )
+            self.p, variables, internal=_event_parameters(self.p), exclude=exclude)
         if self.runtime.tracked:
             from .syntax import validate
 
@@ -8574,16 +8194,10 @@ class _CppGenerator:
         """Resolve the ordinary initial-state contract against parameterized source values."""
         if not self.runtime.tracked:
             return self.simulation._initial_values(self.p.simulation.initial.t)
-        system = copy.copy(self.system)
-        system.units = {}
-        for name, unit in self.system.units.items():
-            view = copy.copy(unit)
-            view.cfg = self.runtime.copy(unit.cfg)
-            system.units[name] = view
-        system.sources = {}
+        system = _view(self.system, sources={}, units={
+            name: _view(unit, cfg=self.runtime.copy(unit.cfg)) for name, unit in self.system.units.items()})
         t0 = self.p.simulation.initial.t
         for name, source in self.system.sources.items():
-            view = copy.copy(source)
             if ACVoltageSource.uses_standard_outputs(source.set_outputs):
                 expression = model._source_equations(source, _number(t0))["voltage"]
             else:
@@ -8597,13 +8211,9 @@ class _CppGenerator:
             )
             # The normal preset resolver asks the source for its value once. Its AOT source
             # adapter has already evaluated that same expression at the initial instant.
-            view.set_outputs = lambda _t: None
-            view.output = copy.copy(source.output)
-            view.output.voltage = value
-            system.sources[name] = view
-        simulation = copy.copy(self.simulation)
-        simulation.system, simulation.p = system, self.p
-        return simulation._initial_values(t0)
+            system.sources[name] = _view(source, set_outputs=lambda _t: None,
+                                         output=_view(source.output, voltage=value))
+        return _view(self.simulation, system=system, p=self.p)._initial_values(t0)
 
     def _state_layout(self, model: _ModelGenerator,
                       generators: dict[str, _ControlGenerator]) -> tuple[list[str], list[str]]:
@@ -8689,22 +8299,17 @@ class _CppGenerator:
                         start, duration, _law = source_ramp
                         lines += [f"{start} = t;", f"{duration} = {_number(action.ramp)};"]
                     lines += generator.command_lines(on, action.ramp)
-                elif section == "sources":
-                    branch = self.system.sources[target].branch
-                    lines += model.breaker_lines(branch, "false" if on else "true")
+                    continue
+                if section == "sources":
+                    breakers = (self.system.sources[target].branch,)
                 elif section == "branches":
-                    branch = self.system.branches[target]
-                    lines += model.breaker_lines(branch, "false" if on else "true")
+                    breakers = (self.system.branches[target],)
                 else:
-                    element = self.system.named_elements[target]
-                    breakers = getattr(element, "breakers", ())
+                    breakers = getattr(self.system.named_elements[target], "breakers", ())
                     if not breakers:
                         raise TypeError(f"C++ export: connection variable {path!r} has no static breaker")
-                    lines += [
-                        line
-                        for branch in breakers
-                        for line in model.breaker_lines(branch, "false" if on else "true")
-                    ]
+                for branch in breakers:
+                    lines += model.breaker_lines(branch, "false" if on else "true")
             changed: list[str] = []
             for path, value in action.values.items():
                 if path in action.connections:
@@ -8717,7 +8322,7 @@ class _CppGenerator:
                 write_parameter, member = consumers.get(path, (True, None))
                 if write_parameter:
                     lines.append(f"parameters.{item.member} = {_literal(value)};")
-                    if item.derived or isinstance(item.default, bool):
+                    if item.given:
                         lines.append(f"parameters.given_{item.member} = true;")
                     changed.append(path)
                 if member is not None:
@@ -8725,8 +8330,7 @@ class _CppGenerator:
             lines.extend(self.runtime.refresh_assignments(changed))
             if changed and self.runtime.guards:
                 lines.append("validate_parameters();")
-            cases += [f"        case {index}:", *["            " + line for line in lines],
-                      "            break;"]
+            cases += [f"        case {index}:", *_indent([*lines, "break;"], " " * 12)]
         times = [item[0] for item in actions]
         return times, "\n".join(cases)
 
@@ -8762,6 +8366,12 @@ class _CppGenerator:
         return _cpp_string("t" + "".join("," + name for name in names) + "\n")
 
     @staticmethod
+    def _csv_stream(stream: str, file: str) -> list[str]:
+        return [f"CsvStream {stream}(out / {_cpp_string(file)});",
+                f"if (!{stream}) throw std::runtime_error(\"cannot open {file}\");",
+                f"{stream}.precision(csv_precision);"]
+
+    @staticmethod
     def _csv_values(stream: str, expressions: list[str], indent: str = "") -> str:
         lines = [f"{indent}{stream} << t;"]
         lines += [f"{indent}{stream} << ',' << ({expression});" for expression in expressions]
@@ -8780,8 +8390,7 @@ class _CppGenerator:
             return lines
 
         body = model.body(all_outputs=True, after_rhs=audit)
-        return "\n".join(["auto energy_sample(double t) {", "    State dy{};",
-                          *("    " + line for line in body), "}"]), columns
+        return "\n".join(["auto energy_sample(double t) {", *_indent(["State dy{};", *body]), "}"]), columns
 
     def _circuit_boundaries(self, model):
         """Lower the same command-boundary reconciliation as System.reconcile_circuits."""
@@ -8841,10 +8450,9 @@ class _CppGenerator:
         values: list[str] = []
 
         def product(record_a: Any, field_a: str, record_b: Any, field_b: str) -> str:
-            a, b = model.value(record_a, field_a), model.value(record_b, field_b)
-            kinds = (model.record_types[id(record_a), field_a],
-                     model.record_types[id(record_b), field_b])
-            return f"std::real(({a}) * std::conj({b}))" if "complex" in kinds else f"(({a}) * ({b}))"
+            a, b = model.field_expression(record_a, field_a), model.field_expression(record_b, field_b)
+            return (f"std::real(({a.code}) * std::conj({b.code}))" if "complex" in (a.kind, b.kind)
+                    else f"(({a.code}) * ({b.code}))")
 
         default_terms: list[list[str]] = [[] for _ in range(plan.n_defaults)]
         for transfer in plan.transfers:
@@ -8853,7 +8461,7 @@ class _CppGenerator:
             default_terms[transfer.default_index].append(
                 f"-({_number(transfer.coefficient)}) * ({term})"
             )
-        into_default = [" + ".join(terms) if terms else "0.0" for terms in default_terms]
+        into_default = [_sum(terms) for terms in default_terms]
 
         def powers(check: Any) -> tuple[str, str]:
             sub = check.subsystem
@@ -8862,29 +8470,24 @@ class _CppGenerator:
                 circuit = getattr(owner, "_circuit", None)
                 component = getattr(owner, "equation_owner", owner)
                 if circuit is not None and component is not owner:
-                    supplied = (
-                        model.trace_circuit_component_power(
-                            circuit, component, supplied=True,
-                        )
-                        if getattr(owner, "_supply", None) is not None
-                        else model.trace_scalar_method(component, "supplied_power")
-                    )
-                    dissipated = (
-                        model.trace_circuit_component_power(
-                            circuit, component, supplied=False,
-                        )
-                        if getattr(owner, "_loss", None) is not None
-                        else model.trace_scalar_method(component, "dissipated_power")
-                    )
-                    return supplied, dissipated
+                    return tuple(
+                        model.trace_circuit_component_power(circuit, component, supplied=supplied)
+                        if getattr(owner, attribute, None) is not None
+                        else model.trace_scalar_method(component, method)
+                        for supplied, attribute, method in ((True, "_supply", "supplied_power"),
+                                                            (False, "_loss", "dissipated_power")))
                 attributes = model._equation_attributes(sub)
-                return (model.trace_scalar_method(sub, "supplied_power", attributes),
-                        model.trace_scalar_method(sub, "dissipated_power", attributes))
+                return tuple(model.trace_scalar_method(sub, method, attributes)
+                             for method in ("supplied_power", "dissipated_power"))
             except Exception as exc:
                 raise TypeError(
                     f"C++ export: cannot lower the energy equation of {check.name!r} "
                     f"({type(sub).__name__}): {exc}"
                 ) from exc
+
+        def derivative_value(index: int, complex_value: bool) -> _Expression:
+            return (_Expression(f"Complex{{dy[{index}], dy[{index + 1}]}}", "complex") if complex_value
+                    else _Expression(f"dy[{index}]", "real"))
 
         def add_impulsive_columns(check: Any) -> None:
             if not hasattr(check.subsystem, "impulsive_dissipated_energy"):
@@ -8918,12 +8521,11 @@ class _CppGenerator:
             energy_terms, rate_terms = [], []
             for storage in check.storage:
                 state = model.value(storage.record, storage.field)
+                derivative = derivative_value(storage.index, storage.complex_value).code
                 if storage.complex_value:
-                    derivative = f"Complex{{dy[{storage.index}], dy[{storage.index + 1}]}}"
                     norm = f"std::norm({state})"
                     rate = f"std::real(({state}) * std::conj({derivative}))"
                 else:
-                    derivative = f"dy[{storage.index}]"
                     norm = f"({state}) * ({state})"
                     rate = f"({state}) * ({derivative})"
                 coefficient = model.storage_coefficients.get(
@@ -8931,25 +8533,14 @@ class _CppGenerator:
                 energy_terms.append(f"0.5 * {_number(coefficient)} * ({norm})")
                 rate_terms.append(f"{_number(coefficient)} * ({rate})")
             if check.spec.stored_energy is not None:
-                derivatives = {
-                    name: _Expression(
-                        f"Complex{{dy[{index}], dy[{index + 1}]}}" if complex_value
-                        else f"dy[{index}]",
-                        "complex" if complex_value else "real",
-                    )
-                    for name, index, complex_value in check.energy_states
-                }
+                derivatives = {name: derivative_value(index, complex_value)
+                               for name, index, complex_value in check.energy_states}
                 component = getattr(check.subsystem, "equation_owner", check.subsystem)
                 attributes = model._equation_attributes(component)
                 energy_terms.append(model.trace_scalar_call(
-                    component, "stored_energy", _Expression("t", "real"),
-                    attributes=attributes,
-                ))
+                    component, "stored_energy", _TIME, attributes=attributes))
                 rate_terms.append(model.trace_scalar_call(
-                    component, "stored_energy_rate",
-                    _Expression("t", "real"), derivatives,
-                    attributes=attributes,
-                ))
+                    component, "stored_energy_rate", _TIME, derivatives, attributes=attributes))
             port_terms = []
             for port in check.ports:
                 fields = (model.physical_port_fields[id(port.port)] if port.port is not None else
@@ -8959,11 +8550,11 @@ class _CppGenerator:
                     f"{_number(port.coefficient)} * ({product(*fields)})")
             supplied, dissipated = powers(check)
             lines += [
-                f"    const double {tag}_energy = {' + '.join(energy_terms) if energy_terms else '0.0'};",
-                f"    const double {tag}_in = {' + '.join(port_terms) if port_terms else '0.0'};",
+                f"    const double {tag}_energy = {_sum(energy_terms)};",
+                f"    const double {tag}_in = {_sum(port_terms)};",
                 f"    const double {tag}_supplied = {supplied};",
                 f"    const double {tag}_dissipated = {dissipated};",
-                f"    const double {tag}_rate = {' + '.join(rate_terms) if rate_terms else '0.0'};",
+                f"    const double {tag}_rate = {_sum(rate_terms)};",
                 f"    const double {tag}_residual = {tag}_in + {tag}_supplied - {tag}_dissipated - {tag}_rate;",
                 f"    total_energy += {tag}_energy; total_supplied += {tag}_supplied; total_dissipated += {tag}_dissipated;",
                 f"    tellegen += {tag}_in; max_residual = std::max(max_residual, std::abs({tag}_residual));",
@@ -8990,16 +8581,11 @@ class _CppGenerator:
             name: model.unit_generator(name, unit)
             for name, unit in self.system.units.items()
         }
-        sampled = {name: generator for name, generator in generators.items()
-                   if not self.system.units[name].continuous}
-        continuous = {name: generator for name, generator in generators.items()
-                      if self.system.units[name].continuous}
-        for sub in self.model.subsystems:
-            if id(sub) in model.equation_bindings and id(sub) not in model.equation_references:
-                model.equation_references[id(sub)] = model._equation_clone(sub)
+        sampled, continuous = ({name: generator for name, generator in generators.items()
+                                if bool(self.system.units[name].continuous) is flag}
+                               for flag in (False, True))
         unit_names = tuple(self.system.units)
-        state_names = self.model.state_labels()
-        initial = self.model.get_initial_values().tolist()
+        initial = [0.0] * self.model.n_states  # every entry is set from _state_ops below
         initialized = self._initial_values(model)
         event_tags, event_members, event_methods, discrete_initialization = [], [], [], []
         t0 = self.p.simulation.initial.t
@@ -9013,8 +8599,7 @@ class _CppGenerator:
             event_members += [
                 f"long long {tag}_index = {index};",
                 f"bool {tag}_pending = false;",
-                *(f"{_CPP_TYPES[model.record_types[id(subsystem.state), field]]} "
-                  f"{tag}_next_{position} = {{}};"
+                *(f"{model.field_type(subsystem.state, field)} {tag}_next_{position} = {{}};"
                   for position, field in enumerate(subsystem.get_state())),
             ]
             event_methods.append("\n".join([
@@ -9022,19 +8607,15 @@ class _CppGenerator:
                 f"{_number(clock.at(_Expression(f'{tag}_index', 'real')))}; }}",
                 f"bool sense_{tag}(double t) {{",
                 f"    {tag}_pending = next_{tag}() <= t + time_eps;",
-                f"    if ({tag}_pending) {{",
-                *(f"        {tag}_next_{position} = {value.code};"
-                  for position, (_target, value) in enumerate(assignments)),
-                "    }",
+                *_block(f"if ({tag}_pending)", [f"{tag}_next_{position} = {value.code};"
+                                                for position, (_target, value) in enumerate(assignments)],
+                        "    "),
                 "    return false;",
                 "}",
                 f"bool actuate_{tag}(double) {{",
-                f"    if ({tag}_pending) {{",
-                *(f"        {target} = {tag}_next_{position};"
-                  for position, (target, _value) in enumerate(assignments)),
-                f"        ++{tag}_index;",
-                f"        {tag}_pending = false;",
-                "    }",
+                *_block(f"if ({tag}_pending)", [*(f"{target} = {tag}_next_{position};"
+                                                  for position, (target, _value) in enumerate(assignments)),
+                                                f"++{tag}_index;", f"{tag}_pending = false;"], "    "),
                 "    return false;",
                 "}",
             ]))
@@ -9050,18 +8631,14 @@ class _CppGenerator:
         for record, field, index, complex_value in self.model._state_ops:
             key = state_names_by_record[id(record), field]
             value = initialized.get(key, self.runtime.initial_value(record, field))
-            initial[index] = value.real if complex_value else value
-            if complex_value:
-                initial[index + 1] = value.imag
+            initial[index:index + 1 + complex_value] = ((value.real, value.imag) if complex_value
+                                                        else (value,))
         public_names, state_values = self._state_layout(model, generators)
         labels = ",\n        ".join(_cpp_string(name) for name in public_names)
         values = ", ".join(_number(value) for value in initial)
-        projection_lines = []
-        for index, lower, upper in self.model._state_bounds:
-            if lower is not None:
-                projection_lines.append(f"y[{index}] = std::max(y[{index}], {_number(lower)});")
-            if upper is not None:
-                projection_lines.append(f"y[{index}] = std::min(y[{index}], {_number(upper)});")
+        projection_lines = [f"y[{index}] = std::{function}(y[{index}], {_number(bound)});"
+                            for index, lower, upper in self.model._state_bounds
+                            for function, bound in (("max", lower), ("min", upper)) if bound is not None]
         for project in self.model._state_projections:
             projection_lines.extend(model.trace_transition(project.__self__, "project_state", timed=False))
         projection_body = "\n        ".join(projection_lines)
@@ -9078,25 +8655,17 @@ class _CppGenerator:
                 "commutating subsystems"
             )
         diode_current_states = diode_conduction.current_states
-        diode_blocking_guards = []
-        for subsystem, _index in diode_current_states:
+
+        def gated_method(subsystem, name):
             enabled = model.enabled_by.get(id(subsystem))
-            attributes = ({"enabled": _Expression(enabled, "bool")}
-                          if enabled is not None else None)
-            guard = model.trace_solver_method(
-                subsystem, "diode_blocks_reverse_current", attributes
-            )
-            diode_blocking_guards.append(guard)
-        solver_step_limits = []
-        for subsystem in self.model.subsystems:
-            if not callable(getattr(subsystem, "solver_maximum_step", None)):
-                continue
-            enabled = model.enabled_by.get(id(subsystem))
-            attributes = ({"enabled": _Expression(enabled, "bool")}
-                          if enabled is not None else None)
-            solver_step_limits.append(model.trace_solver_method(
-                subsystem, "solver_maximum_step", attributes
-            ))
+            return model.trace_solver_method(
+                subsystem, name, None if enabled is None else {"enabled": _Expression(enabled, "bool")})
+
+        diode_blocking_guards = [gated_method(subsystem, "diode_blocks_reverse_current")
+                                 for subsystem, _index in diode_current_states]
+        solver_step_limits = [gated_method(subsystem, "solver_maximum_step")
+                              for subsystem in self.model.subsystems
+                              if callable(getattr(subsystem, "solver_maximum_step", None))]
         commutation_margins, commutation_times, commutation_transitions = [], [], []
         for sub in diode_conduction.commutating:
             commutation_margins.append(model.trace_solver_method(sub, "commutation_margin"))
@@ -9104,9 +8673,7 @@ class _CppGenerator:
                                     if callable(getattr(sub, "next_commutation_time", None))
                                     else "std::numeric_limits<double>::infinity()")
             commutation_transitions.append(model.trace_transition(sub, "commutate"))
-        native_conduction = bool(
-            diode_current_states or commutation_margins
-        )
+        native_conduction = bool(diode_current_states or commutation_margins)
         boundary_members, boundary_method = self._circuit_boundaries(model)
         boundary_call = "reconcile_circuits(t);" if boundary_method else ""
         raw_projection_call = "" if native_conduction else projection_call
@@ -9144,18 +8711,10 @@ class _CppGenerator:
         structure = self.model.linear_structure()
         # A custom model without an assembled partition factors its Newton matrix whole.
         groups, interface = ((), ()) if structure is None else (structure.groups, structure.interface)
-        circuit_plans = tuple(
-            circuit._structure_plan for circuit in self.system.circuits
-            if circuit._structure_plan is not None
-        )
         solver_check_plans = tuple(
-            plan for plan in circuit_plans
-            if plan.local_to_model.size
-        )
-        stiff_fallback = (
-            isinstance(self.simulation.solver, FixedStepSolver)
-            and bool(solver_check_plans)
-        )
+            circuit._structure_plan for circuit in self.system.circuits
+            if circuit._structure_plan is not None and circuit._structure_plan.local_to_model.size)
+        stiff_fallback = isinstance(self.simulation.solver, FixedStepSolver) and bool(solver_check_plans)
         uses_implicit_linearization = native_implicit or stiff_fallback
         mode_size = 0
         mode_lines: list[str] = []
@@ -9263,15 +8822,14 @@ class _CppGenerator:
         sense = [f"if (sense_{tag}(t)) sync(t);" for tag in owner_tags]
         actuate = [f"trip_now = actuate_{tag}(t) || trip_now;" for tag in owner_tags]
         protect = [f"trip_now = protect_{generators[name].tag}(t) || trip_now;" for name in unit_names]
-        adc_accumulate = [generator.adc_accumulate_call("t")
-                          for generator in generators.values()]
-        adc_accumulate = [line for line in adc_accumulate if line]
+        adc_calls = {name: call for name, generator in generators.items()
+                     if (call := generator.adc_accumulate_call("t"))}
+        adc_accumulate = list(adc_calls.values())
         # A window integrates where the circuit changes, where its own unit samples, and
         # before a trip changes the plant.
         adc_nodes = [
             f"if (circuit_due{' || std::min({' + ', '.join(clocks[name]) + '}) <= t + time_eps' if name in clocks else ''}) {call}"
-            for name, generator in generators.items()
-            if (call := generator.adc_accumulate_call("t"))]
+            for name, call in adc_calls.items()]
         adc_seed = [line for generator in generators.values()
                     for line in generator.adc_seed_lines()]
         adc_initialization = [line for generator in generators.values()
@@ -9291,26 +8849,17 @@ class _CppGenerator:
         output = self.p.simulation.output
         output_precision = self.runtime.value("simulation.output.precision", output.precision)
         resolved_template, resolved_replacements = self.runtime.resolved_template(
-            self.simulation.interface_text,
-        )
+            self.simulation.interface_text)
         resolved_text = _cpp_string(resolved_template)
         resolved_replace = "\n    ".join(
             f"replace_all(text, {_cpp_string(marker)}, {expression});"
             for marker, expression in resolved_replacements
         )
-        plant_names, plant_values = (
-            self._signal_layout(model, generators) if output.signals else ([], [])
-        )
-        plant_snapshot = (self._csv_values("plant", plant_values, "                ")
-                          if output.signals else "")
-        signal_declarations: list[str] = []
-        signal_headers: list[str] = []
-        sampled_ctrl_rows: list[str] = []
-        continuous_ctrl_rows: list[str] = []
+        plant_names, plant_values = self._signal_layout(model, generators) if output.signals else ([], [])
+        plant_snapshot = self._csv_values("plant", plant_values, " " * 16) if output.signals else ""
+        signal_declarations, signal_headers, sampled_ctrl_rows, continuous_ctrl_rows = [], [], [], []
         if output.signals:
-            signal_declarations += ["CsvStream plant(out / \"plant.csv\");",
-                                    "if (!plant) throw std::runtime_error(\"cannot open plant.csv\");",
-                                    "plant.precision(csv_precision);"]
+            signal_declarations += self._csv_stream("plant", "plant.csv")
             signal_headers.append(f"plant << {self._csv_header(plant_names)};")
             for name in unit_names:
                 generator = generators[name]
@@ -9318,9 +8867,7 @@ class _CppGenerator:
                     continue
                 stream = "ctrl_" + _identifier(name)
                 log_names = list(generator.ctrl.log_names())
-                signal_declarations += [f"CsvStream {stream}(out / {_cpp_string('ctrl.' + name + '.csv')});",
-                                        f"if (!{stream}) throw std::runtime_error(\"cannot open ctrl.{name}.csv\");",
-                                        f"{stream}.precision(csv_precision);"]
+                signal_declarations += self._csv_stream(stream, f"ctrl.{name}.csv")
                 signal_headers.append(f"{stream} << {self._csv_header(log_names)};")
                 expressions = [generator.m("log_" + key) for key in log_names]
                 row = self._csv_values(stream, expressions, "                ")
@@ -9346,15 +8893,9 @@ class _CppGenerator:
             line for generator in continuous.values() for line in generator.limit_observation()
         )
         energy_on = bool(energy_method)
-        energy_declarations: list[str] = []
-        energy_header = ""
-        energy_row = ""
+        energy_declarations, energy_header, energy_row = [], "", ""
         if energy_on and output.energy:
-            energy_declarations = [
-                'CsvStream energy(out / "energy.csv");',
-                'if (!energy) throw std::runtime_error("cannot open energy.csv");',
-                'energy.precision(csv_precision);',
-            ]
+            energy_declarations = self._csv_stream("energy", "energy.csv")
             energy_header = f"energy << {self._csv_header(energy_columns)};"
             energy_row = self._csv_values(
                 "energy", [f"energy_values[{index}]" for index in range(len(energy_columns))],
@@ -9370,13 +8911,8 @@ class _CppGenerator:
                 f"    energy_balance_max_rel = std::max(energy_balance_max_rel, energy_values[{len(energy_columns) + 1}]);",
                 "}",
             ])
-        global_tripped = " || ".join(
-            generators[name].m("tripped") for name in unit_names
-        ) or "false"
-        summary_rows: list[str] = []
-        for name in unit_names:
-            generator = generators[name]
-            summary_rows += generator.summary_lines()
+        global_tripped = " || ".join(generators[name].m("tripped") for name in unit_names) or "false"
+        summary_rows = [line for name in unit_names for line in generators[name].summary_lines()]
         for name, sub in zip(self.model.names, self.model.subsystems):
             if callable(getattr(sub, "diagnostics", None)):
                 diagnostics = model._trace(lambda: model._equation_clone(sub).diagnostics())
@@ -9415,45 +8951,28 @@ class _CppGenerator:
         integration_name = "integrate_solver" if native_conduction else "integrate"
         local_limit = bool(solver_step_limits)
         accepted_step = "accept_history(t);" if history_members else ""
-        accepted_implicit = (
-            "accept_history(begin + (k + 1) * h);" if history_members else ""
-        )
+        accepted_implicit = "accept_history(begin + (k + 1) * h);" if history_members else ""
         integration_args = (", double maximum_step = std::numeric_limits<double>::infinity()"
                             if local_limit else "")
         if local_limit:
             fixed_dt = f"std::min({fixed_dt}, maximum_step)"
             adaptive_max_step = f"std::min({adaptive_max_step}, maximum_step)"
+        implicit_solver = partial(
+            _implicit_solver, arguments=integration_args, dt=fixed_dt, atol=adaptive_atol,
+            rtol=adaptive_rtol, projection=raw_projection_call, n_states=self.model.n_states,
+            mode_size=mode_size, groups=groups, interface=interface, accepted=accepted_implicit)
         if implicit:
-            solver_code = _implicit_solver(solver.method, integration_name, integration_args,
-                                           fixed_dt, adaptive_atol, adaptive_rtol, raw_projection_call,
-                                           n_states=self.model.n_states,
-                                           mode_size=mode_size,
-                                           groups=groups, interface=interface,
-                                           accepted=accepted_implicit)
+            solver_code = implicit_solver(solver.method, integration_name)
         elif fixed:
             step_code = _fixed_step(solver.method, accepted_step)
             if stiff_fallback:
-                implicit_code = _implicit_solver(
-                    "radau", "integrate_stiff", integration_args,
-                    fixed_dt, adaptive_atol, adaptive_rtol, raw_projection_call,
-                    n_states=self.model.n_states,
-                    mode_size=mode_size,
-                    groups=groups, interface=interface,
-                    accepted=accepted_implicit,
-                )
+                implicit_code = implicit_solver("radau", "integrate_stiff")
                 step_check_code = _explicit_step_check(solver.method, [
-                    (
-                        plan.circuit.n_states,
-                        step_check_equations[id(plan)],
-                        step_check_layout[id(plan.circuit.netlist)],
-                        step_check_regions[id(plan.circuit.netlist)],
-                    )
-                    for plan in solver_check_plans
-                ])
-                stiff_call = (
-                    "integrate_stiff(t, target, maximum_step);"
-                    if local_limit else "integrate_stiff(t, target);"
-                )
+                    (plan.circuit.n_states, step_check_equations[id(plan)],
+                     step_check_layout[id(plan.circuit.netlist)],
+                     step_check_regions[id(plan.circuit.netlist)])
+                    for plan in solver_check_plans])
+                stiff_call = f"integrate_stiff(t, target{', maximum_step' if local_limit else ''});"
                 stiffness = f'''{implicit_code}
 {step_check_code}
 '''
@@ -9519,14 +9038,10 @@ class _CppGenerator:
         {raw_projection_call}
         t = target;
     }}'''
-        step_limit_code = ""
         if local_limit:
-            limit_callbacks = [
-                f"double solver_maximum_step_{k}() {{ return {value}; }}"
-                for k, value in enumerate(solver_step_limits)
-            ]
-            step_limit_code = "\n".join([
-                *limit_callbacks,
+            solver_code += "\n" + "\n".join([
+                *(f"double solver_maximum_step_{k}() {{ return {value}; }}"
+                  for k, value in enumerate(solver_step_limits)),
                 "double solver_maximum_step() {",
                 "    double value = std::numeric_limits<double>::infinity();",
                 *(f"    value = std::min(value, solver_maximum_step_{k}());"
@@ -9536,7 +9051,6 @@ class _CppGenerator:
                 "    return value;",
                 "}",
             ])
-            solver_code += "\n" + step_limit_code
         advance_method = "integrate"
         if local_limit and not native_conduction:
             solver_code += (
@@ -9547,25 +9061,25 @@ class _CppGenerator:
         diode_declaration = ""
         conduction_sync = ""
         if native_conduction:
+            def dispatch(signature: str, cases: Iterable[str], default: str) -> list[str]:
+                return [f"{signature} {{ switch (index) {{",
+                        *(f"case {k}: {case}" for k, case in enumerate(cases)), f"default: {default} }} }}"]
+
+            infinite = "return std::numeric_limits<double>::infinity();"
             callbacks = [f"bool diode_blocks_reverse_current_{k}() {{ return {guard}; }}"
                          for k, guard in enumerate(diode_blocking_guards)]
-            callbacks += ["double commutation_margin(std::size_t index, double t) { switch (index) {",
-                          *[f"case {k}: return {expression};"
-                            for k, expression in enumerate(commutation_margins)],
-                          "default: return std::numeric_limits<double>::infinity(); } }"]
-            callbacks += ["double commutation_next(std::size_t index) { switch (index) {",
-                          *[f"case {k}: return {expression};"
-                            for k, expression in enumerate(commutation_times)],
-                          "default: return std::numeric_limits<double>::infinity(); } }"]
-            callbacks += ["void commutate(std::size_t index, double t) { switch (index) {",
-                          *[f"case {k}: {{ " + " ".join(lines) + "; break; }"
-                            for k, lines in enumerate(commutation_transitions)],
-                          "default: break; } }"]
+            callbacks += dispatch("double commutation_margin(std::size_t index, double t)",
+                                  (f"return {expression};" for expression in commutation_margins), infinite)
+            callbacks += dispatch("double commutation_next(std::size_t index)",
+                                  (f"return {expression};" for expression in commutation_times), infinite)
+            callbacks += dispatch("void commutate(std::size_t index, double t)",
+                                  (f"{{ {' '.join(lines)}; break; }}" for lines in commutation_transitions),
+                                  "break;")
             raw = "sim.integrate_solver(at, end);"
             if local_limit:
                 raw = ("sim.sync(begin); "
                        "sim.integrate_solver(at, end, sim.solver_maximum_step());")
-            tolerance = model._trace(lambda: commutation_tolerance(_Expression("t", "real"))).code
+            tolerance = model._trace(lambda: commutation_tolerance(_TIME)).code
             probe = (self.runtime.value("simulation.solver.dt", solver.dt) if fixed else
                      self.runtime.value("simulation.solver.max_step", solver.max_step))
             callbacks.append(f"double commutation_probe() const {{ return {probe}; }}")
@@ -9602,9 +9116,7 @@ class _CppGenerator:
         # inline the configured RHS and remove unused output paths without crossing a library ABI.
         action_times, action_cases = self._actions(model, generators)
         times = ", ".join(_number(value) for value in action_times)
-        parameter_domains = " || ".join(
-            f"key == {_cpp_string(name)}" for name in PARAMETER_DOMAINS
-        )
+        parameter_domains = " || ".join(f"key == {_cpp_string(name)}" for name in PARAMETER_DOMAINS)
         observation_members, observation_assignments = model.observation_code()
         members = "\n    ".join([*member_lines, *observation_members])
         observations = "\n        ".join(observation_assignments)
@@ -9652,7 +9164,7 @@ class _CppGenerator:
 namespace peslite_generated {{
 
 using Complex = std::complex<double>;
-constexpr std::size_t state_count = {len(state_names)};
+constexpr std::size_t state_count = {self.model.n_states};
 using State = std::array<double, state_count>;
 constexpr double pi = 3.141592653589793238462643383279502884;
 constexpr double time_eps = {_number(TIME_EPS)};
@@ -10072,6 +9584,12 @@ int main(int argc, char** argv) {{
         return source
 
 
+def _event_parameters(p: Any) -> tuple[str, ...]:
+    """Parameter paths written by file events, apart from connection commands."""
+    return tuple(dict.fromkeys(path for change in p.changes for path in change.values
+                               if path not in change.connections))
+
+
 def _prepare_export(simulation, variables, reusable, *, params=None):
     """Rebuild privately and record the ordinary factories for either C++ target."""
     from ..solver.simulation import Simulation
@@ -10081,13 +9599,7 @@ def _prepare_export(simulation, variables, reusable, *, params=None):
             "C++ export cannot safely reconstruct supplied instances; use parts factories instead"
         )
     p = simulation.p if params is None else params
-    event_parameters = {
-        path
-        for change in p.changes
-        for path in change.values
-        if path not in change.connections
-    }
-    parameterized = bool(variables or event_parameters)
+    parameterized = bool(variables or _event_parameters(p))
     initializations = []
     recorder = lambda part, factory, parameters: initializations.append((part, factory, parameters))
     token = _PARAMETER_RECORDER.set(recorder if parameterized else None)
@@ -10107,24 +9619,21 @@ def _parameter_generator(prepared, name, variables, initializations, *, constant
     variables = tuple("all" if path == "common" else path for path in variables)
     generator = _CppGenerator(prepared, name, variables, initializations)
     excluded = set(constants(generator.runtime)) if constants is not None else set()
-    model = None
+    model = _ModelGenerator(prepared, generator.runtime, zoh_initial=generator.zoh_initial) if common else None
     diagnostics = []
-    if common:
-        model = _ModelGenerator(
-            prepared, generator.runtime, zoh_initial=generator.zoh_initial
-        )
-        sensitive = {path for item in model.diagnostics for path in item["parameters"]}
-        if sensitive:
-            diagnostics.append({
-                "code": "common-constants",
-                "parameters": tuple(sorted(sensitive)),
-                "message": "common keeps detected structure-sensitive parameters constant: "
-                + ", ".join(sorted(sensitive)),
-            })
-            excluded.update(sensitive)
+    sensitive = {path for item in model.diagnostics for path in item["parameters"]} if common else ()
+    if sensitive:
+        diagnostics.append({
+            "code": "common-constants",
+            "parameters": tuple(sorted(sensitive)),
+            "message": "common keeps detected structure-sensitive parameters constant: "
+            + ", ".join(sorted(sensitive)),
+        })
+        excluded.update(sensitive)
     if excluded:
         generator = _CppGenerator(prepared, name, variables, initializations, exclude=excluded)
-        model = None
+    if model is None or excluded:
+        model = _ModelGenerator(prepared, generator.runtime, zoh_initial=generator.zoh_initial)
     return generator, model, diagnostics
 
 
@@ -10163,13 +9672,7 @@ def _export_cpp(simulation: Any, out_dir: Path, name: str,
     # Capture held inputs only after the ordinary Python initialization contract has restored
     # states, selected circuit modes and refreshed every same-time sampled value.
     generator, generated_model, diagnostics = _parameter_generator(
-        prepared, name, variables, initializations
-    )
-
-    if generated_model is None:
-        generated_model = _ModelGenerator(
-            prepared, generator.runtime, zoh_initial=generator.zoh_initial
-        )
+        prepared, name, variables, initializations)
     code = generator.source(generated_model)
     out_dir.mkdir(parents=True, exist_ok=True)
     source = out_dir / "peslite.cpp"
@@ -10235,14 +9738,10 @@ def compile_source(
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     root = Path(cache_dir) if cache_dir is not None else base / "peslite" / "cpp"
     root.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256()
-    digest.update(source.read_bytes())
-    digest.update(b"\0compiler\0")
-    digest.update(_compiler_identity(command))
-    digest.update(b"\0flags\0")
-    digest.update(b"\0".join(map(os.fsencode, _COMPILE_FLAGS)))
-    digest.update(b"\0platform\0")
-    digest.update(f"{platform.system()}-{platform.machine()}".encode())
+    digest = hashlib.sha256(b"".join((
+        source.read_bytes(), b"\0compiler\0", _compiler_identity(command),
+        b"\0flags\0", b"\0".join(map(os.fsencode, _COMPILE_FLAGS)),
+        b"\0platform\0", f"{platform.system()}-{platform.machine()}".encode())))
     executable = root / digest.hexdigest()
     if executable.is_file():
         return _CppBuild(executable, True)

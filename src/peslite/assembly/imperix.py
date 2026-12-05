@@ -19,7 +19,7 @@ import tempfile
 from types import SimpleNamespace
 
 from .cpp import (_CONTROL_MATH, _CPP_TYPES, _MOVING_WINDOW, _ControlGenerator, _Expression,
-                  _ModelGenerator, _ProtectionGenerator,
+                  _ProtectionGenerator,
                   _controller_implementation, _identifier, _literal, _number,
                   _parameter_generator, _prepare_export, _validate_native_control_graph)
 from .exporter import ExportResult, _exporter, _signal_names
@@ -754,9 +754,6 @@ def _export_imperix(simulation, out_dir, name, variables, reusable, *,
     if missing := set(event_targets) - runtime.by_path.keys():
         raise ValueError("Imperix event target variables must remain tunable: "
                          + ", ".join(sorted(missing)))
-    model = model if model is not None else _ModelGenerator(
-        prepared, runtime, zoh_initial=generator.zoh_initial
-    )
     bindings, adc, clocks, timing, phase, assigned = _bindings(
         prepared, config, model, events=simulation.p.changes)
     period = timing["interrupt_period"]
