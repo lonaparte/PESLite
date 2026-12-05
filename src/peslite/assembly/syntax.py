@@ -21,7 +21,6 @@ import functools
 import json
 import math
 import re
-import sys
 import warnings
 from collections.abc import Mapping, Mapping as _Mapping
 from copy import deepcopy
@@ -29,7 +28,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass, make_dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, UnionType
-from typing import Any, Callable, Literal, Optional, Union, get_args, get_origin, get_type_hints
+from typing import Any, Callable, Literal, Optional, Union, get_args, get_origin
 
 import numpy as np
 import yaml
@@ -59,7 +58,7 @@ from ..solver.integrators import (ADAPTIVE_METHODS, CIRCUIT_MODELS,
                                   EXPLICIT_FIXED_METHODS, FIXED_METHODS,
                                   IMPLICIT_ADAPTIVE_METHODS, IMPLICIT_FIXED_METHODS,
                                   canonical_method)
-from ..solver.model import ConfigError, _parameter_type
+from ..solver.model import ConfigError, _parameter_type, _resolved_hints
 from ..solver.multirate import own_schedule, parse_step
 from ..solver.timing import TIME_EPS, PeriodicClock
 from .events import EVENT_TYPES, NAMED, SWITCHABLE, SWITCHING, events_for
@@ -1771,14 +1770,7 @@ def _build(cls, data: Any, path: str, base: Any, scales: Optional[dict]):
 
 
 # A class's annotations do not change once it is defined; evaluating their strings dominated loading.
-@functools.cache
-def _type_hints(cls: type) -> dict[str, Any]:
-    namespace = {}
-    localns = {}
-    for base in reversed(cls.__mro__):
-        namespace.update(vars(sys.modules[base.__module__]))
-        localns.update(vars(base))
-    return get_type_hints(cls, globalns=namespace, localns=localns)
+_type_hints = functools.cache(_resolved_hints)
 
 
 def _build_fields(cls, data: dict, path: str, base: Any, scales: Optional[dict],

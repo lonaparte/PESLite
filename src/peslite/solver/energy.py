@@ -258,10 +258,6 @@ def re_product(e: Any, f: Any) -> float:
     return (e * f.conjugate()).real
 
 
-def port_power(sub: Any, port: Port) -> float:
-    return port.power(sub)
-
-
 @dataclass
 class SubsystemEnergy:
     name: str
@@ -285,11 +281,6 @@ class EnergyReport:
     t: float
     subsystems: list[SubsystemEnergy] = field(default_factory=list)
     dirac: list[str] = field(default_factory=list)
-
-    @property
-    def defaulted(self) -> list[str]:
-        """Subsystems accounted with the default declaration."""
-        return [s.name for s in self.subsystems if s.kind == "default"]
 
     @property
     def energy(self) -> float:
@@ -391,20 +382,22 @@ class _BalancePlan:
     power_snapshots: tuple[Any, ...]
     n_defaults: int
 
-    def _prepare_power(self) -> None:
-        """Prepare each shared physical power evaluation once for this snapshot."""
+    def _into_default(self) -> list[float]:
+        """Prepare each shared physical power evaluation once for this snapshot, then return the
+        power transferred into each default-declared subsystem."""
         for prepare in self.power_snapshots:
             prepare()
-
-    def powers(self, t: float, y: np.ndarray) -> tuple[float, float]:
-        """Return total continuous supplied and dissipated power without evaluating derivatives."""
-        self.model.sync(t, y)
-        self._prepare_power()
         into_default = [0.0] * self.n_defaults
         for term in self.transfers:
             other = getattr(term.other_record, term.other_field)
             source = getattr(term.source_record, term.source_field)
             into_default[term.default_index] -= term.coefficient * re_product(other, source)
+        return into_default
+
+    def powers(self, t: float, y: np.ndarray) -> tuple[float, float]:
+        """Return total continuous supplied and dissipated power without evaluating derivatives."""
+        self.model.sync(t, y)
+        into_default = self._into_default()
         supplied = dissipated = 0.0
         for check in self.subsystems:
             spec = check.spec
@@ -421,12 +414,7 @@ class _BalancePlan:
         # supplied/dissipated-power methods may still read those outputs, so complete the
         # public-output synchronization promised by balance() before evaluating power.
         self.model.evaluate_outputs(t)
-        self._prepare_power()
-        into_default = [0.0] * self.n_defaults
-        for term in self.transfers:
-            other = getattr(term.other_record, term.other_field)
-            source = getattr(term.source_record, term.source_field)
-            into_default[term.default_index] -= term.coefficient * re_product(other, source)
+        into_default = self._into_default()
 
         report = EnergyReport(t)
         for check in self.subsystems:

@@ -25,7 +25,7 @@ from ..solver.netlist import (QUANTITIES, Capacitor, CurrentSource, Diode,
                               Element as NetlistElement, Inductor, Mode, Netlist, Node,
                               Topology, VoltageSource, _DENSE_GROUP, _Degenerate,
                               _Evaluation, _linear_expression, _numeric_values,
-                              _roles, _UnionFind)
+                              _roles, _tuple_source, _UnionFind)
 
 __all__ = [
     "Port", "ElectricalEndpoint", "Element",
@@ -71,6 +71,13 @@ class UnitTypeSpec:
 UNIT_TYPES: dict[str, UnitTypeSpec] = {}
 
 
+def _lookup(registry: Mapping[str, Any], name: str, where: str, label: str) -> Any:
+    try:
+        return registry[name]
+    except KeyError:
+        raise ConfigError(f"{where}: unknown {label} {name!r}; known: {sorted(registry)}") from None
+
+
 def register_unit_type(name: str, **values: Any) -> UnitTypeSpec:
     """Register one complete unit assembly profile."""
     if name in UNIT_TYPES:
@@ -86,12 +93,7 @@ def register_unit_type(name: str, **values: Any) -> UnitTypeSpec:
 
 
 def unit_type(name: str, where: str = "unit.type") -> UnitTypeSpec:
-    try:
-        return UNIT_TYPES[name]
-    except KeyError:
-        raise ConfigError(
-            f"{where}: unknown unit type {name!r}; known: {sorted(UNIT_TYPES)}"
-        ) from None
+    return _lookup(UNIT_TYPES, name, where, "unit type")
 
 
 @dataclass(frozen=True)
@@ -515,12 +517,7 @@ def register_topology(cls: type) -> type:
 
 def topology_type(name: str, where: str = "bridge.type") -> type:
     """Return a registered bridge topology class by configuration name."""
-    try:
-        return TOPOLOGY_TYPES[name]
-    except KeyError:
-        raise ConfigError(
-            f"{where}: unknown bridge topology {name!r}; known: {sorted(TOPOLOGY_TYPES)}"
-        ) from None
+    return _lookup(TOPOLOGY_TYPES, name, where, "bridge topology")
 
 
 def register_modulator_type(name: str, cls: type) -> type:
@@ -2136,7 +2133,7 @@ class Circuit:
         }
         state_values = self._state_expressions(namespace, "_circuit_runtime_state")
         states = [state_values[index] for index in range(self.n_states)]
-        state_tuple = "(" + ", ".join(states) + ("," if len(states) == 1 else "") + ")"
+        state_tuple = _tuple_source(states)
         body = []
         for item, (component, field, key) in enumerate(self.copies):
             token = f"_circuit_runtime_input_{item}"
@@ -2151,8 +2148,7 @@ class Circuit:
             for state, value in sorted(derivatives.items())
         )
         if self.locate_commutations:
-            selected = tuple(states[int(state)] for state in self.netlist.states)
-            state_values = "(" + ", ".join(selected) + ("," if len(selected) == 1 else "") + ")"
+            state_values = _tuple_source(tuple(states[int(state)] for state in self.netlist.states))
             body.append(
                 "_circuit_runtime[0]._last = _circuit_evaluation("
                 f"_circuit_runtime[1], t, {state_values}, _circuit_result[2], "
@@ -2946,12 +2942,7 @@ def _bind_standalone(component: Any, circuit: Circuit, outputs: Sequence[str]) -
                 values = ()
         body.extend(assignments)
         values = tuple(results) if results else values
-        source = list(body)
-        if values:
-            source.append(
-                "return (" + ", ".join(values)
-                + ("," if len(values) == 1 else "") + ")"
-            )
+        source = [*body, *(("return " + _tuple_source(values),) if values else ())]
         env = dict(namespace)
         _compile_straight_line(env, "<peslite standalone netlist>", (
             (f"{name}(self, t)", source),
@@ -3185,6 +3176,20 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
     subs = list(subsystems.values())
     ports = {id(sub): _ports(sub) for sub in subs}
     bus_of: dict[int, str] = {}
+
+    def name_of(component: Any) -> str:
+        return names.get(id(component), type(component).__name__)
+
+    def label_of(group: list[Port]) -> str:
+        return (next((bus_of[id(port)] for port in group if id(port) in bus_of), None)
+                or f"{name_of(group[0].component)}.{group[0].name}")
+
+    def add_port(port: Port, node: Optional[_Group], owner: str, voltage: Any) -> None:
+        circuit.port_values.append((
+            port, node, circuit.key(f"{owner}.{port.name}.voltage", voltage, output=True),
+            circuit.key(f"{owner}.{port.name}.current", port.current, output=True),
+        ))
+
     members: list[list[Port]] = []
     for bus, group in buses.items():
         connected = list(dict.fromkeys(group))
@@ -3209,7 +3214,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
         (circuit_members if any(id(port.component) in probes for port in group)
          else direct_members).append(group)
     missing = sorted(
-        names.get(id(port.component), type(port.component).__name__)
+        name_of(port.component)
         for group in direct_members for port in group
         if id(port.component) not in probes and not port.behavioral
     )
@@ -3219,10 +3224,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
         )
     direct_connections = dict(connections)
     for group in direct_members:
-        first = group[0]
-        label = next((bus_of[id(port)] for port in group if id(port) in bus_of), None) \
-            or f"{names.get(id(first.component), type(first.component).__name__)}.{first.name}"
-        _connect_behavioral_group(group, direct_connections, label)
+        _connect_behavioral_group(group, direct_connections, label_of(group))
     if not probes:  # nothing to assemble: the circuit model only selects the implicit linear algebra
         return dict(subsystems), direct_connections, dict(zoh), None
     circuit = Circuit(circuit_model)
@@ -3242,20 +3244,10 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
         if hasattr(sub, "netlist_jumps"):
             sub.netlist_jumps = True  # its states jump by the netlist's projection, not by its own reset
     for group in circuit_members:
-        first = group[0]
-        label = next((bus_of[id(port)] for port in group if id(port) in bus_of), None) \
-            or f"{names.get(id(first.component), type(first.component).__name__)}.{first.name}"
-        node = _Group(label, group)
+        node = _Group(label_of(group), group)
         circuit.groups.append(node)
         for port in group:
-            owner = names.get(id(port.component), type(port.component).__name__)
-            voltage_key = circuit.key(
-                f"{owner}.{port.name}.voltage", port.voltage, output=True
-            )
-            current_key = circuit.key(
-                f"{owner}.{port.name}.current", port.current, output=True
-            )
-            circuit.port_values.append((port, node, voltage_key, current_key))
+            add_port(port, node, name_of(port.component), port.voltage)
     for sub in circuit.components:
         grounded = [port for port in ports[id(sub)] if port.grounded]
         if len(grounded) > 1:
@@ -3263,14 +3255,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
                 f"{names[id(sub)]}: a component cannot distinguish multiple grounded ports"
             )
         for port in grounded:
-            owner = names[id(sub)]
-            voltage_key = circuit.key(
-                f"{owner}.{port.name}.voltage", 0.0, output=True
-            )
-            current_key = circuit.key(
-                f"{owner}.{port.name}.current", port.current, output=True
-            )
-            circuit.port_values.append((port, None, voltage_key, current_key))
+            add_port(port, None, names[id(sub)], 0.0)
     views = {
         id(sub): NetworkView.of(
             sub,
@@ -3336,7 +3321,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
                 continue
             effort_record, _, effort_field = port.effort.partition(".")
             flow_record, _, flow_field = port.flow.partition(".")
-            owner = names.get(id(port.component), type(port.component).__name__)
+            owner = name_of(port.component)
             voltage_key, current_key = port_sources[id(port)]
             if (effort_record, flow_record) == ("input", "output"):
                 source_field, target_field = flow_field, effort_field
@@ -3457,21 +3442,6 @@ class _ModeDecomposition:
             values[index] = not values[index]
         return Mode(closed, conducting, self.reference.ratios if ratios is None else ratios,
                     self.reference.gated)
-
-    def topology(self, net: Netlist, changed: frozenset[int]) -> Topology:
-        """Return the physically resolved topology for one selection of local families."""
-        mode = self.modes.get(changed)
-        if mode is None:
-            owners = {
-                owner for owner, cluster in enumerate(self.clusters)
-                if any(variable in changed for variable in cluster)
-            }
-            allowed = {
-                self.variables[variable]
-                for owner in owners for variable in self.clusters[owner]
-            }
-            mode = _resolved_local_mode(net, self.mode(changed), allowed)
-        return net._compiled(mode)
 
 
 def circuit_structure(model: Any, circuits: Sequence[Circuit]):

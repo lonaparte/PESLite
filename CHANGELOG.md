@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Removed unused netlist convenience methods, factorization counters and solver-specific evaluation
+  counters; `n_rhs` remains the common solver workload metric.
 - The VS Code extension opens `.pesdbg` plans through the same read-only preview and shared Python
   validation used by the Web workbench; the file protocol no longer carries unused edit metadata.
 - Event changes due at one boundary are reconciled through one `apply_changes(changes, boundary)`

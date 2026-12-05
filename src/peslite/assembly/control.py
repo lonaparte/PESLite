@@ -423,14 +423,7 @@ class ControlGraph:
                     f"control loop {name}: declared observations {sorted(declared)} "
                     f"differ from returned observations {sorted(actual)}"
                 )
-        self._sample_inputs = {
-            name: {port: 0.0 for port in node.inputs}
-            for name, node in self.nodes.items()
-        }
-        self._sample_outputs = {
-            name: {port: self.values[key] for port, key, _complex in self._out_specs[name]}
-            for name in self.nodes
-        }
+        self._sample_inputs, self._sample_outputs = self._port_buffers()
         self._samples = {name: self._sample_method(name, node)
                          for name, node in self.nodes.items()}
         dependencies = {name: set() for name in self.nodes}
@@ -603,16 +596,15 @@ class ControlGraph:
                 values[alias] = float(value)
         return values
 
+    def _port_buffers(self):
+        """Fixed per-loop input buffers and output buffers holding the current values."""
+        return ({name: {port: 0.0 for port in node.inputs} for name, node in self.nodes.items()},
+                {name: {port: self.values[key] for port, key, _complex in self._out_specs[name]}
+                 for name in self.nodes})
+
     def _prepare_flow(self):
         """Build the fixed buffers and runner for continuous loop-flow evaluations."""
-        self._flow_inputs = {
-            name: {port: 0.0 for port in node.inputs}
-            for name, node in self.nodes.items()
-        }
-        self._flow_outputs = {
-            name: {port: self.values[key] for port, key, _complex in self._out_specs[name]}
-            for name in self.nodes
-        }
+        self._flow_inputs, self._flow_outputs = self._port_buffers()
         self._flow_derivatives = {
             name: dict(node.flow_state())
             for name, node in self.nodes.items()
@@ -961,16 +953,13 @@ class ControlGraph:
         named = derivatives is None
         if derivatives is None:
             derivatives = [0.0] * len(self.flow_state_names)
-        runner = self._flow_runner
-        if runner is not None:
+        if self._flow_runner is not None:
             if only is None:
-                runner(t, meas, derivatives)
-                return (dict(zip(self.flow_state_names, derivatives))
-                        if named else derivatives)
+                self._flow_runner(t, meas, derivatives)
+                return dict(zip(self.flow_state_names, derivatives)) if named else derivatives
             if only == self.partial_nodes and self._partial_flow_runner is not None:
                 self._partial_flow_runner(t, meas, derivatives)
-                return (dict(zip(self.flow_state_names, derivatives))
-                        if named else derivatives)
+                return dict(zip(self.flow_state_names, derivatives)) if named else derivatives
         values = self.values
         for group, keys, steps in self._flow_plan:
             if only is not None and not any(name in only for name in group):
@@ -1125,72 +1114,22 @@ class ControlGraph:
         return key + "_pu" if self.nodes[name].outputs[port].unit.startswith("pu_") else key
 
 
-_CONVERTER_MEASUREMENT_INPUTS = {
-    "meas.current": SI_CURRENT,
-    "meas.voltage": SI_VOLTAGE,
-    "meas.vin": SI_VOLTAGE,
-    "meas.power": SI_POWER,
-}
-
-
-DC_CONVERTER_INTERFACE = ControlInterface(
-    inputs=MappingProxyType({
-        **_CONVERTER_MEASUREMENT_INPUTS,
-        "meas.duty_feedforward": DUTY_RATIO,
-        "references.voltage": SI_VOLTAGE,
-    }),
-    outputs=MappingProxyType({"duty": DUTY_RATIO, "enable": ENABLE}),
-    optional_inputs=frozenset(("meas.power", "meas.duty_feedforward")),
-    optional_outputs=frozenset(("enable",)),
-)
-
-CURRENT_CONVERTER_INTERFACE = ControlInterface(
-    inputs=MappingProxyType({
-        **_CONVERTER_MEASUREMENT_INPUTS,
-        "meas.duty_feedforward": DUTY_RATIO,
-        "references.current": SI_CURRENT,
-    }),
-    outputs=MappingProxyType({"duty": DUTY_RATIO, "enable": ENABLE}),
-    optional_inputs=frozenset(("meas.power", "meas.duty_feedforward")),
-    optional_outputs=frozenset(("enable",)),
-)
-
-RESONANT_CONVERTER_INTERFACE = ControlInterface(
-    inputs=MappingProxyType({
-        **_CONVERTER_MEASUREMENT_INPUTS,
-        "references.modulation": MODULATION,
-        "references.frequency": HERTZ,
-        "references.phase": ANGLE,
-        "references.power": SI_POWER,
-    }),
-    outputs=MappingProxyType({"duty": DUTY_RATIO}),
-    optional_inputs=frozenset(("meas.power",)),
-)
-
-
-OPEN_LOOP_CONVERTER_INTERFACE = ControlInterface(
-    inputs=MappingProxyType({
-        **_CONVERTER_MEASUREMENT_INPUTS,
-        "references.duty": DUTY_RATIO,
-    }),
-    outputs=MappingProxyType({"duty": DUTY_RATIO}),
-    optional_inputs=frozenset(("meas.power",)),
-)
-
-
-PHASE_SHIFT_CONVERTER_INTERFACE = ControlInterface(
-    inputs=MappingProxyType({
-        **_CONVERTER_MEASUREMENT_INPUTS,
-        "references.width": MODULATION,
-        "references.frequency": HERTZ,
-        "references.phase": ANGLE,
-        "references.power": SI_POWER,
-        "references.mode": MODE,
-    }),
-    outputs=MappingProxyType({"width": MODULATION, "phase": ANGLE, "frequency": HERTZ,
-                              "mode": MODE}),
-    optional_inputs=frozenset(("meas.power",)),
-)
+def _converter_interface(references: Mapping[str, SignalType],
+                         outputs: Mapping[str, SignalType] | None = None, *,
+                         regulated: bool = False) -> ControlInterface:
+    """Build the shared measurement, reference and output boundary of a DC converter."""
+    optional = ("meas.power", "meas.duty_feedforward") if regulated else ("meas.power",)
+    return ControlInterface(
+        inputs=MappingProxyType({
+            "meas.current": SI_CURRENT, "meas.voltage": SI_VOLTAGE, "meas.vin": SI_VOLTAGE,
+            "meas.power": SI_POWER, **({"meas.duty_feedforward": DUTY_RATIO} if regulated else {}),
+            **{f"references.{name}": signal for name, signal in references.items()},
+        }),
+        outputs=MappingProxyType({**({"duty": DUTY_RATIO} if outputs is None else outputs),
+                                  **({"enable": ENABLE} if regulated else {})}),
+        optional_inputs=frozenset(optional),
+        optional_outputs=frozenset(("enable",) if regulated else ()),
+    )
 
 
 class ReferenceParams:
@@ -1581,14 +1520,14 @@ for _control_name in ("gfl", "gfm"):
     )
 register_control_type(
     "dc", references=ScalarVoltageReferenceParams,
-    interface=DC_CONVERTER_INTERFACE,
+    interface=_converter_interface({"voltage": SI_VOLTAGE}, regulated=True),
     wiring=_dc_converter_wiring, log_sources=_DC_LOG_SOURCES,
     default_bridge="half_bridge", controller_factory=GraphController,
     reference_validator=validate_scalar_voltage_references,
 )
 register_control_type(
     "current", references=ScalarCurrentReferenceParams,
-    interface=CURRENT_CONVERTER_INTERFACE,
+    interface=_converter_interface({"current": SI_CURRENT}, regulated=True),
     wiring=_dc_converter_wiring,
     log_sources=_converter_log_sources(
         input_voltage="meas.vin", current_reference="references.current",
@@ -1597,7 +1536,7 @@ register_control_type(
 )
 register_control_type(
     "open_loop", references=DutyReferenceParams,
-    interface=OPEN_LOOP_CONVERTER_INTERFACE,
+    interface=_converter_interface({"duty": DUTY_RATIO}),
     wiring=_modulation_wiring,
     log_sources=_converter_log_sources(
         input_voltage="meas.vin", duty_reference="references.duty",
@@ -1607,14 +1546,19 @@ register_control_type(
 )
 register_control_type(
     "phase_shift", references=PhaseShiftReferenceParams,
-    interface=PHASE_SHIFT_CONVERTER_INTERFACE,
+    interface=_converter_interface(
+        {"width": MODULATION, "frequency": HERTZ, "phase": ANGLE, "power": SI_POWER, "mode": MODE},
+        {"width": MODULATION, "phase": ANGLE, "frequency": HERTZ, "mode": MODE},
+    ),
     wiring=_modulation_wiring, log_sources=_PHASE_SHIFT_LOG_SOURCES,
     default_bridge="full_bridge", controller_factory=GraphController,
     reference_validator=validate_phase_shift_references, modulator="phase_shift",
 )
 register_control_type(
     "resonant", references=ResonantReferenceParams,
-    interface=RESONANT_CONVERTER_INTERFACE,
+    interface=_converter_interface(
+        {"modulation": MODULATION, "frequency": HERTZ, "phase": ANGLE, "power": SI_POWER},
+    ),
     wiring=_modulation_wiring, log_sources=_RESONANT_LOG_SOURCES,
     default_bridge="full_bridge", controller_factory=GraphController,
     reference_validator=validate_resonant_references,

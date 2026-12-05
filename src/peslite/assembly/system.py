@@ -623,8 +623,16 @@ class ConverterRuntime(ConverterComponent, ABC):
         return ()
 
     @abstractmethod
+    def _protection_voltages(self, values: Mapping[str, Any]) -> tuple[float, float]:
+        """Terminal voltage and dc-voltage error (pu) of one controller-rate observation."""
+
     def _protection_sample(self, measurement: Any, output: Any | None) -> ProtectionSample:
         """Adapt one controller-rate observation to common protection quantities."""
+        terminal, dc_error = self._protection_voltages(measurement.values)
+        return ProtectionSample(
+            terminal_voltage_pu=terminal, frequency_deviation=self._frequency_deviation(output),
+            dc_voltage_error_pu=dc_error, startup_complete=self._startup_complete(output),
+        )
 
     def _startup_complete(self, output: Any | None) -> bool:
         """Startup completion reported by a sampled output, else by the live controller."""
@@ -836,18 +844,9 @@ class VSC(ConverterRuntime):
     def _protection_currents(self) -> tuple[float, ...]:
         return tuple(phases(self.branch_f.state.i))
 
-    def _protection_sample(self, measurement: ADCSample,
-                           output: Any | None) -> ProtectionSample:
-        values = measurement.values
-        return ProtectionSample(
-            terminal_voltage_pu=abs(values["u_g"]) / self.cfg.base.v_phase_peak,
-            frequency_deviation=self._frequency_deviation(output),
-            dc_voltage_error_pu=(
-                values["u_dc"] / self.cfg.dc_base.v
-                - self._dc_voltage_reference_pu
-            ),
-            startup_complete=self._startup_complete(output),
-        )
+    def _protection_voltages(self, values: Mapping[str, Any]) -> tuple[float, float]:
+        return (abs(values["u_g"]) / self.cfg.base.v_phase_peak,
+                values["u_dc"] / self.cfg.dc_base.v - self._dc_voltage_reference_pu)
 
 
 class DCConverter(ConverterRuntime):
@@ -1074,17 +1073,9 @@ class DCConverter(ConverterRuntime):
     def protection_dependencies(self) -> tuple[tuple[Port, str], ...]:
         return self._current_dependencies
 
-    def _protection_sample(self, measurement: ADCSample,
-                           output: Any | None) -> ProtectionSample:
-        values = measurement.values
-        return ProtectionSample(
-            terminal_voltage_pu=abs(values["voltage"]) / self.cfg.dc_base.v,
-            frequency_deviation=self._frequency_deviation(output),
-            dc_voltage_error_pu=(
-                float(self.dclink.output.u) / self.cfg.dc_base.v - 1.0
-            ),
-            startup_complete=self._startup_complete(output),
-        )
+    def _protection_voltages(self, values: Mapping[str, Any]) -> tuple[float, float]:
+        return (abs(values["voltage"]) / self.cfg.dc_base.v,
+                float(self.dclink.output.u) / self.cfg.dc_base.v - 1.0)
 
     @staticmethod
     def _port_value(port: tuple[Any, str]) -> float:
@@ -1445,9 +1436,6 @@ class System:
                         f"unknown subsystem {source_name!r}"
                     )
                 transition_bindings.append((source, consumer))
-        physical_bindings = assembled.attached_ports + tuple(
-            binding for _element, bindings, _series in element_ports for binding in bindings
-        )
         bound_endpoints: dict[int, str] = {}
 
         def attach_bindings(element: Any, bindings: tuple[tuple[str, Port], ...]) -> None:
@@ -1676,17 +1664,17 @@ class System:
 
         def preset(key: str, word: str):
             head = _unit_path(self.p.units, key) or key.partition(".")[0]
+            unit = self.units[head] if head in self.units else None
             if word == "rated":
-                if head not in self.units:
+                if unit is None:
                     raise ValueError(f"{key}: 'rated' is a converter's rated dc voltage, and "
                                      f"{head!r} is not a unit ({sorted(self.units)})")
-                cfg = self.units[head].cfg
-                return cfg.dclink.vdc_ref
+                return unit.cfg.dclink.vdc_ref
             if word == "source":
-                internal = self.units[head].source_preset() if head in self.units else None
+                internal = None if unit is None else unit.source_preset()
                 if internal is not None:
                     return internal
-                bus = self.units[head].cfg.bus if head in self.units else head
+                bus = head if unit is None else unit.cfg.bus
                 at_bus = [s.output.voltage for s in self.sources.values() if s.cfg.bus == bus]
                 if at_bus:
                     return at_bus[0]

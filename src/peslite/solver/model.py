@@ -49,6 +49,15 @@ class ConfigError(ValueError):
     """Invalid model or solver configuration."""
 
 
+def _resolved_hints(cls: type) -> dict[str, Any]:
+    """Type hints of ``cls``, resolved in the modules and namespaces of its whole MRO."""
+    namespace, localns = {}, {}
+    for base in reversed(cls.__mro__):
+        namespace.update(vars(sys.modules[base.__module__]))
+        localns.update(vars(base))
+    return get_type_hints(cls, globalns=namespace, localns=localns)
+
+
 def _parameter_type(cls: type, *, type_name: str | None = None) -> type:
     """Make a plain parameter declaration immutable and keyword-only.
 
@@ -87,12 +96,7 @@ def _parameter_type(cls: type, *, type_name: str | None = None) -> type:
               and getattr(annotation, "__annotations__", None)):
             _parameter_type(annotation)
 
-    namespace = {}
-    localns = {}
-    for base in reversed(cls.__mro__):
-        namespace.update(vars(sys.modules[base.__module__]))
-        localns.update(vars(base))
-    for annotation in get_type_hints(cls, globalns=namespace, localns=localns).values():
+    for annotation in _resolved_hints(cls).values():
         visit(annotation)
     if parameters is None:
         cls = dataclass(frozen=True, kw_only=True)(cls)
@@ -2027,7 +2031,6 @@ class Model:
             if rhs_required[node]:
                 for dependency in dependencies[node]:
                     rhs_required[dependency] = True
-        self.dependency_plan = graph
         position = {node: i for i, node in enumerate(order)}
         self._plan = tuple(operations[i] for i in order)
         self._plan_rhs = tuple(rhs_required[i] for i in order)

@@ -26,7 +26,7 @@ from numpy.typing import NDArray
 from ..defaults import (DEFAULT_SOLVER_ATOL, DEFAULT_SOLVER_MAX_STEP, DEFAULT_SOLVER_RTOL,
                         DEFAULT_SOLVER_WARM_START)
 from .model import ConfigError, SpectralBound, _component_plan, commutation_tolerance
-from .netlist import FORMS as CIRCUIT_MODELS
+from .netlist import FORMS as CIRCUIT_MODELS, _lru
 
 __all__ = ["RHS", "SolverStep", "Solver", "FIXED_METHODS", "ADAPTIVE_METHODS", "EXPLICIT_FIXED_METHODS",
            "IMPLICIT_FIXED_METHODS", "IMPLICIT_ADAPTIVE_METHODS", "CIRCUIT_MODELS", "TABLEAUS", "combine",
@@ -147,6 +147,13 @@ class Solver(Protocol):
     """
 
     def __call__(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64]) -> SolverStep: ...
+
+
+class _Advancing:
+    """A solver whose call integrates one interval through ``advance``."""
+
+    def __call__(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64]) -> SolverStep:
+        return self.advance(f, t0, t1, y0)
 
 
 EXPLICIT_FIXED_METHODS = ("euler", "heun", "RK4")
@@ -494,12 +501,10 @@ class LinearSystem:
             return
         if mode is not None and mode in self._modes:
             self.J = self._modes[mode].copy()
-            self._modes.move_to_end(mode)
-            self._mode = mode
             for block in self._blocks:
                 block.touch()
             self._refresh_exact()
-            self._modes[mode] = self.J.copy()
+            self._store_mode(mode)
             return
         self.J = np.empty((y.size, y.size))
         self._refresh_exact(clear=True)
@@ -519,7 +524,6 @@ class LinearSystem:
             for block in self._blocks:
                 self._refresh_block(f, t, y, f0, block)
             self._refresh_exact()
-            self._mode = mode
             self._store_mode(mode)
         elif not (self.cache and self.lookup(f, t, y, f0)):
             # the equations are nonlinear within the topology, or nothing is cached
@@ -611,19 +615,15 @@ class LinearSystem:
                         self.J[:, exact],
                     )
 
-    def jacobian(self) -> NDArray[np.float64]:
-        return self.J
-
     # ---------------------------------------------------------------- solves
     def factor(self, h: float, method: str) -> "_Factor":
-        A = _TABLEAUX[method][0]
-        s = self.structure
         key = (h, method, tuple(block.version for block in self._blocks))
         factor = self._factors.get(key)
         if factor is None:
             if len(self._factors) > 16:
                 self._factors.clear()
-            factor = self._factors[key] = _Factor(self.J, s, A, h, self, method)
+            factor = self._factors[key] = _Factor(self.J, self.structure, _TABLEAUX[method][0], h,
+                                                  self, method)
         return factor
 
 
@@ -745,7 +745,7 @@ class _Factor:
         return np.asarray(result.real, dtype=float)
 
 
-class ImplicitSolver:
+class ImplicitSolver(_Advancing):
     """Fixed-step ``trapezoidal`` or ``radau`` with maximum step ``dt`` (s), equal sub-steps that
     land exactly on the interval end, and a simplified Newton iteration to ``1e-3 (atol + rtol |y|)``.
 
@@ -763,11 +763,6 @@ class ImplicitSolver:
         self.linear = linear if linear is not None else linear_system()
         self._A, self._c, self._e0 = _TABLEAUX[method]
         self.n_rhs = 0
-        self.n_newton = 0
-        self.n_splits = 0
-
-    def __call__(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64]) -> SolverStep:
-        return self.advance(f, t0, t1, y0)
 
     def parameters_changed(self) -> None:
         self.linear.invalidate()
@@ -799,7 +794,6 @@ class ImplicitSolver:
             self.linear.update(f, t, y, f0)
         if depth >= _MAX_SPLITS:
             raise RuntimeError(f"{self.method}: the Newton iteration does not converge at t = {t:.12g} s")
-        self.n_splits += 1
         y_mid, f_mid = self._step(f, t, y, 0.5 * h, f0, depth + 1)
         return self._step(f, t + 0.5 * h, y_mid, 0.5 * h, f_mid, depth + 1)
 
@@ -815,7 +809,6 @@ class ImplicitSolver:
         for _ in range(_NEWTON_ITERATIONS):
             F = np.array([f(t + c[i] * h, y + Z[i]) for i in range(s)])
             self.n_rhs += s
-            self.n_newton += 1
             G = Z - h * (A @ F) - explicit
             dZ = -factor.solve(G)
             if not np.all(np.isfinite(dZ)):
@@ -879,7 +872,7 @@ def linear_system(model: Any = None) -> LinearSystem:
     )
 
 
-class FixedStepSolver:
+class FixedStepSolver(_Advancing):
     """Explicit RK with a maximum step ``dt`` (s); sub-steps are equal within an interval.
 
     ``method``: ``"euler"``, ``"heun"`` or ``"RK4"``.
@@ -947,23 +940,8 @@ class FixedStepSolver:
             if block.shape == (1, 1):
                 values.append(np.asarray((complex(block[0, 0]),)))
                 continue
-            key = block.shape, block.dtype.str, block.tobytes()
-            eigenvalues = self._block_eigenvalues.get(key)
-            if eigenvalues is None:
-                if block.shape == (2, 2):
-                    a, b, c, d = map(float, block.ravel())
-                    root = cmath.sqrt((a - d) ** 2 + 4.0 * b * c)
-                    eigenvalues = np.asarray(((a + d + root) / 2.0,
-                                              (a + d - root) / 2.0))
-                else:
-                    eigenvalues = np.linalg.eigvals(block)
-                self._block_eigenvalues[key] = eigenvalues
-                self._block_eigenvalues.move_to_end(key)
-                while len(self._block_eigenvalues) > 256:
-                    self._block_eigenvalues.popitem(last=False)
-            else:
-                self._block_eigenvalues.move_to_end(key)
-            values.append(eigenvalues)
+            values.append(_lru(self._block_eigenvalues, (block.shape, block.dtype.str, block.tobytes()),
+                               lambda: _block_eigenvalues(block), 256))
         return np.concatenate(values) if values else np.empty(0, dtype=complex)
 
     def _explicit_step_allowed(
@@ -975,23 +953,10 @@ class FixedStepSolver:
         """Check assembled linear modes against this Runge-Kutta stability region."""
         _c, rows, weights = TABLEAUS[self.method]
         radius = _STABILITY_HALF_DISK.get(self.method, 0.0)
-        if bounds is None:
-            bounds = (None,) * len(modes)
-        if len(bounds) != len(modes):
-            raise RuntimeError("solver bounds and exact modes describe different circuits")
-        for mode, bound in zip(modes, bounds):
-            key, build = mode
-            eigenvalues = self._mode_eigenvalues.get(key)
-            if eigenvalues is None:
-                if bound is not None and step * bound.maximum <= radius:
-                    continue
-                eigenvalues = self._eigenvalues(build())
-                self._mode_eigenvalues[key] = eigenvalues
-                self._mode_eigenvalues.move_to_end(key)
-                while len(self._mode_eigenvalues) > 64:
-                    self._mode_eigenvalues.popitem(last=False)
-            else:
-                self._mode_eigenvalues.move_to_end(key)
+        for (key, build), bound in zip(modes, (None,) * len(modes) if bounds is None else bounds):
+            if key not in self._mode_eigenvalues and bound is not None and step * bound.maximum <= radius:
+                continue
+            eigenvalues = _lru(self._mode_eigenvalues, key, lambda: self._eigenvalues(build()), 64)
             scale = np.maximum(1.0, np.abs(eigenvalues))
             z = step * eigenvalues[eigenvalues.real <= 1e-12 * scale]
             stages = [np.ones_like(z)]
@@ -1036,17 +1001,8 @@ class FixedStepSolver:
             else ("mode", mode[0])
             for mode, bound in zip(modes, bounds)
         )
-        key = identities, step
-        stable = self._stability_results.get(key)
-        if stable is None:
-            stable = self._explicit_step_allowed(step, modes, bounds)
-            self._stability_results[key] = stable
-            self._stability_results.move_to_end(key)
-            while len(self._stability_results) > 64:
-                self._stability_results.popitem(last=False)
-        else:
-            self._stability_results.move_to_end(key)
-        return not stable
+        return not _lru(self._stability_results, (identities, step),
+                        lambda: self._explicit_step_allowed(step, modes, bounds), 64)
 
     def _implicit_advance(self, f: RHS, t0: float, t1: float,
                           y0: NDArray[np.float64], step: float) -> SolverStep:
@@ -1059,9 +1015,6 @@ class FixedStepSolver:
         result = self._implicit.advance(f, t0, t1, y0, max_step=step)
         self.n_rhs += self._implicit.n_rhs - before
         return SolverStep(result.t, result.y, self.n_rhs)
-
-    def __call__(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64]) -> SolverStep:
-        return self.advance(f, t0, t1, y0)
 
     def advance(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64], *,
                 max_step: float = math.inf) -> SolverStep:
@@ -1076,7 +1029,7 @@ class FixedStepSolver:
         if self.method == "RK4" and _ACCEPTED_STEP.get() is None:
             lists = getattr(getattr(f, "__self__", None), "rhs_list", None)
             if lists is not None:
-                v = _rk4_on_floats(len(y0))(lists, t0, y0.tolist(), n, h)
+                v = _rk4_float_program(len(y0), "plain")(lists, t0, y0.tolist(), n, h)
                 if v is not None:
                     return SolverStep(t1, np.array(v), self.n_rhs)
         y, t = y0, t0
@@ -1125,7 +1078,7 @@ class FixedStepSolver:
             return watch.result(t1, y, self.n_rhs)
         lists = getattr(getattr(f, "__self__", None), "rhs_list", None)
         if self.method == "RK4" and lists is not None and _ACCEPTED_STEP.get() is None:
-            result = _rk4_on_floats_guarded(len(y0), synchronized_guard is not None)(
+            result = _rk4_float_program(len(y0), "guarded" if synchronized_guard is None else "synchronized")(
                 lists, guard, synchronized_guard, t0, y0.tolist(), n, h
             )
             if result is not None:
@@ -1165,19 +1118,19 @@ class FixedStepSolver:
         return watch.result(t1, y, self.n_rhs)
 
 
-def _rk4_on_floats(size: int):
-    """Build an RK4 stepper on ``size`` floats that returns ``None`` on a non-finite value."""
-    return _rk4_float_program(size, "plain")
-
-
-def _rk4_on_floats_guarded(size: int, synchronized: bool):
-    """Build an RK4 loop which observes a scalar guard after every completed step."""
-    return _rk4_float_program(size, "synchronized" if synchronized else "guarded")
+def _block_eigenvalues(block: NDArray[np.float64]) -> NDArray[np.complex128]:
+    """Eigenvalues of one decoupled block, in closed form for a 2x2 block."""
+    if block.shape != (2, 2):
+        return np.linalg.eigvals(block)
+    a, b, c, d = map(float, block.ravel())
+    root = cmath.sqrt((a - d) ** 2 + 4.0 * b * c)
+    return np.asarray(((a + d + root) / 2.0, (a + d - root) / 2.0))
 
 
 @functools.lru_cache(maxsize=None)
 def _rk4_float_program(size: int, observation: str):
-    """Compile the shared scalar RK4 equations with an optional boundary observer."""
+    """Compile RK4 on ``size`` floats, returning ``None`` on a non-finite value: ``plain``, or
+    ``guarded``/``synchronized`` with a scalar guard observed after every completed step."""
     guarded = observation != "plain"
     synchronized = observation == "synchronized"
     ys = [f"y{i}" for i in range(size)]
@@ -1214,19 +1167,9 @@ def _rk4_float_program(size: int, observation: str):
                   "            previous_margin = margin",
                   f"            {p} = {y}",
                   "            previous_t = t"]
-    lines += [
-             f"        x = {args('a', 'h2')}",
-             "        if not isfinite(sum(x)):",
-             "            return None",
-             f"        {stage('b')} = g(t + h2, x)",
-             f"        x = {args('b', 'h2')}",
-             "        if not isfinite(sum(x)):",
-             "            return None",
-             f"        {stage('c')} = g(t + h2, x)",
-             f"        x = {args('c', 'h')}",
-             "        if not isfinite(sum(x)):",
-             "            return None",
-             f"        {stage('d')} = g(t + h, x)"]
+    for previous, k, step in (("a", "b", "h2"), ("b", "c", "h2"), ("c", "d", "h")):
+        lines += [f"        x = {args(previous, step)}", "        if not isfinite(sum(x)):",
+                  "            return None", f"        {stage(k)} = g(t + {step}, x)"]
     lines += [f"        y{i} = y{i} + h6 * ((a{i} + 2.0 * (b{i} + c{i})) + d{i})"
               for i in range(size)]
     lines += [f"        if not isfinite({' + '.join(['0.0'] + ys)}):",
@@ -1254,7 +1197,7 @@ def _rk4_float_program(size: int, observation: str):
     return env["rk4"]
 
 
-class AdaptiveSolver:
+class AdaptiveSolver(_Advancing):
     """A SciPy adaptive stepper behind the common interface, warm-started across intervals."""
 
     def __init__(
@@ -1301,9 +1244,6 @@ class AdaptiveSolver:
         )
         self.notes.append(note)
         warnings.warn(note, RuntimeWarning, stacklevel=4)
-
-    def __call__(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64]) -> SolverStep:
-        return self.advance(f, t0, t1, y0)
 
     def parameters_changed(self) -> None:
         """Discard a circuit model's Jacobians after an event changes parameters."""
@@ -1390,7 +1330,7 @@ class AdaptiveSolver:
         self.n_rhs += int(stepper.nfev) + getattr(self.jac, "n_rhs", 0) - jac_rhs
 
 
-class DormandPrince45:
+class DormandPrince45(_Advancing):
     """Embedded Dormand-Prince RK5(4) with PI step control; the step size carries over between calls.
 
     A step is accepted when ``max_i |e_i| / (atol + rtol * max(|y0_i|, |y1_i|)) <= 1``.
@@ -1418,9 +1358,6 @@ class DormandPrince45:
         self._err_prev = 1.0
         self.n_rhs = 0
         self.n_rejected = 0
-
-    def __call__(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64]) -> SolverStep:
-        return self.advance(f, t0, t1, y0)
 
     def advance(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64], *,
                 max_step: float = math.inf, step_callback: Callable | None = None) -> SolverStep:
@@ -1567,7 +1504,7 @@ class DormandPrince45:
         return SolverStep(t1, np.asarray(y), self.n_rhs)
 
 
-class AutoSolver:
+class AutoSolver(_Advancing):
     """Use DP45 until its stage estimates detect stiffness, then use adaptive Radau.
 
     The existing DP45 stages supply the stiffness estimate. Returning to DP45 uses the Jacobian
@@ -1630,9 +1567,6 @@ class AutoSolver:
             return 0.0
         magnitude = np.abs(matrix)
         return float(min(magnitude.sum(axis=1).max(), magnitude.sum(axis=0).max()))
-
-    def __call__(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64]) -> SolverStep:
-        return self.advance(f, t0, t1, y0)
 
     def advance_guarded(
         self,
