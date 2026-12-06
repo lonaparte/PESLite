@@ -41,6 +41,7 @@ _OPERATORS = {
     "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
     "==": operator.eq, "!=": operator.ne,
 }
+_SEVERITY = {"error": 0, "warning": 1, "info": 2}
 
 
 @dataclass(frozen=True)
@@ -799,6 +800,151 @@ def _checks(plan: DebugPlan, series: Mapping[str, list[float]]) -> tuple[dict[st
     return results, passed
 
 
+def _finding(kind: str, category: str, severity: str, subject: str, message: str, *,
+             first_t: float | None = None, since_t: float | None = None,
+             persists: bool | None = None, evidence: Mapping[str, Any] | None = None
+             ) -> dict[str, Any]:
+    """One normalized interpretation of facts already reported by the simulation."""
+    finite = lambda value: (float(value) if value is not None
+                            and math.isfinite(float(value)) else None)
+    return {
+        "id": f"{kind}:{subject}", "kind": kind, "category": category,
+        "severity": severity, "subject": subject,
+        "first_t": finite(first_t), "since_t": finite(since_t), "persists": persists,
+        "message": message, "evidence": dict(evidence or {}),
+    }
+
+
+def _interpret_summary(summary: Mapping[str, Any], params: Params) -> list[dict[str, Any]]:
+    """Interpret existing run facts without observing or changing the simulation."""
+    findings: list[dict[str, Any]] = []
+    t_start = summary.get("t_start")
+    t_stop = summary.get("t_stop")
+
+    for item in summary.get("initial_state_adjustments", ()):
+        name = str(item.get("name", "unknown"))
+        findings.append(_finding(
+            "initial_state", "model", "warning", f"initial.{name}",
+            f"initial state {name!r} started at {item.get('actual')!r} instead of "
+            f"{item.get('requested')!r}", first_t=t_start, evidence=item,
+        ))
+    for note in summary.get("solver_notes", ()):
+        findings.append(_finding(
+            "solver_note", "numerics", "info", "simulation.solver", str(note),
+        ))
+    for problem in dict.fromkeys(summary.get("energy_problems", ())):
+        subject, separator, message = str(problem).partition(": ")
+        findings.append(_finding(
+            "energy_check", "numerics", "info",
+            subject if separator else "simulation.energy",
+            message if separator else str(problem), evidence={"problem": problem},
+        ))
+
+    any_trip = False
+    for unit, _cfg in _unit_items(params.units):
+        prefix = f"{unit}."
+        facts = {name[len(prefix):]: value for name, value in summary.items()
+                 if name.startswith(prefix)}
+        cause, trip_t = summary.get(prefix + "trip_cause"), summary.get(prefix + "trip_time")
+        if cause:
+            any_trip = True
+            findings.append(_finding(
+                "trip", "result", "error", f"{unit}.protection",
+                f"{unit} tripped because of {cause}", first_t=trip_t, since_t=trip_t,
+                persists=True, evidence={"cause": cause},
+            ))
+        for name, first_t in facts.items():
+            if not name.endswith("_first_t") or first_t is None:
+                continue
+            subject = name.removesuffix("_first_t")
+            fraction = facts.get(subject + "_fraction")
+            limited = subject.endswith(("_limit", "_saturation")) and fraction is not None
+            findings.append(_finding(
+                "saturation" if limited else "protection_threshold", "result", "warning",
+                f"{unit}.{subject}" if limited else f"{unit}.protection.{subject}",
+                (f"{unit} limited {subject.replace('_', ' ')} during {float(fraction):.1%} "
+                 "of recorded updates" if limited else
+                 f"{unit} first crossed {subject.replace('_', ' ')} at "
+                 f"t = {float(first_t):.6g} s"),
+                first_t=first_t, evidence={"fraction": float(fraction)} if limited
+                else {"criterion": subject},
+            ))
+
+    status = str(summary.get("status", "completed"))
+    stop_reason = summary.get("stop_reason")
+    if status in {"diverged", "failed"}:
+        findings.append(_finding(
+            status, "numerics", "error", "simulation",
+            str(stop_reason or f"simulation {status}"), first_t=t_stop, since_t=t_stop,
+            persists=True, evidence={"status": status},
+        ))
+    elif status == "timed_out" or (stop_reason and "RHS evaluation limit" in str(stop_reason)):
+        findings.append(_finding(
+            "run_limit", "numerics", "warning", "simulation", str(stop_reason or status),
+            first_t=t_stop, since_t=t_stop, persists=True, evidence={"status": status},
+        ))
+    elif stop_reason and not any_trip:
+        findings.append(_finding(
+            "stopped", "numerics", "warning", "simulation", str(stop_reason),
+            first_t=t_stop, since_t=t_stop, persists=True, evidence={"status": status},
+        ))
+
+    return findings
+
+
+def _assess(findings: Iterable[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Order findings and identify the first actionable one without copying its contents."""
+    findings = [dict(item) for item in findings]
+    findings.sort(key=lambda item: (
+        _SEVERITY[item["severity"]],
+        math.inf if item["first_t"] is None else item["first_t"], item["id"],
+    ))
+    primary = next((item for item in findings if item["severity"] != "info"), None)
+    assessment = {
+        "verdict": ("error" if any(item["severity"] == "error" for item in findings)
+                    else "warning" if primary is not None else "clean"),
+        "primary": None if primary is None else primary["id"],
+        "related": [],
+    }
+    return findings, assessment
+
+
+def _check_findings(checks: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Turn failed debug assertions into the same finding format as run facts."""
+    return [_finding(
+        "check", "result", "error", f"checks.{name}",
+        f"debug check {name!r} failed: {check['actual']!r} "
+        f"{check['operator']} {check['expected']!r}", evidence=check,
+    ) for name, check in checks.items() if not check["passed"]]
+
+
+def _cost(result: Any, series: Mapping[str, list[float]]) -> dict[str, Any]:
+    """Objective run costs available through the existing simulation result."""
+    start, stop = result.summary.get("t_start"), result.summary.get("t_stop")
+    duration = (float(stop) - float(start) if start is not None and stop is not None else None)
+    return {
+        "wall_time": result.wall_time,
+        "rhs_evaluations": result.n_rhs,
+        "simulated_duration": duration,
+        "recorded_samples": len(series["t"]),
+    }
+
+
+def _cli_diagnostics(findings: Iterable[Mapping[str, Any]], error: Mapping[str, Any] | None
+                     ) -> list[dict[str, Any]]:
+    """Build the transient common-CLI view; it is not persisted in ``report.json``."""
+    messages = [{
+        "severity": item["severity"], "code": item["kind"],
+        "subject": item["subject"], "message": item["message"],
+    } for item in findings if item["severity"] != "info"]
+    if error is not None:
+        messages.append({
+            "severity": "error", "code": f"debug_{error['stage']}_error",
+            "stage": error["stage"], "message": error["message"],
+        })
+    return messages
+
+
 def _run_id(root: Path) -> str:
     prefix = datetime.now().strftime("%y%m%dT%H%M")
     used = {path.name for path in root.glob(prefix + "-*") if path.is_dir()}
@@ -890,10 +1036,10 @@ def execute_debug(config: str | Path, p: Params, interface_text: str, plan: Debu
                  "effective_configuration": None},
         "limits": {"timeout": timeout, "max_rhs": max_rhs},
         "status": "running", "simulation": {}, "data": {}, "analyses": {},
-        "metrics": {}, "checks": {},
+        "metrics": {}, "checks": {}, "cost": {}, "findings": [], "assessment": None,
         "evidence": {"sample_count": 0, "signals": [],
                      "analyses": list(plan.analyses)},
-        "diagnostics": [], "error": None,
+        "error": None,
     }
     stage = "configuration"
     try:
@@ -963,6 +1109,10 @@ def execute_debug(config: str | Path, p: Params, interface_text: str, plan: Debu
             "signals": sorted(name for name in series if name != "t"),
             "analyses": list(canonical.analyses),
         }
+        report["cost"] = _cost(result, series)
+        report["findings"], report["assessment"] = _assess(
+            _interpret_summary(result.summary, prepared.params)
+        )
         stage = "analysis"
         report["analyses"] = _analyses(canonical, simulation, series)
         stage = "checks"
@@ -973,23 +1123,25 @@ def execute_debug(config: str | Path, p: Params, interface_text: str, plan: Debu
                    "metric": check["metric"]}
             for name, check in checks.items()
         }
+        report["findings"], report["assessment"] = _assess([
+            *report["findings"], *_check_findings(checks),
+        ])
         stopped = bool(result.summary.get("stop_reason"))
         report["status"] = "stopped" if stopped else "passed" if passed else "failed"
     except Exception as exc:
         report["status"] = "error"
         report["error"] = {"stage": stage, "type": type(exc).__name__, "message": str(exc)}
-        report["diagnostics"].append({
-            "severity": "error", "code": f"debug_{stage}_error",
-            "stage": stage, "message": str(exc),
-        })
     finally:
         report["data"] = series
         report["evidence"].update({
             "sample_count": len(series["t"]),
             "signals": sorted(name for name in series if name != "t"),
         })
+        report["diagnostics"] = _cli_diagnostics(report["findings"], report["error"])
+        persisted = {name: value for name, value in report.items() if name != "diagnostics"}
         (run_dir / "report.json").write_text(
-            json.dumps(_json_safe(report), indent=2, allow_nan=False) + "\n", encoding="utf-8",
+            json.dumps(_json_safe(persisted), indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
         )
     return run_dir, report
 
