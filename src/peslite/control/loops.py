@@ -25,7 +25,8 @@ from .modulation import OutputStage
 
 __all__ = ["SignalType", "I_AB", "V_AB", "I_DQ", "V_DQ", "I", "V",
            "ANGLE", "FREQUENCY", "POWER",
-           "ROLES", "Loop", "LOOP_TYPES", "register_loop_type", "PowerFilterParams",
+           "ROLES", "LoopExperiment", "ExperimentChannel", "Loop", "LOOP_TYPES",
+           "register_loop_type", "PowerFilterParams",
            "CurrentLimitParams",
            "SRFPLL", "CurrentLoop", "ThreePhaseModulation", "DCVoltageControl", "SyncLawParams", "SyncLaw",
            "PSC", "Droop", "VSG", "DVOC",
@@ -84,6 +85,24 @@ ROLES = ("pll", "sync", "current", "dc_voltage", "impedance", "admittance",
          "damping", "modulation")
 
 
+@dataclass(frozen=True)
+class ExperimentChannel:
+    """One local reference/response coordinate exposed to generic loop experiments."""
+
+    name: str
+    reference: str
+    response: str
+    coordinate: Literal["scalar", "d", "q", "phase"] = "scalar"
+    frame: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class LoopExperiment:
+    """All independently testable channels of one control loop."""
+
+    channels: tuple[ExperimentChannel, ...]
+
+
 class Loop:
     """A control loop with typed ports, built as ``cls(cfg, unit, startup)``.
 
@@ -119,6 +138,7 @@ class Loop:
     native_generator: ClassVar[object | None] = None
     sample_evaluator: ClassVar[Any] = None
     terminal_diagnostic_fields: ClassVar[tuple[str, str] | None] = None
+    experiment: ClassVar[LoopExperiment | None] = None
 
     @classmethod
     def supports_continuous(cls) -> bool:
@@ -426,6 +446,7 @@ class SRFPLL(Loop):
     inputs = {"v": V_AB}
     outputs = {"theta": ANGLE, "frame": ANGLE, "omega": FREQUENCY}
     flow_inputs = ("v",)
+    experiment = LoopExperiment((ExperimentChannel("phase", "v", "theta", "phase"),))
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
@@ -522,6 +543,10 @@ class CurrentLoop(Loop):
               "extra": V_DQ}
     outputs = {"u_dq": V_DQ, "extra": V_DQ}
     flow_inputs = ("id_ref", "iq_ref", "v", "i", "frame", "omega", "extra")
+    experiment = LoopExperiment((
+        ExperimentChannel("d", "id_ref", "i", "d", "frame"),
+        ExperimentChannel("q", "iq_ref", "i", "q", "frame"),
+    ))
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
@@ -628,6 +653,7 @@ class DCVoltageControl(Loop):
     inputs = {"reference": GENERIC_VOLTAGE, "voltage": GENERIC_VOLTAGE}
     outputs = {"current_reference": GENERIC_CURRENT}
     flow_inputs = ("reference", "voltage")
+    experiment = LoopExperiment((ExperimentChannel("voltage", "reference", "voltage"),))
     carried = ("n_updates", "n_limit_exceeded", "n_reverse", "first_limit_t", "limit_exceeded")
 
     def __init__(self, cfg, unit, startup):
@@ -722,6 +748,10 @@ class SyncLaw(Loop):
                "p": POWER, "q": POWER}
     state_names = ("theta",)
     flow_inputs = ("v", "i", "u_dc", "p_ref", "q_ref", "v_ref")
+    experiment = LoopExperiment((
+        ExperimentChannel("active_power", "p_ref", "p"),
+        ExperimentChannel("reactive_power", "q_ref", "q"),
+    ))
 
     @classmethod
     def supports_continuous(cls) -> bool:
@@ -1216,6 +1246,7 @@ class InductorCurrentControl(_LimitedScalarPI):
               "feedforward": DUTY_RATIO}
     outputs = {"duty": DUTY_RATIO, "requested_duty": DUTY_RATIO}
     flow_inputs = ("reference", "current", "feedforward")
+    experiment = LoopExperiment((ExperimentChannel("current", "reference", "current"),))
 
     def equation(self, reference, current, feedforward):
         requested = self.pi(reference, current, feedforward)
@@ -1305,6 +1336,7 @@ def _feedback_loop(name: str, measured: str, command: str, summary: str) -> type
         "outputs": {command: command_type, measured: measured_type},
         "flow_inputs": ("reference", measured, "feedforward"),
         "log_outputs": (measured,),
+        "experiment": LoopExperiment((ExperimentChannel(measured, "reference", measured),)),
     })
     return register_loop_type(cls)
 

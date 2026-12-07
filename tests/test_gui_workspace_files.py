@@ -123,6 +123,44 @@ def test_debug_plan_is_a_workspace_file_and_previews_its_model(tmp_path):
     assert saved["document"]["status"] == "passed"
 
 
+def test_debug_report_actions_reuse_the_cli_debug_commands(tmp_path):
+    from shutil import copyfile
+    from conftest import EXAMPLES
+    from peslite.gui.host import Host
+
+    copyfile(EXAMPLES / "buck-example.pes", tmp_path / "case.pes")
+    report = tmp_path / "output/case/debug/261120T1030-000/report.json"
+    report.parent.mkdir(parents=True)
+    report.write_text(json.dumps({
+        "schema": "peslite.debug/v1",
+        "model": {"path": str(tmp_path / "case.pes"), "sha256": "unused-by-host"},
+        "status": "failed", "findings": [], "assessment": None,
+    }), encoding="utf-8")
+    host = Host(tmp_path)
+    relative = report.relative_to(tmp_path).as_posix()
+    try:
+        zoom = host.dispatch("run.command", {
+            "path": relative, "action": "zoom", "finding": "finding-1",
+        })["command"]
+        loops = host.dispatch("run.command", {
+            "path": relative, "action": "loops", "skipEvents": True,
+        })["command"]
+    finally:
+        host.close()
+
+    common = [host.runs.python, "-m", "peslite.cli"]
+    assert zoom == [*common, "debug", "zoom", str(tmp_path / "case.pes"),
+                    "261120T1030-000", "--finding", "finding-1"]
+    assert loops == [*common, "debug", "loops", str(tmp_path / "case.pes"),
+                     "261120T1030-000", "--skip-events"]
+
+    misplaced = tmp_path / "other/debug/261120T1030-000/report.json"
+    misplaced.parent.mkdir(parents=True)
+    misplaced.write_text(report.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(ValueError, match="this model's debug history"):
+        host.runs.command(misplaced.relative_to(tmp_path).as_posix(), action="zoom")
+
+
 def test_csv_byte_cursor_tails_without_rescanning_and_skips_partial_rows(tmp_path):
     file = tmp_path / 'plant.csv'
     file.write_bytes(b't,signal\n0,5\n1,NaN\n2,')

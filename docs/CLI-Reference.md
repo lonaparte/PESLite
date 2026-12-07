@@ -181,6 +181,8 @@ peslite run case.pes --out output/case --json
 peslite ls --json
 peslite export case.pes common --json
 peslite debug case.pes --plan control.pesdbg --json
+peslite debug zoom case.pes 261120T1030-000 --json
+peslite debug loops case.pes 261120T1030-000 --json
 ```
 
 Standard output then contains one strict JSON object with schema `peslite.cli/v1`. Its envelope
@@ -202,11 +204,15 @@ peslite debug case.pes --plan control.pesdbg
 peslite debug ls case.pes
 peslite debug rm case.pes 261120T1030-000
 peslite debug rm case.pes --all
+peslite debug zoom case.pes 261120T1030-000
+peslite debug loops case.pes 261120T1030-000
 ```
 
 Debug runs use the normal model, control graph and solver with a file-backed overlay. See
 [Debugging](Debugging.md) for connection edits, sources, probes, analyses, checks and run history.
 The run ID passed to `rm` is printed by `debug ls`; the command removes that complete run directory.
+`zoom` records accepted solver states around a saved finding, while `loops` validates the saved
+operating point and runs the control loops' declared experiments from inside out.
 
 ## Run limits
 

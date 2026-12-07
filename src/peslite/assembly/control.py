@@ -267,7 +267,7 @@ class ControlGraph:
         self._overlay_bindings = {}
         self._reference_validator = reference_validator
         self.references = _reference_values(
-            refs, attributes=bool(self.reference_bindings and self._reference_validator),
+            refs, attributes=self._reference_validator is not None,
         )
         self._reference_time = None
         declared_references = {
@@ -749,7 +749,7 @@ class ControlGraph:
                     or bindings != _reference_bindings(self.cfg.ctrl)):
                 self.reference_bindings = dict(bindings)
                 self.references = _reference_values(
-                    ctrl.references, attributes=bool(bindings and self._reference_validator),
+                    ctrl.references, attributes=self._reference_validator is not None,
                 )
                 for name, signal in self._overlay_bindings.items():
                     self.references[name] = signal(self.overlay.initial_t)

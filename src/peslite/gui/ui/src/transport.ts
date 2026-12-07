@@ -30,6 +30,16 @@ export type DebugPreview = {
   operations: DebugOperation[]; sources: string[]; probes: Record<string, string>;
   analyses: string[]; checks: string[]; watch: string[];
 };
+export type DebugFinding = {
+  id: string; severity: string; subject: string; message: string;
+  first_t?: number | null; since_t?: number | null;
+};
+export type DebugReport = {
+  schema: 'peslite.debug/v1'; status: string;
+  model: { path: string; sha256: string };
+  findings: DebugFinding[];
+  assessment: { verdict?: string; primary?: string | null } | null;
+};
 
 interface VSCodeAPI { postMessage(message: unknown): void }
 declare const acquireVsCodeApi: undefined | (() => VSCodeAPI);

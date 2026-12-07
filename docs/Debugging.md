@@ -37,6 +37,7 @@ tracking law.
 ```yaml
 model: case.pes
 state_policy: continue
+event_policy: keep
 
 @debug
 Test: sine
@@ -75,8 +76,9 @@ compatible input, and all replacements pass the ordinary typed-port validation b
 Parameter paths may be complete or an unambiguous suffix; the CLI also accepts
 `CurrentLoop.bandwidth=250.0` directly.
 
-Source types are `constant`, `step`, `ramp`, `sine`, `pulse`, `chirp`, `prbs`, `multitone`, `table`
-and `csv`. Complex probes expose `.re`, `.im` and `.abs`; scalar probes retain their alias. Prefix
+Source types are `constant`, `step`, `ramp`, `sine`, `pulse`, `phasor`, `chirp`, `prbs`, `multitone`,
+`table` and `csv`. `phasor` provides a rotating complex signal with an optional phase step and can
+connect only to a complex port. Complex probes expose `.re`, `.im` and `.abs`; scalar probes retain their alias. Prefix
 a simulation-state path with `state.` to observe an internal controller state, for example
 `current_integral: state.vsc.ctrl.CurrentLoop.integral_pu`.
 
@@ -84,17 +86,50 @@ Analyses reuse the standard `small_signal`, `frequency_response`, `impedance`, `
 `dynamic` functions. Checks support `final`, `min`, `max`, `mean`, `rms` and `max_abs` with the
 operators `<`, `<=`, `>`, `>=`, `==` and `!=`.
 
+`event_policy: keep` retains the simulation-file timeline. `omit_future` retains events at or before
+the initial time and leaves out later events; generated loop experiments use the same policy.
+
+## Inspect a finding
+
+Use a saved report's primary finding, or name another finding, to rerun only a bounded window while
+recording every accepted solver state:
+
+```bash
+peslite debug zoom case.pes 261120T1030-000
+peslite debug zoom case.pes 261120T1030-000 --finding FINDING_ID
+```
+
+The new run contains `steps.csv` and a state snapshot in addition to its plan and report. The
+recording participates in the solver's normal rollback mechanism, so rejected steps are absent.
+PESLite refuses the rerun if the simulation file changed after the source report.
+
+## Test control loops
+
+```bash
+peslite debug loops case.pes 261120T1030-000
+peslite debug loops case.pes 261120T1030-000 --unit vsc --skip-events
+```
+
+The command validates the saved final state as a recurrent operating point, then perturbs declared
+scalar, dq and phase channels from inner to outer loops. Each stage is an ordinary `.pesdbg` run;
+`loops.json` records its order, events, criteria, response metrics and verdict. `--at SECONDS`
+selects another operating instant, while `--step`, `--periods`, `--overshoot` and
+`--settling-band` set the experiment and acceptance criteria. The step is relative to the operating
+value, absolute when that value is zero, and measured in radians for a phase channel.
+
 ## Graphical interface
 
 The graphical interface opens `.pesdbg` as its authoritative source, validates it against the
 referenced `.pes` file and overlays added and removed control connections on the model view. Running
 the file invokes the same `peslite debug` command; previous runs and their JSON reports remain
-available in the workspace file tree.
+available in the workspace file tree. Opening a debug report exposes the same zoom and loop-test
+runs; the interface does not implement a separate diagnostic path.
 
 ## Report
 
 `report.json` records the PESLite version, model hash, effective configuration, termination status,
-probe samples, analyses, metrics, checks, evidence and diagnostics. A passed check set exits with
+raw findings, assessment, event policy, probe samples, analyses, metrics, checks, evidence and run
+cost. The CLI derives its warning and error diagnostics from those saved facts. A passed check set exits with
 code `0`; a failed check set exits with code `6`. Configuration, assembly, simulation, analysis and
 check failures use the same report structure and identify their stage. Successful execution confirms
 the requested computation, not the physical validity of the model.

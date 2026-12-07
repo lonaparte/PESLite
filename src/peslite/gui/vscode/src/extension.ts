@@ -76,12 +76,15 @@ class Runs {
     return { running: this.process !== null, exitCode: this.code,
       path: this.file, log: this.output.slice(-30000) };
   }
-  async start(folder: vscode.WorkspaceFolder, filename: string, trustAddons: boolean) {
+  async start(folder: vscode.WorkspaceFolder, filename: string, trustAddons: boolean,
+              options: Record<string, unknown> = {}) {
     if (!vscode.workspace.isTrusted) throw new Error('Trust the VS Code workspace to run simulations');
     if (this.process) throw new Error('A simulation is already running');
     resource(folder, filename);
     const { command }: { command: string[] } =
-      await bridge(folder.uri.fsPath, 'run.command', { path: filename, trustAddons });
+      await bridge(folder.uri.fsPath, 'run.command', {
+        path: filename, trustAddons, ...options,
+      });
     if (this.process) throw new Error('A simulation is already running');
     this.output = ''; this.code = null; this.file = filename;
     const child = spawn(command[0], command.slice(1), {
@@ -168,8 +171,10 @@ async function openPreview(context: vscode.ExtensionContext, uri?: vscode.Uri) {
         result = await bridge(folder.uri.fsPath, method, params);
       } else if (method === 'run.start') {
         const document = await vscode.workspace.openTextDocument(resource(folder, params.path));
-        if (document.isDirty) throw new Error('Save the .pes document before running a simulation');
-        result = await runs.start(folder, params.path, params.trustAddons === true);
+        if (document.isDirty) throw new Error('Save the selected file before starting a run');
+        result = await runs.start(folder, params.path, params.trustAddons === true, {
+          action: params.action, finding: params.finding, skipEvents: params.skipEvents,
+        });
       } else if (method === 'run.stop') result = runs.stop();
       else if (method === 'run.status') result = runs.status();
       else throw new Error(`Unsupported VS Code operation: ${method}`);

@@ -23,7 +23,8 @@ import numpy as np
 
 from ...control.blocks import abc2complex
 from ...control.loops import (ANGLE, DUTY_RATIO, ENABLE, FREQUENCY, I, I_AB, SI_CURRENT,
-                              SI_VOLTAGE, V, V_AB, Loop, register_loop_type)
+                              SI_VOLTAGE, V, V_AB, ExperimentChannel, Loop, LoopExperiment,
+                              register_loop_type)
 from ...solver.model import ConfigError
 from ...solver.timing import TIME_EPS, PeriodicClock
 
@@ -2193,6 +2194,7 @@ class PredictiveCurrentControl(_PredictiveCurrentControl):
         "duty": DUTY_RATIO,
         "enable": ENABLE,
     }
+    experiment = LoopExperiment((ExperimentChannel("current", "reference", "current"),))
 
     def _configure_plant(self, unit):
         bridge = unit.bridge
@@ -2252,6 +2254,10 @@ class ThreePhasePredictiveCurrentControl(_PredictiveCurrentControl):
         "d_c": DUTY_RATIO,
         "enable": ENABLE,
     }
+    experiment = LoopExperiment((
+        ExperimentChannel("d", "id_ref", "i", "d", "frame"),
+        ExperimentChannel("q", "iq_ref", "i", "q", "frame"),
+    ))
 
     def _configure_plant(self, unit):
         if unit.bridge.type != "three_phase_bridge":

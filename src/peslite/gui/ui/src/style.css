@@ -54,6 +54,9 @@ h3 { font-size: 14px; margin: 0 0 10px; }
 .run-output pre { background: #173448; color: #caebd1; padding: 10px; border-radius: 4px; }
 .result-controls, .plot-toolbar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .result-controls { margin-bottom: 8px; }
+.debug-finding { display: grid; grid-template-columns: auto 1fr auto; align-items: center;
+  gap: 10px; margin: 8px 0; padding: 8px; border: 1px solid #e1e9ef; border-radius: 5px; }
+.debug-finding span { color: #526b7e; }
 .plot-toolbar { padding: 6px 0; }
 .plot-toolbar span { color: #778a9b; font-size: 11px; }
 .signal-options { display: flex; flex-wrap: wrap; gap: 8px 15px; max-height: 160px;

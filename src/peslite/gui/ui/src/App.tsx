@@ -5,12 +5,19 @@ import type {
 } from '../../preview/types.js';
 import { closePreviewSession, request, subscribe, inVSCode } from './transport';
 import type {
-  CsvResponse, DebugOperation, DebugPreview, PreviewResponse, RunStatus, TextFile, TreeEntry,
+  CsvResponse, DebugOperation, DebugPreview, DebugReport, PreviewResponse, RunStatus, TextFile,
+  TreeEntry,
 } from './transport';
 import { Waveform } from './Waveform';
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+function debugReport(document: unknown): DebugReport | null {
+  if (typeof document !== 'object' || document === null) return null;
+  const candidate = document as Partial<DebugReport>;
+  if (candidate.schema !== 'peslite.debug/v1' || !Array.isArray(candidate.findings)) return null;
+  return document as DebugReport;
 }
 function FileTree({ directory, current, onOpen, stamp }: {
   directory: string; current: string; onOpen: (path: string) => void; stamp: number;
@@ -141,6 +148,7 @@ export function App() {
   const [stride, setStride] = useState(1);
   const [showOutput, setShowOutput] = useState(false);
   const [trustAddons, setTrustAddons] = useState(false);
+  const [skipDebugEvents, setSkipDebugEvents] = useState(false);
   const activePath = useRef(path);
   activePath.current = path;
   const kind = path.toLowerCase().endsWith('.csv') ? 'csv'
@@ -150,6 +158,7 @@ export function App() {
     : path.toLowerCase().endsWith('.pesdbg') ? 'debug' : 'text';
   const isPes = !!path && kind === 'pes';
   const isDebug = !!path && kind === 'debug';
+  const report = debugReport(jsonDocument);
 
   const open = useCallback(async (name: string) => {
     try {
@@ -313,18 +322,23 @@ export function App() {
     } catch (problem) { setError(message(problem)); }
   }
 
-  async function execute() {
-    if (!isPes && !isDebug) return;
+  async function startRun(params: Record<string, unknown>) {
     try {
       setError(''); setShowOutput(true);
-      setRun(await request<RunStatus>('run.start', { path, trustAddons }));
+      setRun(await request<RunStatus>('run.start', { ...params, trustAddons }));
     } catch (problem) {
       if (message(problem).includes('explicit trust') && window.confirm(
         'PESaddons contains executable project Python. Trust this project and run it?')) {
-        try { setTrustAddons(true); setRun(await request<RunStatus>('run.start', { path, trustAddons: true })); }
+        try { setTrustAddons(true); setRun(await request<RunStatus>('run.start', {
+          ...params, trustAddons: true,
+        })); }
         catch (retry) { setError(message(retry)); }
       } else setError(message(problem));
     }
+  }
+
+  async function execute() {
+    if (isPes || isDebug) await startRun({ path });
   }
 
   async function reveal(location: SourceLocation, sourcePath = path) {
@@ -411,7 +425,25 @@ export function App() {
           <pre>{JSON.stringify(summary.summary, null, 2)}</pre>
         </section>}
         {!!path && kind === 'json' && jsonDocument !== null && <section className="results">
-          <h3>JSON document</h3>
+          <div className="section-header"><h3>{report ? 'Debug report' : 'JSON document'}</h3>
+            {report && <button disabled={!!run?.running} onClick={() => void startRun({
+              path, action: 'loops', skipEvents: skipDebugEvents,
+            })}>Test loops</button>}
+          </div>
+          {report && <>
+            <p className="hint">Status: {report.status} · Assessment: {
+              report.assessment?.verdict || 'not available'}</p>
+            <label><input type="checkbox" checked={skipDebugEvents}
+              onChange={(event: { target: { checked: boolean } }) =>
+                setSkipDebugEvents(event.target.checked)} />Leave out case events after the operating point</label>
+            {report.findings.map(finding => <div className="debug-finding" key={finding.id}>
+              <strong>{finding.severity} · {finding.subject}</strong>
+              <span>{finding.message}</span>
+              <button disabled={!!run?.running} onClick={() => void startRun({
+                path, action: 'zoom', finding: finding.id,
+              })}>Zoom</button>
+            </div>)}
+          </>}
           <pre>{JSON.stringify(jsonDocument, null, 2)}</pre>
         </section>}
         {!path && <div className="welcome"><h2>File-backed simulation workspace</h2>

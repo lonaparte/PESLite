@@ -48,6 +48,8 @@ The preview provides:
 
 A `.pesdbg` file opens the referenced model with its added and removed control connections overlaid;
 running it uses the same source and report format as [`peslite debug`](Debugging.md).
+Opening a debug `report.json` shows its findings and can start the same accepted-step zoom or
+inside-out loop-test commands exposed by the CLI.
 
 Simulation-file and view notation is defined in
 [Simulation Files](Simulation-Files.md#interface-views).

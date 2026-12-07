@@ -60,14 +60,39 @@ class SimulationProcess:
         self.log: deque[str] = deque(maxlen=300)
         self._lock = threading.RLock()
 
-    def command(self, name: str, *, trust_addons: bool = False) -> list[str]:
+    def command(self, name: str, *, trust_addons: bool = False,
+                action: str | None = None, finding: str | None = None,
+                skip_events: bool = False) -> list[str]:
         """Validate one run request and return its CLI command."""
-        path = self.workspace.path(name, suffixes={".pes", ".pesdbg"})
+        suffixes = {".json"} if action is not None else {".pes", ".pesdbg"}
+        path = self.workspace.path(name, suffixes=suffixes)
         if not path.is_file():
-            raise WorkspaceError("select an existing .pes or .pesdbg file")
+            raise WorkspaceError("select an existing simulation, debug plan, or debug report")
         model = path
         command = [self.python, "-m", "peslite.cli"]
-        if path.suffix == ".pesdbg":
+        if action is not None:
+            if action not in {"zoom", "loops"}:
+                raise WorkspaceError(f"unknown debug run action: {action}")
+            report = self.workspace.json_document(name)["document"]
+            if (not isinstance(report, dict) or report.get("schema") != "peslite.debug/v1"
+                    or path.name != "report.json"):
+                raise WorkspaceError("debug actions require a PESLite debug report")
+            model = Path(report.get("model", {}).get("path", "")).resolve()
+            if (not model.is_relative_to(self.workspace.root) or model.suffix != ".pes"
+                    or not model.is_file()):
+                raise WorkspaceError("the debug report model is outside the workspace")
+            expected = self.workspace.root / "output" / model.stem / "debug" / path.parent.name
+            if path.parent != expected:
+                raise WorkspaceError("the report is not in this model's debug history")
+            model_name = model.relative_to(self.workspace.root).as_posix()
+            command.extend(("debug", action, str(model), path.parent.name))
+            if action == "zoom" and finding:
+                if not isinstance(finding, str):
+                    raise WorkspaceError("the debug finding must be text")
+                command.extend(("--finding", finding))
+            if action == "loops" and skip_events:
+                command.append("--skip-events")
+        elif path.suffix == ".pesdbg":
             from ..addons.functions.debug import read_debug_plan
             plan = read_debug_plan(path)
             model, model_name = _debug_model(self.workspace, path, plan)
@@ -79,8 +104,11 @@ class SimulationProcess:
             raise WorkspaceError("project-local PESaddons execute Python code; explicit trust is required")
         return command
 
-    def start(self, name: str, *, trust_addons: bool = False) -> dict:
-        command = self.command(name, trust_addons=trust_addons)
+    def start(self, name: str, *, trust_addons: bool = False,
+              action: str | None = None, finding: str | None = None,
+              skip_events: bool = False) -> dict:
+        command = self.command(name, trust_addons=trust_addons, action=action,
+                               finding=finding, skip_events=skip_events)
         with self._lock:
             if self.process is not None and self.process.poll() is None:
                 raise WorkspaceError("another simulation is already running")
@@ -209,9 +237,15 @@ class Host:
         if method == "run.command":
             return {"command": self.runs.command(
                 name, trust_addons=params.get("trustAddons") is True,
+                action=params.get("action"), finding=params.get("finding"),
+                skip_events=params.get("skipEvents") is True,
             )}
         if method == "run.start":
-            return self.runs.start(name, trust_addons=params.get("trustAddons") is True)
+            return self.runs.start(
+                name, trust_addons=params.get("trustAddons") is True,
+                action=params.get("action"), finding=params.get("finding"),
+                skip_events=params.get("skipEvents") is True,
+            )
         if method == "run.stop":
             return self.runs.stop()
         if method == "run.status":

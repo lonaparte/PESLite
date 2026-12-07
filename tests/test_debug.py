@@ -11,8 +11,8 @@ import pytest
 
 from conftest import EXAMPLES
 from peslite.addons.functions.debug import (
-    DebugOperation, DebugPlan, _analyses, execute_debug, parse_debug_text, parse_operation,
-    prepare_debug, read_debug_plan,
+    DebugOperation, DebugPlan, StepTrace, _analyses, _stage_response, debug_loops, execute_debug,
+    loop_stages, parse_debug_text, parse_operation, prepare_debug, read_debug_plan, zoom_plan,
 )
 from peslite.solver.model import ConfigError
 
@@ -45,17 +45,33 @@ def _short_params():
 
 
 def test_plan_round_trip_and_strict_sections():
-    plan = _bypass(
+    plan = replace(_bypass(
         operations=(DebugOperation("set", path="simulation.t_end", value=0.002),),
         probes={"effective": "vsc.ThreePhaseModulation.u_dq",
                 "integral": "state.vsc.ctrl.CurrentLoop.integral_pu"},
-    )
+    ), event_policy="omit_future",
+        record={"start": 0.001, "stop": 0.002, "solver_steps": True})
     assert parse_debug_text(plan.to_text()) == plan
 
     with pytest.raises(ConfigError, match="duplicate @probe"):
         parse_debug_text("model: case.pes\n@probe\na: A.out\n@probe\nb: B.out\n")
     with pytest.raises(ConfigError, match="state_policy"):
         parse_debug_text("model: case.pes\nstate_policy: discard\n")
+    with pytest.raises(ConfigError, match="event_policy"):
+        parse_debug_text("model: case.pes\nevent_policy: guess\n")
+
+
+def test_accepted_step_trace_restores_rejected_rows(tmp_path):
+    trace = StepTrace(0.0, 1.0, ("a", "b"))
+    trace.begin_interval(0.0, np.array([1.0, 2.0]))
+    checkpoint = trace.checkpoint()
+    trace.accept(0.5, np.array([3.0, 4.0]))
+    trace.restore(checkpoint)
+    trace.accept(1.0, np.array([5.0, 6.0]))
+
+    assert [time for time, _state in trace.rows] == [0.0, 1.0]
+    assert trace.write(tmp_path / "steps.csv") == 2
+    assert (tmp_path / "steps.csv").read_text().splitlines()[-1] == "1,5,6"
 
 
 def test_native_debug_views_and_cli_assignments_share_one_operation_model():
@@ -316,6 +332,118 @@ def test_debug_cli_json_and_history_use_the_same_run(tmp_path, monkeypatch, caps
     assert len(removed["removed"]) == 1
     debug_root = tmp_path / "output" / MODEL.stem / "debug"
     assert debug_root.is_dir() and not any(debug_root.iterdir())
+
+
+def test_recording_and_zoom_reuse_the_saved_run_and_accepted_step_stream(tmp_path):
+    plan = replace(_bypass(), checks={
+        "intentional_failure": {
+            "signal": "effective.abs", "metric": "max",
+            "operator": "<", "value": 0.0,
+        },
+    })
+    source, report = execute_debug(MODEL, _short_params(), "", plan, output=tmp_path)
+    assert report["status"] == "failed"
+
+    zoom = zoom_plan(source, _short_params())
+    run, zoomed = execute_debug(MODEL, _short_params(), "", zoom, output=tmp_path)
+
+    assert zoomed["status"] == "passed"
+    assert zoomed["record"]["source"] == source.name
+    assert zoomed["record"]["artifacts"]["steps"]["rows"] > 1
+    assert {"steps.csv", "snapshot.json"} <= {path.name for path in run.iterdir()}
+
+
+def test_zoom_rejects_a_model_changed_after_the_saved_run(tmp_path):
+    model = tmp_path / "case.pes"
+    model.write_text(MODEL.read_text(encoding="utf-8"), encoding="utf-8")
+    params = peslite.load(model, **{
+        "simulation.t_end": 0.0005,
+        "simulation.energy_check": "off",
+        "simulation.progress.enable": 0,
+        "simulation.solver.linearisations": 0,
+    })
+    run, _report = execute_debug(model, params, "", DebugPlan(), output=tmp_path)
+    model.write_text(model.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="changed after this debug run"):
+        zoom_plan(run, params, finding="missing")
+
+
+def test_event_policy_and_phasor_source_use_generic_plan_validation():
+    params = peslite.load(MODEL)
+    prepared = prepare_debug(params, DebugPlan(event_policy="omit_future"))
+    assert len(prepared.params.events) < len(params.events)
+    assert all(event.t <= params.simulation.initial.t for event in prepared.params.events.values())
+
+    buck = peslite.load(EXAMPLES / "buck-example.pes")
+    phasor = DebugPlan(
+        operations=(
+            DebugOperation("disconnect", source="converter.references.voltage",
+                           target="converter.DCVoltageControl.reference"),
+            DebugOperation("connect", source="converter.Test.out",
+                           target="converter.DCVoltageControl.reference"),
+        ),
+        sources={"Test": {"type": "phasor", "amplitude": 1.0, "frequency": 50.0}},
+    )
+    with pytest.raises(ConfigError, match="requires a complex target"):
+        prepare_debug(buck, phasor)
+
+
+def test_loop_experiments_are_declared_once_and_run_through_debug_plans(tmp_path):
+    model = EXAMPLES / "buck-example.pes"
+    params = peslite.load(model, **{
+        "simulation.energy_check": "off",
+        "simulation.progress.enable": 0,
+        "simulation.solver.linearisations": 0,
+    })
+    simulation = peslite.Simulation(params)
+    stages = loop_stages(simulation)
+    assert [stage.name for stage in stages] == [
+        "converter.InductorCurrentControl.current",
+        "converter.DCVoltageControl.voltage",
+    ]
+
+    source, report = execute_debug(model, params, "", DebugPlan(), output=tmp_path)
+    assert report["status"] == "passed"
+    group, result = debug_loops(
+        model, params, "", source, periods=2, overshoot=100.0,
+        settling_band=0.1, timeout=10.0,
+    )
+    assert result["schema"] == "peslite.debug.loops/v1"
+    assert result["order"] == [stage.name for stage in stages]
+    assert result["stages"] and Path(result["stages"][0]["directory"]).is_dir()
+    stage_report = json.loads(
+        (Path(result["stages"][0]["directory"]) / "report.json").read_text(encoding="utf-8")
+    )
+    assert stage_report["plan"]["effective_configuration"]["simulation"]["solver"]["method"] \
+        == params.simulation.solver.method
+    assert (group / "loops.json").is_file()
+
+
+def test_loop_experiment_coordinates_cover_dq_phase_and_grid_forming_controls():
+    gfl = loop_stages(peslite.Simulation(peslite.load(MODEL)))
+    gfm = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "gfm-psc-example.pes")))
+    mpc_dc = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "mpc-buck-example.pes")))
+    mpc_ac = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "mpc-vsc-example.pes")))
+    assert [stage.channel.coordinate for stage in gfl] == ["d", "q", "scalar", "phase"]
+    assert [stage.channel.name for stage in gfm] == ["active_power", "reactive_power"]
+    assert [stage.channel.coordinate for stage in mpc_dc] == ["scalar"]
+    assert [stage.channel.coordinate for stage in mpc_ac] == ["d", "q", "phase"]
+
+    d_stage = gfl[0]
+    reference, response = _stage_response(d_stage, {
+        "reference": [1.0, 1.0], "response.re": [0.0, -1.0],
+        "response.im": [1.0, 0.0], "frame": [math.pi / 2.0, math.pi],
+    })
+    assert reference == pytest.approx([1.0, 1.0])
+    assert response == pytest.approx([1.0, 1.0])
+
+    phase_stage = gfl[-1]
+    reference, response = _stage_response(phase_stage, {
+        "reference.re": [1.0, 0.0, -1.0], "reference.im": [0.0, 1.0, 0.0],
+        "response": [0.2, math.pi / 2.0 + 0.2, math.pi + 0.2],
+    })
+    assert response - reference == pytest.approx([0.0, 0.0, 0.0])
 
 
 def test_debug_rm_removes_the_whole_run_directory_only(tmp_path, monkeypatch, capsys):

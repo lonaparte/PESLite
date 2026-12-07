@@ -1195,7 +1195,7 @@ class Simulation:
             observe: Callable[..., float | None] | None = None,
             times: Iterable[float] | None = None, observe_values: Iterable[str] | None = (),
             name: str = "simulation", timeout: float | None = None,
-            max_rhs: int | None = None) -> SimulationResult:
+            max_rhs: int | None = None, step_observer: Any = None) -> SimulationResult:
         """Run once, streaming configured histories directly into ``out_dir``.
 
         The default directory is ``output/run``. ``None`` is reserved for internal runs that
@@ -1215,6 +1215,11 @@ class Simulation:
         ``None`` and ``read_values()`` is empty; the reason remains available. A terminal
         callback must not request another observation time. ``timeout`` and ``max_rhs`` are
         checked at the existing event boundaries and preserve the last valid partial result.
+        ``step_observer`` is an optional accepted-step observer with ``begin_interval``,
+        ``accept``, ``checkpoint``, ``checkpoint_at`` and ``restore`` methods. It participates in
+        the solver's existing transactional accepted-step lifecycle, so rejected or rolled-back
+        steps are removed by the observer itself. It must treat the supplied state arrays as
+        read-only. No step-observer work is performed when it is omitted.
         """
         if self.result is not None:
             raise RuntimeError("a Simulation runs once; build a new one for another run")
@@ -1326,6 +1331,7 @@ class Simulation:
         accepted_steps = _AcceptedObservers(
             accepted_energy,
             accepted_history if accepted_history.signals else None,
+            step_observer,
         )
         phs_check_step = p.simulation.solver.phs_check_step
         limit_observers = tuple(
