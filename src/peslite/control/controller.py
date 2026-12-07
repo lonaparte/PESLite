@@ -871,6 +871,20 @@ class GraphController(_GraphRuntime):
         self._last_measurement = _ConverterMeasurement(vin=cfg.dclink.vdc_ref)
         self._command_ports = tuple(port for port in self.graph.interface.outputs
                                     if port != "enable" and port in self.graph.outputs)
+        local_sources = {
+            "meas.current", "meas.voltage", "meas.vin", "meas.power", "startup.active",
+            *self._command_ports,
+            *(f"references.{name}" for name in self.graph.references),
+            *self.graph.values, *self.graph.observation_names, *self.graph.probe_names,
+        }
+        self._local_log_sources = MappingProxyType({
+            name: source for name, source in self._log_sources.items()
+            if source in local_sources
+        })
+        self._resolved_log_sources = MappingProxyType({
+            name: source for name, source in self._log_sources.items()
+            if source not in local_sources
+        })
         self._last_outputs = {port: (topology.neutral_duty if port == "duty" else 0.0)
                               for port in self._command_ports}
         self.theta = self.omega = None
@@ -987,7 +1001,13 @@ class GraphController(_GraphRuntime):
         values.update(self.graph.observations())
         if self.graph.probe_names:
             values.update(self.graph.probe_values(measurement))
-        self.last_log = {name: values[source] for name, source in self._log_sources.items()}
+        self.last_log = {name: values[source]
+                         for name, source in self._local_log_sources.items()}
+        if self._resolved_log_sources:
+            self.last_log.update({
+                name: self.graph.read(source, measurement)
+                for name, source in self._resolved_log_sources.items()
+            })
         return self.last_log
 
     def continuous_log(self, t: float) -> dict[str, float] | None:

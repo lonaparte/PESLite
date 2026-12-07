@@ -47,10 +47,12 @@ class SignalType:
     unit: str
     frame: str = "scalar"
     complex_value: bool = False
+    nominal: float | None = None
 
     def compatible(self, other: "SignalType") -> bool:
         """Return whether two ports carry the same signal in a compatible representation."""
-        if self == other:
+        if (self.unit, self.frame, self.complex_value) == \
+                (other.unit, other.frame, other.complex_value):
             return True
         if self.frame != other.frame or self.complex_value != other.complex_value:
             return False
@@ -65,15 +67,15 @@ class SignalType:
         )
 
 
-I_AB = SignalType("pu_current", "alpha_beta", True)
-V_AB = SignalType("pu_voltage", "alpha_beta", True)
-I_DQ = SignalType("pu_current", "dq", True)
-V_DQ = SignalType("pu_voltage", "dq", True)
-I = SignalType("pu_current")
-V = SignalType("pu_voltage")
+I_AB = SignalType("pu_current", "alpha_beta", True, 1.0)
+V_AB = SignalType("pu_voltage", "alpha_beta", True, 1.0)
+I_DQ = SignalType("pu_current", "dq", True, 1.0)
+V_DQ = SignalType("pu_voltage", "dq", True, 1.0)
+I = SignalType("pu_current", nominal=1.0)
+V = SignalType("pu_voltage", nominal=1.0)
 ANGLE = SignalType("rad")
 FREQUENCY = SignalType("rad/s")
-POWER = SignalType("pu_power")
+POWER = SignalType("pu_power", nominal=1.0)
 GENERIC_CURRENT = SignalType("current")
 GENERIC_VOLTAGE = SignalType("voltage")
 
@@ -94,6 +96,7 @@ class ExperimentChannel:
     response: str
     coordinate: Literal["scalar", "d", "q", "phase"] = "scalar"
     frame: Optional[str] = None
+    behavior: Literal["tracking", "incremental"] = "tracking"
 
 
 @dataclass(frozen=True)
@@ -749,8 +752,8 @@ class SyncLaw(Loop):
     state_names = ("theta",)
     flow_inputs = ("v", "i", "u_dc", "p_ref", "q_ref", "v_ref")
     experiment = LoopExperiment((
-        ExperimentChannel("active_power", "p_ref", "p"),
-        ExperimentChannel("reactive_power", "q_ref", "q"),
+        ExperimentChannel("active_power", "p_ref", "p", behavior="incremental"),
+        ExperimentChannel("reactive_power", "q_ref", "q", behavior="incremental"),
     ))
 
     @classmethod
@@ -879,6 +882,9 @@ class PSC(SyncLaw):
         k_vi: float = 0.0  # AVR integral gain, 1/s
 
     type = "psc"
+    experiment = LoopExperiment((
+        ExperimentChannel("active_power", "p_ref", "p", behavior="incremental"),
+    ))
     state_names = {"theta": "theta", "v_int_pu": "v_int"}
 
     def __init__(self, cfg, unit, startup):
@@ -1047,6 +1053,9 @@ class Matching(SyncLaw):
                               "automatic gain k_theta_pu")
         self.k_theta = cfg.k_theta_pu if cfg.k_theta_pu is not None else self.w0 / vdc_ref_pu
         self.k_q = cfg.k_q_pu
+        self.experiment = (LoopExperiment((ExperimentChannel(
+            "reactive_power", "q_ref", "q", behavior="incremental",
+        ),)) if self.k_q else None)
 
     def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu, p_ref_pu,
               q_ref_pu, v_ref_pu, i_dq):

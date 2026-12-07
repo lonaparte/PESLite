@@ -108,14 +108,21 @@ PESLite refuses the rerun if the simulation file changed after the source report
 ```bash
 peslite debug loops case.pes 261120T1030-000
 peslite debug loops case.pes 261120T1030-000 --unit vsc --skip-events
+peslite debug loops case.pes 261120T1030-000 --stage vsc.CurrentLoop.d
 ```
 
 The command validates the saved final state as a recurrent operating point, then perturbs declared
 scalar, dq and phase channels from inner to outer loops. Each stage is an ordinary `.pesdbg` run;
-`loops.json` records its order, events, criteria, response metrics and verdict. `--at SECONDS`
-selects another operating instant, while `--step`, `--periods`, `--overshoot` and
-`--settling-band` set the experiment and acceptance criteria. The step is relative to the operating
-value, absolute when that value is zero, and measured in radians for a phase channel.
+`loops.json` records its order, attempts, events, criteria, response metrics and verdict. Samples
+are taken at the tested controller's updates. Phase channels use deviation from their common base
+phase course, and non-tracking channels report their incremental response. A stage that only lacks
+enough settling time is repeated with bounded, geometrically longer windows.
+
+`--at SECONDS` selects another operating instant and `--period SECONDS` supplies its recurrence
+period. `--stage` selects a full stage name and is repeatable. `--step` and `--periods` set the
+experiment; `--overshoot` and `--settling-band` set common criteria and accept repeatable
+`STAGE=VALUE` overrides. The step is relative to the channel's nominal scale, or its operating
+value when no nominal scale is declared; it is measured in radians for a phase channel.
 
 ## Graphical interface
 

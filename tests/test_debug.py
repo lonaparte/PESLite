@@ -406,11 +406,12 @@ def test_loop_experiments_are_declared_once_and_run_through_debug_plans(tmp_path
     source, report = execute_debug(model, params, "", DebugPlan(), output=tmp_path)
     assert report["status"] == "passed"
     group, result = debug_loops(
-        model, params, "", source, periods=2, overshoot=100.0,
+        model, params, "", source, periods=40, overshoot=100.0,
         settling_band=0.1, timeout=10.0,
     )
     assert result["schema"] == "peslite.debug.loops/v1"
     assert result["order"] == [stage.name for stage in stages]
+    assert result["verdict"] == "pass"
     assert result["stages"] and Path(result["stages"][0]["directory"]).is_dir()
     stage_report = json.loads(
         (Path(result["stages"][0]["directory"]) / "report.json").read_text(encoding="utf-8")
@@ -423,27 +424,100 @@ def test_loop_experiments_are_declared_once_and_run_through_debug_plans(tmp_path
 def test_loop_experiment_coordinates_cover_dq_phase_and_grid_forming_controls():
     gfl = loop_stages(peslite.Simulation(peslite.load(MODEL)))
     gfm = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "gfm-psc-example.pes")))
+    vsg = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "gfm-vsg-example.pes")))
+    matching = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "gfm-matching-example.pes")))
     mpc_dc = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "mpc-buck-example.pes")))
     mpc_ac = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "mpc-vsc-example.pes")))
     assert [stage.channel.coordinate for stage in gfl] == ["d", "q", "scalar", "phase"]
-    assert [stage.channel.name for stage in gfm] == ["active_power", "reactive_power"]
+    assert [stage.channel.name for stage in gfm] == ["active_power"]
+    assert [stage.channel.name for stage in vsg] == ["active_power", "reactive_power"]
+    assert [stage.channel.name for stage in matching] == ["reactive_power"]
+    assert all(stage.channel.behavior == "incremental" for stage in (*gfm, *vsg, *matching))
     assert [stage.channel.coordinate for stage in mpc_dc] == ["scalar"]
     assert [stage.channel.coordinate for stage in mpc_ac] == ["d", "q", "phase"]
 
     d_stage = gfl[0]
-    reference, response = _stage_response(d_stage, {
+    time, reference, response = _stage_response(d_stage, {
+        "t": [0.0, 1.0],
         "reference": [1.0, 1.0], "response.re": [0.0, -1.0],
         "response.im": [1.0, 0.0], "frame": [math.pi / 2.0, math.pi],
-    })
+    }, 0.5)
+    assert time == pytest.approx([0.0, 1.0])
     assert reference == pytest.approx([1.0, 1.0])
     assert response == pytest.approx([1.0, 1.0])
 
     phase_stage = gfl[-1]
-    reference, response = _stage_response(phase_stage, {
-        "reference.re": [1.0, 0.0, -1.0], "reference.im": [0.0, 1.0, 0.0],
-        "response": [0.2, math.pi / 2.0 + 0.2, math.pi + 0.2],
-    })
+    time, reference, response = _stage_response(phase_stage, {
+        "t": [math.nan, 0.0, 1.0, 2.0],
+        "reference.re": [math.nan, 1.0, 0.0, -1.0],
+        "reference.im": [math.nan, 0.0, 1.0, 0.0],
+        "response": [math.nan, 0.2, math.pi / 2.0 + 0.2, math.pi + 0.2],
+    }, 1.5)
+    assert time == pytest.approx([0.0, 1.0, 2.0])
     assert response - reference == pytest.approx([0.0, 0.0, 0.0])
+
+
+def test_rewired_reference_uses_the_same_graph_read_path_during_logging(tmp_path):
+    model = EXAMPLES / "buck-example.pes"
+    params = peslite.load(model, **{
+        "simulation.t_end": 0.0002,
+        "simulation.energy_check": "off",
+        "simulation.progress.enable": 0,
+    })
+    plan = DebugPlan(
+        operations=(
+            DebugOperation("disconnect", source="converter.references.voltage",
+                           target="converter.DCVoltageControl.reference"),
+            DebugOperation("connect", source="converter.StageStep.out",
+                           target="converter.DCVoltageControl.reference"),
+        ),
+        sources={"StageStep": 0.5},
+        probes={"reference": "converter.StageStep.out"},
+    )
+    _directory, report = execute_debug(model, params, "", plan, output=tmp_path)
+    assert report["status"] == "passed"
+    assert report["data"]["reference"][-1] == pytest.approx(0.5)
+
+
+def test_control_update_recording_observes_without_changing_the_final_state(tmp_path):
+    model = EXAMPLES / "buck-example.pes"
+    params = peslite.load(model, **{
+        "simulation.t_end": 0.0002,
+        "simulation.energy_check": "off",
+        "simulation.progress.enable": 0,
+    })
+    common = {"start": 0.0, "stop": 0.0002, "solver_steps": False, "snapshot": False}
+    plain_dir, plain = execute_debug(
+        model, params, "", DebugPlan(probes={"duty": "converter.InductorCurrentControl.duty"},
+                                      record=common),
+        output=tmp_path / "plain",
+    )
+    sampled_dir, sampled = execute_debug(
+        model, params, "", DebugPlan(probes={"duty": "converter.InductorCurrentControl.duty"},
+                                      record={**common, "control_updates": True}),
+        output=tmp_path / "sampled",
+    )
+    assert plain_dir.is_dir() and sampled_dir.is_dir()
+    assert sampled["simulation"]["final_states"] == plain["simulation"]["final_states"]
+    assert sampled["evidence"]["sample_count"] >= plain["evidence"]["sample_count"]
+
+
+@pytest.mark.long
+def test_phase_loop_experiment_removes_the_common_rotating_phase(tmp_path):
+    params = peslite.load(MODEL, **{
+        "simulation.energy_check": "off",
+        "simulation.progress.enable": 0,
+        "simulation.solver.linearisations": 0,
+    })
+    source, report = execute_debug(MODEL, params, "", DebugPlan(), output=tmp_path)
+    assert report["status"] == "passed"
+    _group, result = debug_loops(
+        MODEL, params, "", source, stage_names=("vsc.SRFPLL.phase",),
+        periods=40, overshoot=100.0, settling_band=0.2,
+        skip_events=True, timeout=30.0,
+    )
+    assert result["verdict"] == "pass"
+    assert result["stages"][0]["coordinate"] == "phase"
 
 
 def test_debug_rm_removes_the_whole_run_directory_only(tmp_path, monkeypatch, capsys):

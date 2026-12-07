@@ -808,6 +808,10 @@ class ControlGraph:
             return self.references[key]
         return key
 
+    def read(self, source, measurement):
+        """Read one graph source through the same resolved boundary as a connected port."""
+        return self._read(*self._resolve(source), measurement)
+
     def _update_references(self, t: float) -> None:
         """Evaluate every time-varying reference once at this graph boundary."""
         if self._reference_time == t:

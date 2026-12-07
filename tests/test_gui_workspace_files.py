@@ -144,6 +144,11 @@ def test_debug_report_actions_reuse_the_cli_debug_commands(tmp_path):
         })["command"]
         loops = host.dispatch("run.command", {
             "path": relative, "action": "loops", "skipEvents": True,
+            "loopOptions": {
+                "stage": ["converter.DCVoltageControl.voltage"],
+                "at": 0.1, "period": 0.02, "periods": 80,
+                "overshoot": 10.0, "settlingBand": 0.01,
+            },
         })["command"]
     finally:
         host.close()
@@ -152,7 +157,10 @@ def test_debug_report_actions_reuse_the_cli_debug_commands(tmp_path):
     assert zoom == [*common, "debug", "zoom", str(tmp_path / "case.pes"),
                     "261120T1030-000", "--finding", "finding-1"]
     assert loops == [*common, "debug", "loops", str(tmp_path / "case.pes"),
-                     "261120T1030-000", "--skip-events"]
+                     "261120T1030-000", "--skip-events",
+                     "--stage", "converter.DCVoltageControl.voltage",
+                     "--at", "0.1", "--period", "0.02", "--periods", "80",
+                     "--overshoot", "10.0", "--settling-band", "0.01"]
 
     misplaced = tmp_path / "other/debug/261120T1030-000/report.json"
     misplaced.parent.mkdir(parents=True)

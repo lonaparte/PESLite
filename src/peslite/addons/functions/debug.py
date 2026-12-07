@@ -417,7 +417,9 @@ def _source_signal(config: Any, *, directory: Path, start: float, stop: float,
         before = _number(config, "initial", 0.0)
         after = _number(config, "final", config.get("value"))
         at = _number(config, "time", start)
-        signal = lambda t, before=before, after=after, at=at: after if t >= at else before
+        signal = lambda t, before=before, after=after, at=at: (
+            after if t >= at - TIME_EPS else before
+        )
     elif kind == "ramp":
         initial = _number(config, "initial", 0.0)
         slope = _number(config, "slope")
@@ -435,7 +437,7 @@ def _source_signal(config: Any, *, directory: Path, start: float, stop: float,
         offset = _number(config, "offset", 0.0)
         begin = _number(config, "start", start)
         signal = lambda t, a=amplitude, f=frequency, ph=phase, o=offset, begin=begin: (
-            o if t < begin else o + a * math.sin(math.tau * f * (t - begin) + ph)
+            o if t < begin - TIME_EPS else o + a * math.sin(math.tau * f * (t - begin) + ph)
         )
     elif kind == "pulse":
         low = _number(config, "low", 0.0)
@@ -446,7 +448,7 @@ def _source_signal(config: Any, *, directory: Path, start: float, stop: float,
         if not 0.0 <= width <= 1.0:
             raise ConfigError("debug pulse width must be between 0 and 1")
         signal = lambda t, lo=low, hi=high, w=width, cycle=cycle, delay=delay: (
-            lo if t < delay else hi if ((t - delay) % cycle) < w * cycle else lo
+            lo if t < delay - TIME_EPS else hi if ((t - delay) % cycle) < w * cycle else lo
         )
     elif kind == "phasor":
         amplitude = _number(config, "amplitude", positive=True)
@@ -455,7 +457,8 @@ def _source_signal(config: Any, *, directory: Path, start: float, stop: float,
         phase_step = _number(config, "phase_step", 0.0)
         at = _number(config, "time", start)
         signal = lambda t, a=amplitude, f=frequency, ph=phase, jump=phase_step, at=at: (
-            a * np.exp(1j * (math.tau * f * t + ph + (jump if t >= at else 0.0)))
+            a * np.exp(1j * (math.tau * f * t + ph
+                             + (jump if t >= at - TIME_EPS else 0.0)))
         )
     else:
         from .reference_signals import (
@@ -1036,7 +1039,8 @@ def _recording(plan: DebugPlan, p: Params) -> dict[str, Any]:
     if not plan.record:
         return {}
     config = dict(plan.record)
-    allowed = {"start", "stop", "solver_steps", "snapshot", "source", "finding"}
+    allowed = {"start", "stop", "solver_steps", "snapshot", "control_updates",
+               "source", "finding"}
     unknown = set(config) - allowed
     if unknown:
         raise ConfigError(f"debug @record has unknown fields {sorted(unknown)}")
@@ -1051,7 +1055,7 @@ def _recording(plan: DebugPlan, p: Params) -> dict[str, Any]:
         raise ConfigError("debug @record window must lie within the simulation interval")
     if stop <= start + TIME_EPS:
         raise ConfigError("debug @record stop must be later than start")
-    for name in ("solver_steps", "snapshot"):
+    for name in ("solver_steps", "snapshot", "control_updates"):
         value = config.get(name, True)
         if not isinstance(value, bool):
             raise ConfigError(f"debug @record {name} must be true or false")
@@ -1357,34 +1361,100 @@ def _stage_plan(source: DebugPlan, stage: LoopStage, graph: Any,
                 **({"frame": f"{stage.unit}.{stage.frame_source}"}
                    if stage.frame_source is not None else {})},
         analyses={}, checks={},
-        record={"start": start, "stop": stop, "solver_steps": False, "snapshot": True},
+        record={"start": start, "stop": stop, "solver_steps": False,
+                "snapshot": True, "control_updates": True},
     )
 
 
-def _stage_response(stage: LoopStage, data: Mapping[str, list[float]]
-                    ) -> tuple[np.ndarray, np.ndarray]:
+def _stage_response(stage: LoopStage, data: Mapping[str, list[float]], step_at: float
+                    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    time = np.asarray(data["t"], dtype=float)
     reference = _series(data, "reference")
     response = _series(data, "response")
+    finite = np.isfinite(time) & np.isfinite(reference) & np.isfinite(response)
+    if stage.channel.frame is not None:
+        finite &= np.isfinite(_series(data, "frame"))
+    time, reference, response = time[finite], reference[finite], response[finite]
     if stage.channel.coordinate in {"d", "q"}:
-        response = response * np.exp(-1j * _series(data, "frame"))
+        response = response * np.exp(-1j * _series(data, "frame")[finite])
         response = response.real if stage.channel.coordinate == "d" else response.imag
     elif stage.channel.coordinate == "phase":
         reference = np.unwrap(np.angle(reference))
         response = np.unwrap(np.asarray(response, dtype=float))
-        offset = response[0] - reference[0]
-        reference = reference + offset
-    return np.asarray(reference, dtype=float), np.asarray(response, dtype=float)
+        before = time < step_at - TIME_EPS
+        if np.count_nonzero(before) < 2:
+            raise ConfigError(f"loop experiment {stage.name} needs two pre-step phase samples")
+        slope, intercept = np.polyfit(time[before], reference[before], 1)
+        course = slope * time + intercept
+        reference, response = reference - course, response - course
+        reference += float(np.mean(response[before] - reference[before]))
+        origin = float(np.mean(response[before]))
+        reference, response = reference - origin, response - origin
+    return time, np.asarray(reference, dtype=float), np.asarray(response, dtype=float)
+
+
+def _stage_setting(stage: LoopStage, default: float,
+                   overrides: Mapping[str, float]) -> float:
+    """Resolve one criterion from its full stage name or unit/loop name."""
+    return overrides.get(stage.name, overrides.get(f"{stage.unit}.{stage.loop}", default))
+
+
+def _stage_metrics(stage: LoopStage, data: Mapping[str, list[float]], *, step_at: float,
+                   hold: float, amount: float, overshoot: float,
+                   settling_band: float) -> tuple[dict[str, Any] | None, list[str], float, bool]:
+    """Evaluate one declared channel without assuming that every loop tracks its input directly."""
+    from .online_analysis import dynamic_performance
+
+    reasons: list[str] = []
+    try:
+        time, reference, response = _stage_response(stage, data, step_at)
+    except ConfigError as exc:
+        return None, [str(exc)], step_at, True
+    step_index = int(np.argmin(np.abs(time - step_at))) if time.size else 0
+    metric_step = float(time[step_index]) if time.size else step_at
+    selected = time >= metric_step - TIME_EPS
+    if not time.size or step_index == 0 or np.count_nonzero(selected) < 4:
+        return None, ["the stage did not record finite samples around the step"], metric_step, True
+    initial = float(response[step_index - 1])
+    target = reference
+    static_gain = None
+    if stage.channel.behavior == "incremental":
+        tail = response[time >= time[-1] - 0.25 * hold - TIME_EPS]
+        final = float(np.median(tail)) if tail.size else float(response[-1])
+        target = np.where(time < metric_step, initial, final)
+        static_gain = (final - initial) / amount
+        if abs(final - initial) <= max(1e-12, settling_band * abs(amount)):
+            reasons.append("the response did not change materially after the reference step")
+    try:
+        measured = dynamic_performance(
+            time, response, reference=target, step_time=metric_step, initial=initial,
+            settling_tolerance=settling_band, settling_dwell=0.25 * hold,
+        )
+    except ValueError as exc:
+        return None, [*reasons, str(exc)], metric_step, True
+    metrics = measured.to_dict()
+    if static_gain is not None:
+        metrics["static_gain"] = static_gain
+    if measured.overshoot_percent is not None and measured.overshoot_percent > overshoot:
+        reasons.append(f"overshoot {measured.overshoot_percent:.6g}% exceeds {overshoot:.6g}%")
+    unsettled = measured.settling_time is None
+    if unsettled:
+        reasons.append("the response did not settle for the required dwell")
+    return metrics, reasons, metric_step, unsettled
 
 
 def debug_loops(config: str | Path, p: Params, interface_text: str, run_dir: str | Path, *,
-                units: tuple[str, ...] = (), at: float | None = None, step: float = 0.1,
+                units: tuple[str, ...] = (), stage_names: tuple[str, ...] = (),
+                at: float | None = None, period: float | None = None, step: float = 0.1,
                 periods: int = 40, overshoot: float = 25.0, settling_band: float = 0.02,
+                stage_overshoot: Mapping[str, float] | None = None,
+                stage_settling_band: Mapping[str, float] | None = None,
                 skip_events: bool = False, timeout: float | None = None,
                 max_rhs: int | None = None) -> tuple[Path, dict[str, Any]]:
     """Validate one operating point, then test declared loop channels from inside out."""
-    from .online_analysis import dynamic_performance
-
     config, run_dir = Path(config).resolve(), Path(run_dir)
+    stage_overshoot = stage_overshoot or {}
+    stage_settling_band = stage_settling_band or {}
     source, report = _saved_run(run_dir, config)
     if not math.isfinite(step) or step == 0.0:
         raise ConfigError("loop-test step must be finite and nonzero")
@@ -1394,6 +1464,14 @@ def debug_loops(config: str | Path, p: Params, interface_text: str, run_dir: str
         raise ConfigError("loop-test overshoot must be finite and nonnegative")
     if not math.isfinite(settling_band) or not 0.0 < settling_band < 1.0:
         raise ConfigError("loop-test settling band must lie between zero and one")
+    if period is not None and (not math.isfinite(period) or period <= 0.0):
+        raise ConfigError("loop-test period must be finite and positive")
+    for values, label, predicate in (
+        (stage_overshoot, "overshoot", lambda value: value >= 0.0),
+        (stage_settling_band, "settling band", lambda value: 0.0 < value < 1.0),
+    ):
+        if any(not math.isfinite(value) or not predicate(value) for value in values.values()):
+            raise ConfigError(f"every stage {label} must be finite and valid")
     final = dict(report.get("simulation", {}).get("final_states") or {})
     if at is None:
         if not final:
@@ -1408,6 +1486,18 @@ def debug_loops(config: str | Path, p: Params, interface_text: str, run_dir: str
     stages = loop_stages(probe_sim, units)
     if not stages:
         raise ConfigError("the selected controllers declare no loop experiments")
+    available = {stage.name for stage in stages}
+    if stages and (unknown := set(stage_overshoot) | set(stage_settling_band)):
+        loop_names = {f"{stage.unit}.{stage.loop}" for stage in stages}
+        unknown -= available | loop_names
+        if unknown:
+            raise ConfigError(f"unknown loop-test stages {sorted(unknown)}")
+    if stage_names:
+        selected = set(stage_names)
+        unknown = selected - available
+        if unknown:
+            raise ConfigError(f"unknown loop-test stages {sorted(unknown)}")
+        stages = tuple(stage for stage in stages if stage.name in selected)
     longest = max(stage.period for stage in stages)
     baseline_stop = operating_t + max(4.0 * longest, 2.0 * p.simulation.output.period)
     at_params = _parameters_at(p, operating_t).replace(**{
@@ -1437,9 +1527,11 @@ def debug_loops(config: str | Path, p: Params, interface_text: str, run_dir: str
         operations=(*source.operations,
                     DebugOperation("set", path="simulation.t_end", value=baseline_stop)),
         probes=baseline_probes,
-        analyses={"operating_point": {"type": "operating_point"}}, checks={},
+        analyses={"operating_point": {
+            "type": "operating_point", **({"period": period} if period is not None else {}),
+        }}, checks={},
         record={"start": operating_t, "stop": baseline_stop,
-                "solver_steps": False, "snapshot": True},
+                "solver_steps": False, "snapshot": True, "control_updates": True},
     )
     _baseline_dir, baseline = execute_debug(
         config, at_params, interface_text, baseline_plan, plan_directory=config.parent,
@@ -1469,67 +1561,63 @@ def debug_loops(config: str | Path, p: Params, interface_text: str, run_dir: str
         data = _stage_data(baseline["data"], f"stage_{index}_")
         initial_reference = _last_signal(data, "reference")
         initial_response = _last_signal(data, "response")
-        scale = max(abs(initial_reference), abs(initial_response))
+        signal = graph.nodes[stage.loop].inputs[stage.channel.reference]
+        scale = max(abs(initial_reference), abs(initial_response), signal.nominal or 0.0)
         amount = step if stage.channel.coordinate == "phase" or scale == 0.0 else step * scale
         if not math.isfinite(amount):
             raise ConfigError(f"loop experiment {stage.name} has no finite operating value")
-        output_period = p.simulation.output.period
-        hold = math.ceil(periods * stage.period / output_period) * output_period
-        step_at, stop = operating_t + hold, operating_t + 2.0 * hold
-        stage_params = _parameters_at(p, operating_t).replace(**{
-            "simulation.initial.t": operating_t,
-            "simulation.initial.states": stage_initial,
-            "simulation.t_end": stop,
-        })
-        plan = _stage_plan(source, stage, graph, data, start=operating_t,
-                           step_at=step_at, stop=stop, amount=amount)
-        plan = replace(plan, event_policy=policy)
-        path, outcome = execute_debug(
-            config, stage_params, interface_text, plan, plan_directory=config.parent,
-            run_dir=group / f"{index:02d}-{stage.loop}-{stage.channel.name}",
-            timeout=timeout, max_rhs=max_rhs,
-        )
-        metrics = None
-        reasons = []
-        metric_step = step_at
-        if outcome["status"] != "passed":
-            reasons.append(
-                (outcome.get("error") or {}).get("message")
-                or outcome.get("simulation", {}).get("stop_reason") or outcome["status"]
+        stage_limit = _stage_setting(stage, overshoot, stage_overshoot)
+        stage_band = _stage_setting(stage, settling_band, stage_settling_band)
+        attempts = []
+        current_periods = periods
+        for attempt in range(3):
+            hold = current_periods * stage.period
+            step_at = math.ceil((operating_t + hold) / stage.period - 1e-9) * stage.period
+            stop = step_at + hold
+            stage_params = _parameters_at(p, operating_t).replace(**{
+                "simulation.initial.t": operating_t,
+                "simulation.initial.states": stage_initial,
+                "simulation.t_end": stop,
+            })
+            plan = replace(
+                _stage_plan(source, stage, graph, data, start=operating_t,
+                            step_at=step_at, stop=stop, amount=amount),
+                event_policy=policy,
             )
-        else:
-            time = np.asarray(outcome["data"]["t"], dtype=float)
-            reference, response = _stage_response(stage, outcome["data"])
-            finite = np.isfinite(time) & np.isfinite(reference) & np.isfinite(response)
-            time, reference, response = time[finite], reference[finite], response[finite]
-            step_index = int(np.argmin(np.abs(time - step_at))) if time.size else 0
-            metric_step = float(time[step_index]) if time.size else step_at
-            selected = time >= metric_step - TIME_EPS
-            if time.size and step_index > 0 and np.count_nonzero(selected) >= 4:
-                try:
-                    metrics = dynamic_performance(
-                        time, response, reference=reference,
-                        step_time=metric_step, initial=float(response[step_index - 1]),
-                        settling_tolerance=settling_band, settling_dwell=0.25 * hold,
-                    )
-                except ValueError as exc:
-                    reasons.append(str(exc))
-            else:
-                reasons.append("the stage did not record finite samples around the step")
-        if metrics is not None:
-            if metrics.overshoot_percent is not None and metrics.overshoot_percent > overshoot:
+            directory = group / (
+                f"{index:02d}-{stage.loop}-{stage.channel.name}-{current_periods}-periods"
+            )
+            path, outcome = execute_debug(
+                config, stage_params, interface_text, plan, plan_directory=config.parent,
+                run_dir=directory, timeout=timeout, max_rhs=max_rhs,
+            )
+            metrics, reasons, metric_step, retry = None, [], step_at, False
+            if outcome["status"] != "passed":
                 reasons.append(
-                    f"overshoot {metrics.overshoot_percent:.6g}% exceeds {overshoot:.6g}%"
+                    (outcome.get("error") or {}).get("message")
+                    or outcome.get("simulation", {}).get("stop_reason") or outcome["status"]
                 )
-            if metrics.settling_time is None:
-                reasons.append("the response did not settle for the required dwell")
+            else:
+                metrics, reasons, metric_step, retry = _stage_metrics(
+                    stage, outcome["data"], step_at=step_at, hold=hold, amount=amount,
+                    overshoot=stage_limit, settling_band=stage_band,
+                )
+            attempts.append({"periods": current_periods, "directory": str(path.resolve()),
+                             "verdict": "pass" if not reasons else "fail",
+                             "reasons": reasons})
+            if not reasons or not retry or attempt == 2:
+                break
+            current_periods *= 10
         stage_verdict = "pass" if not reasons else "fail"
         record = {
             "stage": index, "name": stage.name, "unit": stage.unit, "loop": stage.loop,
             "channel": stage.channel.name, "coordinate": stage.channel.coordinate,
             "closed_inner_loops": list(stage.inner), "step": amount,
+            "behavior": stage.channel.behavior,
             "step_time": metric_step, "stop": stop, "events": outcome.get("events", {}),
-            "metrics": None if metrics is None else metrics.to_dict(),
+            "criteria": {"periods": current_periods, "overshoot": stage_limit,
+                         "settling_band": stage_band},
+            "metrics": metrics, "attempts": attempts,
             "verdict": stage_verdict, "reasons": reasons,
             "directory": str(path.resolve()),
         }
@@ -1540,8 +1628,10 @@ def debug_loops(config: str | Path, p: Params, interface_text: str, run_dir: str
     result = {
         "schema": "peslite.debug.loops/v1", "run": str(run_dir.resolve()),
         "operating_point": workpoint, "event_policy": policy,
-        "criteria": {"step": step, "periods": periods, "overshoot": overshoot,
-                     "settling_band": settling_band},
+        "criteria": {"step": step, "period": period, "periods": periods,
+                     "overshoot": overshoot, "settling_band": settling_band,
+                     "stage_overshoot": dict(stage_overshoot),
+                     "stage_settling_band": dict(stage_settling_band)},
         "order": [stage.name for stage in stages], "stages": records,
         "verdict": verdict,
         "problem": next((item for item in records if item["verdict"] == "fail"), None),
@@ -1641,6 +1731,13 @@ def execute_debug(config: str | Path, p: Params, interface_text: str, plan: Debu
         stage = "assembly"
         simulation = validate_model(prepared.params, interface_text=interface_text)
         recording = _recording(canonical, prepared.params)
+        control_units = ()
+        if recording.get("control_updates"):
+            names = {name.partition(".")[0] for name in prepared.watch}
+            control_units = tuple(
+                unit for name, unit in simulation.units.items()
+                if name in names and not unit.continuous
+            )
         trace = (StepTrace(recording["start"], recording["stop"],
                            tuple(simulation.system.model.state_labels()))
                  if recording.get("solver_steps") else None)
@@ -1679,6 +1776,13 @@ def execute_debug(config: str | Path, p: Params, interface_text: str, plan: Debu
                 series[f"{alias}.re"][-1] = real
                 series[f"{alias}.im"][-1] = imaginary
                 series[f"{alias}.abs"][-1] = math.hypot(real, imaginary)
+            if not final and control_units:
+                upcoming = [unit.bridge.next_control_time for unit in control_units
+                            if unit.bridge.next_control_time > t + TIME_EPS]
+                if upcoming:
+                    next_update = min(upcoming)
+                    if next_update <= recording["stop"] + TIME_EPS:
+                        return next_update
 
         stage = "simulation"
         result = simulation.run(

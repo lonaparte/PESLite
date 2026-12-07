@@ -174,6 +174,7 @@ async function openPreview(context: vscode.ExtensionContext, uri?: vscode.Uri) {
         if (document.isDirty) throw new Error('Save the selected file before starting a run');
         result = await runs.start(folder, params.path, params.trustAddons === true, {
           action: params.action, finding: params.finding, skipEvents: params.skipEvents,
+          loopOptions: params.loopOptions,
         });
       } else if (method === 'run.stop') result = runs.stop();
       else if (method === 'run.status') result = runs.status();

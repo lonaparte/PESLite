@@ -212,7 +212,9 @@ Debug runs use the normal model, control graph and solver with a file-backed ove
 [Debugging](Debugging.md) for connection edits, sources, probes, analyses, checks and run history.
 The run ID passed to `rm` is printed by `debug ls`; the command removes that complete run directory.
 `zoom` records accepted solver states around a saved finding, while `loops` validates the saved
-operating point and runs the control loops' declared experiments from inside out.
+operating point and runs the control loops' declared experiments from inside out. Loop tests accept
+`--unit`, `--stage`, `--at`, `--period`, `--step` and `--periods`; `--overshoot` and
+`--settling-band` also accept `STAGE=VALUE` for per-stage criteria.
 
 ## Run limits
 

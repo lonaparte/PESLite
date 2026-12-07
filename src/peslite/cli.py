@@ -775,6 +775,31 @@ def _validate_debug_limits(parser: argparse.ArgumentParser, args: argparse.Names
         parser.error("--max-rhs must be positive")
 
 
+def _stage_limits(parser: argparse.ArgumentParser, written: list[str], *, option: str,
+                  default: float, valid: Callable[[float], bool]
+                  ) -> tuple[float, dict[str, float]]:
+    """Parse repeatable ``NUMBER`` and ``STAGE=NUMBER`` loop criteria."""
+    common, stages = default, {}
+    common_given = False
+    for item in written:
+        selector, separator, value_text = item.partition("=")
+        try:
+            value = float(value_text if separator else selector)
+        except ValueError:
+            parser.error(f"{option} requires NUMBER or STAGE=NUMBER")
+        if not math.isfinite(value) or not valid(value):
+            parser.error(f"{option} value is outside its valid range")
+        if separator:
+            if not selector:
+                parser.error(f"{option} stage name must not be empty")
+            stages[selector] = value
+        elif common_given:
+            parser.error(f"{option} accepts only one unqualified value")
+        else:
+            common, common_given = value, True
+    return common, stages
+
+
 def _debug_main(argv=None) -> int | _CommandOutcome:
     """Run a file-backed control-graph debug overlay and write structured evidence."""
     try:
@@ -797,14 +822,19 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
         _add_configuration_arguments(ap)
         ap.add_argument("run", metavar="RUN_ID", help="run ID printed by debug ls")
         ap.add_argument("--unit", action="append", default=[], help="unit to test; repeatable")
+        ap.add_argument("--stage", action="append", default=[],
+                        help="full stage name to test; repeatable")
         ap.add_argument("--at", type=float, metavar="SECONDS",
                         help="validate and use this operating instant instead of the run end")
+        ap.add_argument("--period", type=float, metavar="SECONDS",
+                        help="period used to validate the operating point")
         ap.add_argument("--step", type=float, default=0.1,
                         help="reference step fraction, or absolute value at zero; radians for phase")
         ap.add_argument("--periods", type=int, default=40,
                         help="control periods before and after each step")
-        ap.add_argument("--overshoot", type=float, default=25.0, metavar="PERCENT")
-        ap.add_argument("--settling-band", type=float, default=0.02, metavar="FRACTION")
+        ap.add_argument("--overshoot", action="append", default=[], metavar="[STAGE=]PERCENT")
+        ap.add_argument("--settling-band", action="append", default=[],
+                        metavar="[STAGE=]FRACTION")
         ap.add_argument("--skip-events", action="store_true",
                         help="omit case events after the operating point")
         ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
@@ -812,6 +842,14 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
         ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
         args = _parse_command_args(ap, values)
         _validate_debug_limits(ap, args)
+        overshoot, stage_overshoot = _stage_limits(
+            ap, args.overshoot, option="--overshoot", default=25.0,
+            valid=lambda value: value >= 0.0,
+        )
+        settling_band, stage_settling_band = _stage_limits(
+            ap, args.settling_band, option="--settling-band", default=0.02,
+            valid=lambda value: 0.0 < value < 1.0,
+        )
         try:
             config, p, _model, interface_text = _load_command_params(args, {
                 "simulation.progress.enable": False,
@@ -820,9 +858,11 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
             if source.is_symlink() or not source.is_dir():
                 raise ConfigError(f"unknown debug run ID: {args.run!r}")
             directory, report = debug_loops(
-                config, p, interface_text, source, units=tuple(args.unit), at=args.at,
-                step=args.step, periods=args.periods, overshoot=args.overshoot,
-                settling_band=args.settling_band, skip_events=args.skip_events,
+                config, p, interface_text, source, units=tuple(args.unit),
+                stage_names=tuple(args.stage), at=args.at, period=args.period,
+                step=args.step, periods=args.periods, overshoot=overshoot,
+                settling_band=settling_band, stage_overshoot=stage_overshoot,
+                stage_settling_band=stage_settling_band, skip_events=args.skip_events,
                 timeout=args.timeout, max_rhs=args.max_rhs,
             )
         except FileNotFoundError as exc:
@@ -844,6 +884,9 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
                     "path": _absolute(directory / "loops.json"),
                 },
             ))
+        for stage in report["stages"]:
+            details = "; ".join(stage["reasons"]) if stage["reasons"] else "passed"
+            print(f"{stage['name']}: {stage['verdict']} ({details})")
         print(f"Loop tests {report['verdict']}: {directory}")
         return code
     if history_command == "zoom":

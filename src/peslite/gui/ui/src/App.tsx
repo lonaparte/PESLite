@@ -13,6 +13,9 @@ import { Waveform } from './Waveform';
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+function optionalNumber(value: string): number | undefined {
+  return value.trim() ? Number(value) : undefined;
+}
 function debugReport(document: unknown): DebugReport | null {
   if (typeof document !== 'object' || document === null) return null;
   const candidate = document as Partial<DebugReport>;
@@ -149,6 +152,9 @@ export function App() {
   const [showOutput, setShowOutput] = useState(false);
   const [trustAddons, setTrustAddons] = useState(false);
   const [skipDebugEvents, setSkipDebugEvents] = useState(false);
+  const [loopOptions, setLoopOptions] = useState({
+    stage: '', at: '', period: '', step: '', periods: '', overshoot: '', settlingBand: '',
+  });
   const activePath = useRef(path);
   activePath.current = path;
   const kind = path.toLowerCase().endsWith('.csv') ? 'csv'
@@ -428,6 +434,13 @@ export function App() {
           <div className="section-header"><h3>{report ? 'Debug report' : 'JSON document'}</h3>
             {report && <button disabled={!!run?.running} onClick={() => void startRun({
               path, action: 'loops', skipEvents: skipDebugEvents,
+              loopOptions: {
+                stage: loopOptions.stage.split(',').map(value => value.trim()).filter(Boolean),
+                at: optionalNumber(loopOptions.at), period: optionalNumber(loopOptions.period),
+                step: optionalNumber(loopOptions.step), periods: optionalNumber(loopOptions.periods),
+                overshoot: optionalNumber(loopOptions.overshoot),
+                settlingBand: optionalNumber(loopOptions.settlingBand),
+              },
             })}>Test loops</button>}
           </div>
           {report && <>
@@ -436,6 +449,16 @@ export function App() {
             <label><input type="checkbox" checked={skipDebugEvents}
               onChange={(event: { target: { checked: boolean } }) =>
                 setSkipDebugEvents(event.target.checked)} />Leave out case events after the operating point</label>
+            <div className="result-controls">
+              {([
+                ['stage', 'Stages'], ['at', 'Time'], ['period', 'Period'], ['step', 'Step'],
+                ['periods', 'Periods'], ['overshoot', 'Overshoot %'],
+                ['settlingBand', 'Settling band'],
+              ] as const).map(([name, label]) => <label key={name}>{label}
+                <input value={loopOptions[name]} onChange={(event: { target: { value: string } }) =>
+                  setLoopOptions(old => ({ ...old, [name]: event.target.value }))} />
+              </label>)}
+            </div>
             {report.findings.map(finding => <div className="debug-finding" key={finding.id}>
               <strong>{finding.severity} · {finding.subject}</strong>
               <span>{finding.message}</span>

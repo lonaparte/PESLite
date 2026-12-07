@@ -13,7 +13,7 @@ import sys
 import threading
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .preview_cache import PreviewLayoutCache
 from .workspace import Workspace, WorkspaceError
@@ -62,7 +62,8 @@ class SimulationProcess:
 
     def command(self, name: str, *, trust_addons: bool = False,
                 action: str | None = None, finding: str | None = None,
-                skip_events: bool = False) -> list[str]:
+                skip_events: bool = False,
+                loop_options: Mapping[str, Any] | None = None) -> list[str]:
         """Validate one run request and return its CLI command."""
         suffixes = {".json"} if action is not None else {".pes", ".pesdbg"}
         path = self.workspace.path(name, suffixes=suffixes)
@@ -92,6 +93,30 @@ class SimulationProcess:
                 command.extend(("--finding", finding))
             if action == "loops" and skip_events:
                 command.append("--skip-events")
+            if action == "loops":
+                if loop_options is not None and not isinstance(loop_options, Mapping):
+                    raise WorkspaceError("loop options must be a mapping")
+                options = dict(loop_options or {})
+                stages = options.pop("stage", ())
+                if isinstance(stages, str):
+                    stages = (stages,)
+                if not isinstance(stages, (list, tuple)) \
+                        or any(not isinstance(stage, str) or not stage for stage in stages):
+                    raise WorkspaceError("loop stages must be nonempty text")
+                for stage in stages:
+                    command.extend(("--stage", stage))
+                flags = {
+                    "at": "--at", "period": "--period", "step": "--step",
+                    "periods": "--periods", "overshoot": "--overshoot",
+                    "settlingBand": "--settling-band",
+                }
+                unknown = set(options) - set(flags)
+                if unknown:
+                    raise WorkspaceError(f"unknown loop options: {sorted(unknown)}")
+                for key, flag in flags.items():
+                    value = options.get(key)
+                    if value is not None:
+                        command.extend((flag, str(value)))
         elif path.suffix == ".pesdbg":
             from ..addons.functions.debug import read_debug_plan
             plan = read_debug_plan(path)
@@ -106,9 +131,11 @@ class SimulationProcess:
 
     def start(self, name: str, *, trust_addons: bool = False,
               action: str | None = None, finding: str | None = None,
-              skip_events: bool = False) -> dict:
+              skip_events: bool = False,
+              loop_options: Mapping[str, Any] | None = None) -> dict:
         command = self.command(name, trust_addons=trust_addons, action=action,
-                               finding=finding, skip_events=skip_events)
+                               finding=finding, skip_events=skip_events,
+                               loop_options=loop_options)
         with self._lock:
             if self.process is not None and self.process.poll() is None:
                 raise WorkspaceError("another simulation is already running")
@@ -239,12 +266,14 @@ class Host:
                 name, trust_addons=params.get("trustAddons") is True,
                 action=params.get("action"), finding=params.get("finding"),
                 skip_events=params.get("skipEvents") is True,
+                loop_options=params.get("loopOptions"),
             )}
         if method == "run.start":
             return self.runs.start(
                 name, trust_addons=params.get("trustAddons") is True,
                 action=params.get("action"), finding=params.get("finding"),
                 skip_events=params.get("skipEvents") is True,
+                loop_options=params.get("loopOptions"),
             )
         if method == "run.stop":
             return self.runs.stop()
