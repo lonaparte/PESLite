@@ -25,7 +25,8 @@ Register a control-loop class with `register_loop_type`:
 from dataclasses import field
 from typing import Optional
 
-from peslite.control import SyncLaw, register_loop_type
+from peslite import register_loop_type
+from peslite.control import SyncLaw
 
 @register_loop_type
 class LaggedSync(SyncLaw):

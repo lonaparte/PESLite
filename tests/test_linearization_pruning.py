@@ -8,9 +8,10 @@ import peslite
 import pytest
 
 from conftest import EXAMPLES
+from peslite import register_loop_type
 from peslite.assembly.syntax import from_dict, to_dict
 from peslite.assembly.control import ControlGraph
-from peslite.control import DUTY_RATIO, Loop, register_loop_type
+from peslite.control import DUTY_RATIO, Loop
 from peslite.defaults import DEFAULT_LINEARIZATION_RELATIVE_STEP
 from peslite.solver.linearization import _period_map, linearize_loop
 from peslite.solver.model import StateRegistry

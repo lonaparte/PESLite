@@ -11,8 +11,9 @@ from peslite.addons import control as addon_control
 from peslite.assembly import addons as addon_assembly
 from peslite.addons.control.mpc import (PredictiveCurrentControl,
                                         ThreePhasePredictiveCurrentControl)
+from peslite.assembly.control import LOOP_TYPES, register_loop_type
 from peslite.assembly.elements import ELEMENT_TYPES
-from peslite.control import LOOP_TYPES, Loop
+from peslite.control import Loop
 
 
 def test_control_addon_path_registers_loops(tmp_path, monkeypatch):
@@ -25,7 +26,8 @@ def test_control_addon_path_registers_loops(tmp_path, monkeypatch):
     (path / "test_controller_addon.py").write_text(
             """from dataclasses import field
 
-from peslite.control import Loop, register_loop_type
+from peslite import register_loop_type
+from peslite.control import Loop
 
 @register_loop_type
 class AddonLoop(Loop):
@@ -162,8 +164,8 @@ def test_pesaddons_beside_simulation_file_merges_project_paths(examples, tmp_pat
     (control / "project_local_pll.py").write_text(
         """import cmath
 from dataclasses import field
-from peslite.control import (ANGLE, FREQUENCY, V_AB, Integrator, Loop,
-                             register_loop_type)
+from peslite import register_loop_type
+from peslite.control import ANGLE, FREQUENCY, V_AB, Integrator, Loop
 
 @register_loop_type
 class ProjectLocalPLL(Loop):

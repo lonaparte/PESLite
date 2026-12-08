@@ -11,14 +11,13 @@ solver's kernel: the hardware adapts ADC samples to its graph interface and cons
 
 from ..solver import ConfigError
 from .blocks import Filter, Integrator, OutputLimit, PI, complex_power, unit_delay
-from .loops import (ANGLE, FREQUENCY, I, I_AB, I_DQ, LOOP_TYPES, MODE, POWER, V, V_AB, V_DQ,
+from .loops import (ANGLE, FREQUENCY, I, I_AB, I_DQ, MODE, POWER, V, V_AB, V_DQ,
                     DUTY_RATIO, ENABLE, HERTZ, MODULATION, SI_CURRENT, SI_VOLTAGE, SI_POWER,
-                    DCVoltageControl, ThreePhaseModulation,
+                    Loop, SignalType, DCVoltageControl, ThreePhaseModulation,
                     InductorCurrentControl, PowerControl, PhasePowerControl, FrequencyPowerControl,
                     VoltageControl, PhaseVoltageControl, FrequencyVoltageControl, CurrentControl,
                     PhaseCurrentControl, FrequencyCurrentControl, ResonantModulation,
-                    PhaseShiftModulation, DutyModulation, Loop, SignalType, SyncLaw,
-                    register_loop_type)
+                    PhaseShiftModulation, DutyModulation, SyncLaw)
 from .modulation import ModulationLimiter, OutputStage
 from .controller import ControlOutput, Controller, GraphController, Startup, VSCController
 
@@ -32,7 +31,6 @@ __all__ = ["Loop", "SyncLaw", "Integrator", "PI", "OutputLimit", "Filter",
            "DutyModulation", "ThreePhaseModulation",
            "I_AB", "V_AB", "I_DQ", "V_DQ", "I", "V",
            "ANGLE", "FREQUENCY", "POWER",
-           "LOOP_TYPES", "register_loop_type",
            "ModulationLimiter", "OutputStage", "ControlOutput",
            "Controller", "Startup", "VSCController",
            "GraphController"]

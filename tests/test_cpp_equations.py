@@ -15,9 +15,8 @@ from peslite.components.source import DCVoltageSource
 from peslite.components.passive import RLBranch
 from peslite.components.source import ACVoltageSource
 from peslite.solver.model import Empty, Model
-from peslite.control import Loop
+from peslite.control import DUTY_RATIO, Loop
 from peslite.control.blocks import PI
-from peslite.control.loops import DUTY_RATIO
 from test_cpp_export import _compiler
 
 pytestmark = pytest.mark.long

@@ -15,9 +15,9 @@ from packaging.version import Version
 import peslite
 from conftest import EXAMPLES
 from peslite.assembly.addons import register_installed
+from peslite.assembly.control import LOOP_TYPES
 from peslite.assembly.syntax import ConfigError, dumps, from_dict, read_tree, to_dict
 from peslite.assembly.syntax import parse_native_text
-from peslite.control import LOOP_TYPES
 
 
 BUNDLED = sorted(path.name for path in EXAMPLES.glob("*-example.pes"))

@@ -22,9 +22,9 @@ from typing import Any, Callable, ClassVar
 import numpy as np
 
 from ...control.blocks import abc2complex
+from ...assembly.control import register_loop_type
 from ...control.loops import (ANGLE, DUTY_RATIO, ENABLE, FREQUENCY, I, I_AB, SI_CURRENT,
-                              SI_VOLTAGE, V, V_AB, ExperimentChannel, Loop, LoopExperiment,
-                              register_loop_type)
+                              SI_VOLTAGE, V, V_AB, ExperimentChannel, Loop, LoopExperiment)
 from ...solver.model import ConfigError
 from ...solver.timing import TIME_EPS, PeriodicClock
 
@@ -2100,11 +2100,6 @@ class _PredictiveCurrentControl(Loop):
         self._last_diagnostics = self._diagnostics(result, valid)
         self._write_action(outputs, action)
         outputs["enable"] = float(enable)
-
-    def sample(self, t, inputs):
-        outputs = self.initial_outputs()
-        self.sample_into(t, inputs, outputs)
-        return outputs
 
     def get_state(self):
         return {

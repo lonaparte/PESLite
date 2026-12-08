@@ -9,7 +9,7 @@ Plant quantities are in SI; controllers work in each unit's pu bases.
 from . import solver, control, components, assembly
 from .solver import (AdaptiveSolver, BlackBoxSubsystem, DormandPrince45, FixedStepSolver, Model,
                      MultirateSolver, make_solver)
-from .control import OutputStage, VSCController, register_loop_type
+from .control import OutputStage, VSCController
 from .components import (Element, Passive, PWM, PWMAveragingModel, ZOH, AveragingModel, SwitchingModel,
                          ThreePhaseBridge, CarrierComparison, FullBridge, HalfBridge, make_bridge,
                          make_modulator)
@@ -17,7 +17,7 @@ from .assembly import (ADC, ADCSample, DCConverter, MeasurementPorts, Params,
                        Protection, ProtectionSample,
                        SourceScenario, System, Unit, VSC,
                        dump, dumps, load, register_event_type)
-from .assembly.control import make_controller
+from .assembly.control import make_controller, register_loop_type
 from .solver.simulation import Simulation, SimulationResult, validate_model
 from .assembly.exporter import ExportResult, export
 from . import addons

@@ -11,11 +11,11 @@ import pytest
 import peslite
 from conftest import EXAMPLES
 from peslite.assembly.syntax import from_dict, read_tree, runtime_changeable, to_dict
-from peslite.assembly.control import CONTROL_INTERFACE
+from peslite.assembly.control import CONTROL_INTERFACE, LOOP_TYPES, register_loop_type
 from peslite.control import (ANGLE, DUTY_RATIO, FREQUENCY, I, I_AB, I_DQ,
-                             LOOP_TYPES, POWER, V, V_AB, V_DQ, Filter, Integrator, Loop,
+                             POWER, V, V_AB, V_DQ, Filter, Integrator, Loop,
                              ModulationLimiter, OutputStage, PI, SignalType, SyncLaw,
-                             complex_power, register_loop_type, unit_delay)
+                             complex_power, unit_delay)
 from peslite.solver.model import ConfigError
 
 CONTROL = Path(peslite.control.__file__).parent
@@ -403,7 +403,7 @@ def test_srf_pll_bandwidth_and_amplitude_normalisation_share_the_builtin_loop(
     pll = simulation.unit().ctrl.graph.nodes["SRFPLL"]
 
     assert pll.cfg.normalisation == "amplitude"
-    assert set(pll.state_names) == {"theta", "integral_pu", "u_g_pu"}
+    assert set(pll.get_state()) == {"theta", "integral_pu", "u_g_pu"}
     result = simulation.run(out_dir=tmp_path / model)
     assert np.isfinite(result.states["vsc.ctrl.SRFPLL.theta"]).all()
     assert not result.tripped

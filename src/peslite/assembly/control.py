@@ -14,6 +14,7 @@ from ..components.pwm import PHASE_SHIFT_MODES, make_modulator
 from ..control.blocks import OutputLimit
 from ..control.controller import (ContinuousStartup, GraphController, Startup,
                                   VSCController)
+from ..control import loops as builtin_loops
 from ..control.loops import (
     ANGLE,
     DUTY_RATIO,
@@ -22,7 +23,6 @@ from ..control.loops import (
     HERTZ,
     I,
     I_AB,
-    LOOP_TYPES,
     MODE,
     MODULATION,
     POWER,
@@ -34,7 +34,6 @@ from ..control.loops import (
     V_DQ,
     Loop,
     SignalType,
-    loop_type,
 )
 from ..defaults import (DEFAULT_ALGEBRAIC_ATOL, DEFAULT_ALGEBRAIC_MAX_ITERATIONS,
                         DEFAULT_ALGEBRAIC_RTOL)
@@ -43,6 +42,101 @@ from ..solver.model import (ConfigError, _compile_straight_line, _complex,
                             _real, gather, scatter)
 from ..solver.signals import TableSignal
 from .elements import unit_type
+
+
+LOOP_TYPES: dict[str, type[Loop]] = {}
+_LOOP_ROLES = (
+    "pll", "sync", "current", "dc_voltage", "impedance", "admittance",
+    "damping", "modulation",
+)
+
+
+def _evaluate_equation_sample(loop: Loop, _t: float, inputs: Mapping[str, Any],
+                              outputs: dict[str, Any]) -> None:
+    result = loop.equation(*(inputs[port] for port in loop.flow_inputs))
+    for name, value in zip(loop.outputs, result):
+        outputs[name] = value
+
+
+def _evaluate_mapping_sample(loop: Loop, t: float, inputs: Mapping[str, Any],
+                             outputs: dict[str, Any]) -> None:
+    outputs.update(loop.sample(t, inputs))
+
+
+def register_loop_type(cls: type[Loop]) -> type[Loop]:
+    """Register one concrete loop class at the control-assembly boundary."""
+    name = cls.__dict__.get("type")
+    if not isinstance(name, str) or not name:
+        raise TypeError("a loop type needs a non-empty class attribute 'type'")
+    if name in LOOP_TYPES:
+        raise ValueError(f"loop type {name!r} is already registered")
+    if any(registered.__name__ == cls.__name__ for registered in LOOP_TYPES.values()):
+        raise ValueError(f"loop class name {cls.__name__!r} is already registered")
+    declaration = getattr(cls, "Params", None)
+    if "Params" not in cls.__dict__:
+        declaration = type("Params", (declaration,), {
+            "__module__": cls.__module__, "__qualname__": f"{cls.__qualname__}.Params",
+        })
+    if not any("period" in base.__dict__.get("__annotations__", {})
+               for base in declaration.__mro__):
+        declaration.__annotations__ = {
+            "period": Optional[float], **declaration.__dict__.get("__annotations__", {}),
+        }
+        declaration.period = field(default=None, metadata={"runtime": False})
+    params = _parameter_type(declaration, type_name=name)
+    cls.Params = params
+    if not {"type", "period"} <= set(params.__dataclass_fields__):
+        raise TypeError(f"loop type {name!r}: Params must define type and period")
+    if params.__dataclass_fields__["type"].default != name:
+        raise TypeError(f"loop type {name!r}: Params.type must default to {name!r}")
+    if cls.role is not None and cls.role not in _LOOP_ROLES:
+        raise ValueError(f"loop type {name!r}: role {cls.role!r} is not one of {_LOOP_ROLES}")
+    if cls.sample_into is not Loop.sample_into:
+        cls.sample_evaluator = cls.sample_into
+    elif cls.sample is not Loop.sample:
+        cls.sample_evaluator = _evaluate_mapping_sample
+    else:
+        cls.sample_evaluator = _evaluate_equation_sample
+    LOOP_TYPES[name] = cls
+    return cls
+
+
+def loop_type(name: str, where: str = "ctrl.loops") -> type[Loop]:
+    """Return a registered loop class by internal type or public Python class name."""
+    if isinstance(name, str):
+        cls = LOOP_TYPES.get(name)
+        if cls is not None:
+            return cls
+        cls = next((candidate for candidate in LOOP_TYPES.values()
+                    if candidate.__name__ == name), None)
+        if cls is not None:
+            return cls
+    known = sorted({*LOOP_TYPES, *(cls.__name__ for cls in LOOP_TYPES.values())})
+    raise ConfigError(f"{where}: unknown loop {name!r}; known: {known}")
+
+
+def loop_key_type(name: str, where: str = "ctrl.loops") -> type[Loop] | None:
+    """Resolve ``ClassName`` or ``ClassName[label]``; return ``None`` for a node name."""
+    class_name = name
+    if "[" in name or "]" in name:
+        if not name.endswith("]") or name.count("[") != 1 or name.count("]") != 1:
+            raise ConfigError(f"{where}: malformed class-qualified loop name {name!r}")
+        class_name, label = name[:-1].split("[", 1)
+        if not class_name or not label:
+            raise ConfigError(f"{where}: malformed class-qualified loop name {name!r}")
+    try:
+        cls = loop_type(class_name, where)
+    except ConfigError:
+        return None
+    return cls if cls.__name__ == class_name else None
+
+
+for _loop_class in sorted((
+    candidate for candidate in vars(builtin_loops).values()
+    if isinstance(candidate, type) and issubclass(candidate, Loop)
+    and candidate is not Loop and "type" in candidate.__dict__
+), key=lambda cls: cls.__name__):
+    register_loop_type(_loop_class)
 
 
 @dataclass(frozen=True)

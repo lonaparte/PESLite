@@ -92,16 +92,16 @@ def test_pwm_start_clears_error_integrators_once(gfl):
     pll = controller.graph.nodes["SRFPLL"]
     dvc = controller.graph.nodes["DCVoltageControl"]
     cc = controller.graph.nodes["CurrentLoop"]
-    pll.integral, dvc.integral, cc.integral = 1.0, 2.0, 3.0 + 4.0j
+    pll.pi.integral, dvc.pi.integral, cc.pi.integral = 1.0, 2.0, 3.0 + 4.0j
 
     controller.command(False)
-    assert (pll.integral, dvc.integral, cc.integral) == (1.0, 2.0, 3.0 + 4.0j)
+    assert (pll.pi.integral, dvc.pi.integral, cc.pi.integral) == (1.0, 2.0, 3.0 + 4.0j)
     controller.command(True)
-    assert (pll.integral, dvc.integral, cc.integral) == (0.0, 0.0, 0.0j)
+    assert (pll.pi.integral, dvc.pi.integral, cc.pi.integral) == (0.0, 0.0, 0.0j)
 
-    pll.integral, dvc.integral, cc.integral = 5.0, 6.0, 7.0 + 8.0j
+    pll.pi.integral, dvc.pi.integral, cc.pi.integral = 5.0, 6.0, 7.0 + 8.0j
     controller.command(True)
-    assert (pll.integral, dvc.integral, cc.integral) == (5.0, 6.0, 7.0 + 8.0j)
+    assert (pll.pi.integral, dvc.pi.integral, cc.pi.integral) == (5.0, 6.0, 7.0 + 8.0j)
 
 
 def test_presynchronisation_does_not_seed_a_pwm_start_integrator():
@@ -112,13 +112,13 @@ def test_presynchronisation_does_not_seed_a_pwm_start_integrator():
     cfg = params.unit("vsc")
     controller = peslite.make_controller(cfg)
     sync = controller.graph.nodes["PSC"]
-    sync.v_int = 4.0
+    sync.voltage_pi.integral = 4.0
     controller.track(peslite.ADCSample(t=0.0, values={
         "u_g": cfg.base.v_phase_peak,
         "i_c": 0j,
         "u_dc": cfg.dclink.vdc_ref,
     }))
-    assert sync.v_int == 0.0
+    assert sync.voltage_pi.integral == 0.0
 
 
 def test_pwm_stays_blocked_until_first_controller_word_is_loaded(gfl, tmp_path):

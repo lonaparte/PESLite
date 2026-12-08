@@ -4,7 +4,8 @@
 from dataclasses import field
 from typing import Optional
 
-from peslite.control import Loop, PI, SignalType, register_loop_type
+from peslite import register_loop_type
+from peslite.control import Loop, PI, SignalType
 
 
 @register_loop_type

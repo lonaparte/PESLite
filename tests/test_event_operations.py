@@ -184,10 +184,10 @@ def test_system_switches_units_sources_and_loads():
     assert unit.branch_f.breaker_open and unit.dclink(0.15, unit.dclink.u_ref) == 0.0
     cc = unit.ctrl.graph.nodes["CurrentLoop"]
     dvc = unit.ctrl.graph.nodes["DCVoltageControl"]
-    cc.integral, dvc.integral = 0.2 + 0.1j, 0.3
+    cc.pi.integral, dvc.pi.integral = 0.2 + 0.1j, 0.3
     unit.ctrl(0.15, _measurement(p, 0.15))
     assert not unit.ctrl.startup.active
-    assert cc.integral == 0.2 + 0.1j and dvc.integral == 0.3
+    assert cc.pi.integral == 0.2 + 0.1j and dvc.pi.integral == 0.3
 
     system.switch("vsc", True, 0.2, 0.1)
     assert unit.breaker and unit.branch_f.breaker_open  # gates stay blocked until a PWM load enables them
@@ -235,9 +235,9 @@ def test_system_applies_retunes_and_control_loops_keep_their_state():
     line.state.i = 6 + 7j
     load.state.i = 7 + 8j
     old_pll = unit.ctrl.graph.nodes["SRFPLL"]
-    old_pll.theta, old_pll.integral = 1.2, 0.3
+    old_pll.theta, old_pll.pi.integral = 1.2, 0.3
     old_dvc = unit.ctrl.graph.nodes["DCVoltageControl"]
-    old_dvc.integral, old_dvc.n_updates, old_dvc.n_limit_exceeded = 0.2, 5, 2
+    old_dvc.pi.integral, old_dvc.n_updates, old_dvc.n_limit_exceeded = 0.2, 5, 2
     old_dvc.n_reverse, old_dvc.first_limit_t = 1, 4e-4
     system.model.energy_balance(change.t, system.model.get_initial_values())  # compiles the audit
     system.apply(change)
@@ -263,11 +263,11 @@ def test_system_applies_retunes_and_control_loops_keep_their_state():
     pll = unit.ctrl.graph.nodes["SRFPLL"]
     assert pll is not old_pll and pll.kp == 10.0
     # The retuned loop first takes over the old state, then performs this interrupt's update.
-    assert pll.integral == pytest.approx(0.3)
+    assert pll.pi.integral == pytest.approx(0.3)
     assert pll.theta == pytest.approx(1.2 + pll.T * (pll.w0 + pll.ki * 0.3))
     dvc = unit.ctrl.graph.nodes["DCVoltageControl"]
     assert dvc is not old_dvc and dvc.cfg.kp == 0.4 and dvc.kp == -0.4
-    assert dvc.integral == 0.2
+    assert dvc.pi.integral == 0.2
     assert (dvc.n_updates, dvc.n_limit_exceeded, dvc.n_reverse, dvc.first_limit_t) == (6, 3, 2, 4e-4)
     assert unit.ctrl.graph.references["p_ref_pu"] == 0.4
 

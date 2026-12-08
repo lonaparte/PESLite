@@ -49,8 +49,9 @@ from ..defaults import (DEFAULT_CONTROL_COMPUTATION, DEFAULT_MULTIRATE_SWEEPS,
                         DEFAULT_OUTPUT_WRITE_LENGTH, DEFAULT_SOLVER_ATOL,
                         DEFAULT_SOLVER_MAX_STEP, DEFAULT_SOLVER_RTOL,
                         DEFAULT_SOLVER_WARM_START, DEFAULT_SPLIT_LINEARIZATION_ROWS)
-from ..control.loops import LOOP_TYPES, SignalType, loop_key_type, loop_type
-from .control import (ControlInterface, ControlTypeSpec, ReferenceBinding, ReferenceParams,
+from ..control.loops import SignalType
+from .control import (LOOP_TYPES, ControlInterface, ControlTypeSpec, ReferenceBinding,
+                      ReferenceParams, loop_key_type, loop_type,
                       continuous_control, control_profile, control_profiles, control_type,
                       explicit_wiring)
 from ..solver.signals import TableSignal

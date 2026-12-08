@@ -10,7 +10,6 @@ import peslite.control
 from peslite.components.bridge import BridgeModel
 from peslite.control import (
     DUTY_RATIO,
-    LOOP_TYPES,
     SI_CURRENT,
     SI_VOLTAGE,
     DCVoltageControl,
@@ -22,7 +21,8 @@ from peslite.control import (
     OutputLimit,
     PI,
 )
-from peslite.assembly.control import ControlGraph, ControlGraphOverlay, ControlInterface
+from peslite.assembly.control import (LOOP_TYPES, ControlGraph, ControlGraphOverlay,
+                                      ControlInterface)
 
 
 @dataclass(frozen=True)
@@ -304,12 +304,12 @@ def test_power_feedback_reuses_the_same_equation_and_dynamic_blocks(
 
 @pytest.mark.parametrize("loop_class", [PowerControl, PhasePowerControl])
 def test_power_feedback_filters_signed_instantaneous_product_and_restores_state(loop_class):
-    from peslite.control.loops import PowerFilterParams
+    from peslite.control.loops import MeasurementFilterParams
     from peslite.control import Filter
 
     cfg = loop_class.Params(
         kp=0.001, ki=0.1, minimum=-1.0, maximum=1.0, period=0.001,
-        power_filter=PowerFilterParams(enable=True, bandwidth=100.0),
+        power_filter=MeasurementFilterParams(enable=True, bandwidth=100.0),
     )
     unit = SimpleNamespace(bridge=SimpleNamespace(model="pwm_averaging"))
     startup = SimpleNamespace(active=True, value=1.0)
