@@ -6643,7 +6643,7 @@ class _ControlGenerator:
         inputs = tuple(_port_expression(self.input(loop_name, port), spec)
                        for port, spec in node.inputs.items())
         input_map = dict(zip(node.inputs, inputs))
-        state_names = tuple(node.flow_state() if self.continuous else node.get_state())
+        state_names = tuple(node.get_state())
         carried = () if self.continuous else node.carried
         internal_limit = self.continuous and loop_name in getattr(self.ctrl, "_flow_limits", {})
         external_limit = not self.continuous and loop_name in self.graph._limits
@@ -6655,7 +6655,7 @@ class _ControlGenerator:
                 if node.flow_inputs is None:
                     outputs, derivatives = clone.flow(_TIME, input_map)
                     values = tuple(outputs[name] for name in node.outputs) + tuple(
-                        derivatives[name] for name in node.flow_state()
+                        derivatives[name] for name in node.get_state()
                     )
                 else:
                     values = tuple(clone.flow_path(*clone._arguments(_TIME, input_map)))
@@ -6700,7 +6700,7 @@ class _ControlGenerator:
             with self.model._shared_terms() as (prefix, terms):
                 values, carried, internal_limit, external_limit = self._trace_loop(loop_name, node)
             targets = [self.g(loop_name + '.' + port) for port in node.outputs]
-            state_names = tuple(node.flow_state() if self.continuous else node.get_state())
+            state_names = tuple(node.get_state())
             targets += [self.d(loop_name, local) if self.continuous else self._state(loop_name, local)
                         for local in state_names]
             targets += [self.node(loop_name, name) for name in carried]
@@ -6731,7 +6731,7 @@ class _ControlGenerator:
         lines = self._flow_values(members=False)
         for loop_name, node in self.graph.nodes.items():
             lines += [f"{_cpp_type(value)} {self.d(loop_name, local)}{{}};"
-                      for local, value in node.flow_state().items()]
+                      for local, value in node.get_state().items()]
         return lines
 
     def _flow_lines(self) -> list[str]:

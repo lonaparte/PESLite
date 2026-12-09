@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 from ..solver.model import ConfigError, _real
 
 __all__ = ["A120", "abc2complex", "complex2abc", "phases", "complex_power",
-           "unit_delay", "clamp", "smoothstep", "peak_abs",
+           "unit_delay", "smoothstep", "peak_abs",
            "Integrator", "PI", "OutputLimit", "Filter", "HoldTimer", "MovingWindow"]
 
 
@@ -57,10 +57,6 @@ def unit_delay(value, previous):
 
 
 # ------------------------------------------------------------------ scalar helpers
-
-def clamp(x: float, lo: float, hi: float) -> float:
-    return lo if x < lo else hi if x > hi else x
-
 
 def smoothstep(x: float) -> float:
     """Smooth ramp from 0 to 1 on [0, 1], constant outside."""
@@ -351,7 +347,7 @@ class Filter:
         if cls is Filter:
             order = _filter_order(den)
             if period is None:
-                impl = (_ContinuousGain if order == 0 else
+                impl = (_SampledGain if order == 0 else
                         _ContinuousFilter1 if order == 1 else _ContinuousFilterN)
             else:
                 impl = (_SampledGain if order == 0 else
@@ -499,10 +495,6 @@ class Filter:
 class _SampledGain(Filter):
     def __call__(self, value):
         return self.gain * value
-
-
-class _ContinuousGain(_SampledGain):
-    pass
 
 
 class _SampledFilter1(Filter):

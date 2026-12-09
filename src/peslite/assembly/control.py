@@ -712,7 +712,7 @@ class ControlGraph:
         """Build the fixed buffers and runner for continuous loop-flow evaluations."""
         self._flow_inputs, self._flow_outputs = self._port_buffers()
         self._flow_derivatives = {
-            name: dict(node.flow_state())
+            name: dict(node.get_state())
             for name, node in self.nodes.items()
         }
         self._flow_derivative_specs = {
@@ -888,8 +888,8 @@ class ControlGraph:
         params = self.cfg.ctrl.loops[name]
         fresh = LOOP_TYPES[params.type](params, self.cfg, self.startup)
         if self.continuous:
-            old_schema = set(old.flow_state())
-            new_schema = set(fresh.flow_state())
+            old_schema = set(old.get_state())
+            new_schema = set(fresh.get_state())
             if new_schema != old_schema:
                 raise ConfigError(
                     f"ctrl.loops.{name}: a set event cannot change continuous states "

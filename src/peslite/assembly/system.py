@@ -925,8 +925,6 @@ class DCConverter(ConverterRuntime):
                 or "power" in cfg.meas.sources):
             self.ports.readers["power"] = lambda: -self._power_port.power()
             channel_zeros["power"] = 0.0
-            if needs_power:
-                self.ctrl.bind_power_port(self._power_port)
         self.power_measurement = (
             PortMeasurement(self._power_port)
             if self.continuous and (needs_power or self.branch_f is None) else None

@@ -159,10 +159,6 @@ class Loop:
         self._state_blocks[name] = block
         return block
 
-    def _block_state_derivatives(self) -> tuple[Any, ...]:
-        return tuple(value for block in self._state_blocks.values()
-                     for value in block.state_derivatives().values())
-
     def equation(self, *inputs):
         raise NotImplementedError
 
@@ -194,7 +190,7 @@ class Loop:
             )
         result = self.flow_path(*self._arguments(t, inputs))
         n = len(self.outputs)
-        return dict(zip(self.outputs, result[:n])), dict(zip(self.flow_state(), result[n:]))
+        return dict(zip(self.outputs, result[:n])), dict(zip(self.get_state(), result[n:]))
 
     def flow_into(self, t: float, inputs: Mapping[str, Any],
                   outputs: dict[str, Any], derivatives: dict[str, Any]) -> None:
@@ -207,7 +203,7 @@ class Loop:
         n = len(self.outputs)
         for name, value in zip(self.outputs, result[:n]):
             outputs[name] = value
-        for name, value in zip(self.flow_state(), result[n:]):
+        for name, value in zip(self.get_state(), result[n:]):
             derivatives[name] = value
 
     def flow_path(self, *inputs):
@@ -220,10 +216,12 @@ class Loop:
                 f"loop type {self.type!r}: equation-based loops must register every dynamic "
                 "state with state_block()"
             )
-        return tuple(self.equation(*inputs)) + self._block_state_derivatives()
-
-    def flow_state(self) -> dict[str, Any]:
-        return self.get_state()
+        result = tuple(self.equation(*inputs))
+        derivatives = tuple(
+            value for block in self._state_blocks.values()
+            for value in block.state_derivatives().values()
+        )
+        return result + derivatives
 
     def flow_derivative_bindings(self):
         """Return direct derivative bindings for an equation made only from state blocks."""
@@ -236,7 +234,7 @@ class Loop:
                 return None
             bindings.update({join(prefix, name): binding
                              for name, binding in derivative_bindings().items()})
-        return bindings if list(bindings) == list(self.flow_state()) else None
+        return bindings if list(bindings) == list(self.get_state()) else None
 
     def flow_state_bindings(self):
         names = self.state_names
@@ -247,7 +245,7 @@ class Loop:
             if own is None:
                 return None
             bindings.update({join(prefix, name): binding for name, binding in own.items()})
-        return bindings if set(self.flow_state()) == set(bindings) else None
+        return bindings if set(self.get_state()) == set(bindings) else None
 
     def get_state(self) -> dict[str, Any]:
         names = self.state_names
@@ -303,14 +301,10 @@ class MeasurementFilterParams:
     bandwidth: Optional[float] = field(default=None, metadata={"exclusive_minimum": 0.0})  # Hz
 
 
-def _validate_filter(cfg: MeasurementFilterParams) -> None:
-    if cfg.enable and cfg.bandwidth is None:
-        raise ConfigError("enabled measurement filter needs a bandwidth")
-
-
 def _optional_filter(loop: Loop, name: str, cfg: MeasurementFilterParams, *, initial=0.0):
     """Build and register one configured first-order measurement filter."""
-    _validate_filter(cfg)
+    if cfg.enable and cfg.bandwidth is None:
+        raise ConfigError("enabled measurement filter needs a bandwidth")
     if not cfg.enable:
         return None
     pole = 2.0 * math.pi * cfg.bandwidth
@@ -919,7 +913,6 @@ class ActiveDamping(Loop):
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
         self.r_a = cfg.r_a_pu
-        self.alpha_d = cfg.alpha_d
         self.lpf = self.state_block("hpf_pu", Filter((cfg.alpha_d,), (1.0, cfg.alpha_d),
                                                      self.block_period, initial=0j))
 

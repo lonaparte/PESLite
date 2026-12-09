@@ -16,8 +16,7 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 import numpy as np
 from numpy.typing import NDArray
 
-from ..solver.model import Bag, ConfigError, _complex, _real
-from ..solver.energy import Port
+from ..solver.model import ConfigError, _complex, _real, record_type
 from .blocks import abc2complex, phases, smoothstep
 from .modulation import CONFIGURED, OutputStage
 
@@ -212,12 +211,10 @@ class _ContinuousControlState:
     """Dynamic attributes named ``<loop>.<state>`` for Model's packed ODE state."""
 
 
-class _ContinuousControlInput(Bag):
-    __slots__ = ("u_g", "i_c", "u_dc")
-
-
-class _ContinuousControlOutput(Bag):
-    __slots__ = ("q",)
+_ContinuousControlInput = record_type(
+    "_ContinuousControlInput", ("u_g", "i_c", "u_dc")
+)
+_ContinuousControlOutput = record_type("_ContinuousControlOutput", ("q",))
 
 
 class _GraphRuntime:
@@ -225,6 +222,17 @@ class _GraphRuntime:
 
     outputs_need_inputs = True
     observer = True
+
+    def __init__(self, cfg, graph, startup) -> None:
+        self.p = cfg
+        self.graph = graph
+        self.startup = startup
+        self.continuous = graph.continuous
+        self.periods = graph.periods
+        self.logging = True
+        self.last_log: dict[str, float] = {}
+        self.alarms: list[str] = []
+        graph.on_retune = self._loop_retuned
 
     @property
     def discrete_state_names(self) -> tuple[str, ...]:
@@ -277,7 +285,7 @@ class _GraphRuntime:
             if not type(node).supports_continuous():
                 raise ConfigError(f"ctrl.loops.{name}: loop type {node.type!r} "
                                   "has no continuous-time implementation")
-            for local, value in node.flow_state().items():
+            for local, value in node.get_state().items():
                 if isinstance(value, bool):
                     raise ConfigError(
                         f"ctrl.loops.{name}: boolean state {local!r} "
@@ -302,7 +310,7 @@ class _GraphRuntime:
         known = set(self.state_names)
         for name in self.graph.order:
             node = self.graph.nodes[name]
-            values = node.flow_state()
+            values = node.get_state()
             bindings = node.flow_state_bindings()
             if bindings is None or set(bindings) != set(values):
                 indirect.append((node, tuple(
@@ -328,7 +336,7 @@ class _GraphRuntime:
 
     def _store_continuous_nodes(self) -> None:
         for name in self.graph.order:
-            for local, value in self.graph.nodes[name].flow_state().items():
+            for local, value in self.graph.nodes[name].get_state().items():
                 setattr(self.state, f"{name}.{local}", value)
 
     def _loop_retuned(self, name=None) -> None:
@@ -383,6 +391,9 @@ class _GraphRuntime:
         """Enable per-interrupt log dictionaries when a run records or watches them."""
         self.logging = bool(enabled)
 
+    def summary(self) -> dict[str, Any]:
+        return {**self.graph.summary(), "alarms": list(self.alarms)}
+
 
 class VSCController(_GraphRuntime):
     """Configurable closed controller block with loops, start-up and output stage.
@@ -396,16 +407,12 @@ class VSCController(_GraphRuntime):
     iterated_inputs = ("meas.u_dc",)
 
     def __init__(self, cfg, graph, startup, pwm_method=None, *, limiter=CONFIGURED):
-        self.p = cfg
-        self.graph = graph
-        self.startup = startup
-        self.continuous = graph.continuous
+        super().__init__(cfg, graph, startup)
         profile = cfg.ctrl._profile
         interface = graph.interface
         self._carried_outputs = tuple(
             port for port in interface.auxiliary_outputs(graph.outputs) if port != "enable"
         )
-        self.periods = graph.periods
         self.v_base, self.i_base, self.w0 = cfg.base.v_phase_peak, cfg.base.i_phase_peak, cfg.base.w0
         self.v_dc_base = cfg.dc_base.v
         # Sampled VSC modulation is an ordinary terminal graph node. Ideal averaging instead
@@ -426,8 +433,6 @@ class VSCController(_GraphRuntime):
             self.u_cmd = 1.0 + 0j
             self.command_theta = self.theta
         self.v_dq = self.i_dq = 0j
-        self.last_log = {}
-        self.logging = True
         self._in_algebraic_solve = False
         self._algebraic_first = False
         # the loops the controller itself reads, by role
@@ -438,7 +443,6 @@ class VSCController(_GraphRuntime):
 
         self._duty_sources = (() if self.continuous else
                               tuple(graph.outputs[name] for name in ("d_a", "d_b", "d_c")))
-        graph.on_retune = self._loop_retuned
         self._frame_key = f"{graph.outputs['theta'].partition('.')[0]}.frame"
         # The DC-voltage loop is observed (ID_REF_LIMIT, summary) only through its limit observer.
         dc = first("dc_voltage")
@@ -479,7 +483,6 @@ class VSCController(_GraphRuntime):
                 if owner in graph.nodes:
                     self._command_output = owner, port
         self._flow_limits = {}
-        self.alarms: list[str] = []
         self._configure_limit(self._dc)
         if self._command_output is not None:
             self._configure_limit(self._command_output[0])
@@ -540,9 +543,6 @@ class VSCController(_GraphRuntime):
             self.stage = getattr(terminal, "stage", None)
             self._configure_limit(self._command_output[0])
         super()._loop_retuned(name)
-
-    def describe(self):
-        return self.graph.describe()
 
     def initial_sync(self):
         graph = self.graph
@@ -787,7 +787,8 @@ class VSCController(_GraphRuntime):
     def summary(self):
         """Return controller and modulation observations."""
         stage = self.stage
-        summary = ({
+        summary = super().summary()
+        summary.update({
             "modulation_saturation_fraction": None,
             "modulation_saturation_first_t": None,
         } if stage is None else {
@@ -802,8 +803,6 @@ class VSCController(_GraphRuntime):
             )
         if self._sync is not None:
             summary["law"] = self.p.ctrl.loops[self._sync].type
-        summary.update(self.graph.summary())
-        summary["alarms"] = list(self.alarms)
         return summary
 
 
@@ -819,8 +818,9 @@ class _ConverterMeasurement:
     power: float | None = None
 
 
-class _ConverterControlInput(Bag):
-    __slots__ = ("current", "voltage", "vin", "power")
+_ConverterControlInput = record_type(
+    "_ConverterControlInput", ("current", "voltage", "vin", "power")
+)
 
 
 class GraphController(_GraphRuntime):
@@ -831,24 +831,16 @@ class GraphController(_GraphRuntime):
     """
 
     def __init__(self, cfg, topology, graph, startup) -> None:
-        self.p = cfg
+        super().__init__(cfg, graph, startup)
         self.topology = topology
-        self.graph = graph
-        self.startup = startup
-        self.continuous = graph.continuous
         profile = cfg.ctrl._profile
         connections = graph.default_connections
         self.outputs_need_inputs = any(
             isinstance(source, str) and source.startswith("meas.")
             for source in (*self.graph.connections.values(), *self.graph.outputs.values())
         )
-        self.graph.on_retune = self._loop_retuned
-        self.periods = self.graph.periods
-        self.logging = True
-        self.last_log: dict[str, float] = {}
         self._input_values = topology.control_values
         self._needs_power = "meas.power" in self.graph.interface.inputs
-        self._bound_power = "power" in cfg.meas.sources
         # Follow overridden default wires when observing a commanded quantity. Observations
         # belong to port wiring and loop declarations, not to application or signal types.
         observed = {source: self.graph.connections[target]
@@ -921,10 +913,6 @@ class GraphController(_GraphRuntime):
         if self._needs_power:
             measurement.power = power
         return measurement
-
-    def bind_power_port(self, port: Port) -> None:
-        """Receive the power measured at the converter's external electrical port."""
-        self._bound_power = True
 
     def _flow_measurement(self) -> _ConverterMeasurement:
         power = self.input.power if self._needs_power else None
@@ -1029,9 +1017,3 @@ class GraphController(_GraphRuntime):
         return self.graph.overwritten_state_names(
             period, reads=((source, 1) for source in self.graph.outputs.values()),
         )
-
-    def summary(self) -> dict[str, Any]:
-        return {
-            **self.graph.summary(),
-            "alarms": [],
-        }
