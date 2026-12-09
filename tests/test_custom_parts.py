@@ -13,7 +13,7 @@ from peslite.assembly import Event, register_event_type
 from peslite.assembly.syntax import ConfigError, from_dict
 from peslite.components import Element, RLBranch
 from peslite.assembly.elements import ELEMENT_TYPES
-from peslite.control import ANGLE, FREQUENCY, V_AB, V_DQ, Loop, SyncLaw
+from peslite.control import ANGLE, FREQUENCY, V_AB, V_DQ, Integrator, Loop, SyncLaw
 from peslite.solver import SolverStep
 
 
@@ -85,18 +85,17 @@ class _LaggedPSC(SyncLaw):
         tau: float = field(metadata={"exclusive_minimum": 0.0})
 
     type = "test_lagged_psc"
-    state_names = {"theta": "theta", "p_f_pu": "p_f"}
 
     def __init__(self, cfg, unit, scenario):
         super().__init__(cfg, unit, scenario)
-        self.p_f = 0.0
+        self.p_f = self.state_block(
+            "p_f_pu", Integrator(self.block_period, sample_point="updated")
+        )
 
-    def _sample(self, period, p_pu, q_pu, v_mag_pu, v_dc_pu,
-                p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.p_f += period / self.cfg.tau * (p_pu - self.p_f)
-        self.omega = self.w0 + self.cfg.k_p_pu * (p_ref_pu - self.p_f)
-        self.theta += period * self.omega
-        self.v_mag = v_ref_pu
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
+            p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
+        filtered = self.p_f((p_pu - self.p_f.state) / self.cfg.tau)
+        return self.w0 + self.cfg.k_p_pu * (p_ref_pu - filtered), v_ref_pu
 
 
 @register_loop_type

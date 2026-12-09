@@ -159,6 +159,30 @@ def test_overlay_reuses_parameter_replacement_and_the_typed_control_graph():
     }
 
 
+def test_frozen_equation_loop_compiles_in_continuous_control_graph():
+    params = peslite.load(MODEL, **{
+        "simulation.t_end": 0.0005,
+        "simulation.energy_check": "off",
+        "simulation.progress.enable": 0,
+        "simulation.solver.linearisations": 0,
+        "units.vsc.bridge.model": "averaging",
+    })
+    plan = DebugPlan(
+        state_policy="freeze",
+        operations=(
+            DebugOperation("disconnect", source="vsc.SRFPLL.frame",
+                           target="vsc.CurrentLoop.frame"),
+            DebugOperation("connect", source="Test.out", target="vsc.CurrentLoop.frame"),
+        ),
+        sources={"Test": 0.0},
+    )
+    prepared = prepare_debug(params, plan, directory=MODEL.parent)
+    controller = peslite.Simulation(prepared.params).unit("vsc").ctrl
+
+    assert controller.continuous
+    assert controller.graph._frozen == {"SRFPLL"}
+
+
 def test_invalid_overlay_is_rejected_before_simulation():
     plan = DebugPlan(operations=(
         DebugOperation("connect", source="Test.out",

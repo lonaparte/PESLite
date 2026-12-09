@@ -235,10 +235,10 @@ def test_system_applies_retunes_and_control_loops_keep_their_state():
     line.state.i = 6 + 7j
     load.state.i = 7 + 8j
     old_pll = unit.ctrl.graph.nodes["SRFPLL"]
-    old_pll.theta, old_pll.pi.integral = 1.2, 0.3
+    old_pll.set_state({"theta": 1.2, "integral_pu": 0.3})
     old_dvc = unit.ctrl.graph.nodes["DCVoltageControl"]
     old_dvc.pi.integral, old_dvc.n_updates, old_dvc.n_limit_exceeded = 0.2, 5, 2
-    old_dvc.n_reverse, old_dvc.first_limit_t = 1, 4e-4
+    old_dvc.first_limit_t = 4e-4
     system.model.energy_balance(change.t, system.model.get_initial_values())  # compiles the audit
     system.apply(change)
     current = change.params
@@ -264,11 +264,13 @@ def test_system_applies_retunes_and_control_loops_keep_their_state():
     assert pll is not old_pll and pll.kp == 10.0
     # The retuned loop first takes over the old state, then performs this interrupt's update.
     assert pll.pi.integral == pytest.approx(0.3)
-    assert pll.theta == pytest.approx(1.2 + pll.T * (pll.w0 + pll.ki * 0.3))
+    assert pll.get_state()["theta"] == pytest.approx(
+        1.2 + pll.cfg.period * (pll.w0 + pll.ki * 0.3)
+    )
     dvc = unit.ctrl.graph.nodes["DCVoltageControl"]
     assert dvc is not old_dvc and dvc.cfg.kp == 0.4 and dvc.kp == -0.4
     assert dvc.pi.integral == 0.2
-    assert (dvc.n_updates, dvc.n_limit_exceeded, dvc.n_reverse, dvc.first_limit_t) == (6, 3, 2, 4e-4)
+    assert (dvc.n_updates, dvc.n_limit_exceeded, dvc.first_limit_t) == (6, 3, 4e-4)
     assert unit.ctrl.graph.references["p_ref_pu"] == 0.4
 
     specs = system.model.energy_specs

@@ -6658,7 +6658,7 @@ class _ControlGenerator:
                         derivatives[name] for name in node.flow_state()
                     )
                 else:
-                    values = tuple(clone.flow_path(*inputs))
+                    values = tuple(clone.flow_path(*clone._arguments(_TIME, input_map)))
             else:
                 outputs = clone.sample(_TIME, input_map)
                 if external_limit:

@@ -407,6 +407,31 @@ def test_carried_values_use_the_same_scalar_types_as_equations(initial, incremen
     assert not any('std::size_t' in line for line in members)
 
 
+def test_continuous_loop_lowering_uses_the_declared_input_order():
+    class Ordered(Loop):
+        inputs = {"left": DUTY_RATIO, "right": DUTY_RATIO}
+        outputs = {"duty": DUTY_RATIO}
+        flow_inputs = ("right", "left")
+
+        def flow_path(self, right, left):
+            return (10.0 * right + left,)
+
+    node = Ordered(
+        SimpleNamespace(period=1.0),
+        SimpleNamespace(bridge=SimpleNamespace(model="averaging")),
+        None,
+    )
+    generator = _control_generator(node)
+    generator.continuous = True
+    generator.ctrl.state = SimpleNamespace()
+    generator.model.state_index = {}
+    generator.input = lambda _loop, port: {"left": "2.0", "right": "3.0"}[port]
+
+    values, _carried, _internal_limit, _external_limit = generator._trace_loop("node", node)
+
+    assert values[0].code == "((((10.0) * (3.0))) + (2.0))"
+
+
 def test_native_adapter_checks_follow_python_method_lookup():
     class Implementation:
         def advance(self):

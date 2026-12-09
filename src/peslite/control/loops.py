@@ -19,7 +19,7 @@ from typing import Any, ClassVar, Literal, Mapping, Optional
 import numpy as np
 
 from ..solver.model import ConfigError, _complex, _real, assign, gather, join, scatter
-from .blocks import Filter, OutputLimit, PI, complex_power, peak_abs
+from .blocks import Filter, Integrator, OutputLimit, PI, complex_power, peak_abs
 from .modulation import OutputStage
 
 __all__ = ["SignalType", "I_AB", "V_AB", "I_DQ", "V_DQ", "I", "V",
@@ -104,7 +104,12 @@ class LoopExperiment:
 
 
 class Loop:
-    """Common runtime contract for one typed control loop."""
+    """Common runtime contract for one typed control loop.
+
+    An equation-based loop declares typed ports and registers its dynamic blocks with
+    :meth:`state_block`. The base supplies sampled execution, continuous outputs, named states and
+    state derivatives. Specialized loops may still provide their own sampled or continuous path.
+    """
 
     type: ClassVar[str]
     Params: ClassVar[type]
@@ -113,6 +118,7 @@ class Loop:
     role: ClassVar[Optional[str]] = None
     outputs_from_state: ClassVar[bool] = False
     flow_inputs: ClassVar[tuple[str, ...] | None] = None
+    time_input: ClassVar[bool] = False
     state_names: tuple[str, ...] | Mapping[str, str] = ()
     carried: ClassVar[tuple[str, ...]] = ()
     log_outputs: ClassVar[tuple[str, ...]] = ()
@@ -161,7 +167,12 @@ class Loop:
         raise NotImplementedError
 
     def initial_outputs(self) -> dict[str, Any]:
-        raise NotImplementedError
+        return {name: 0j if signal.complex_value else 0.0
+                for name, signal in self.outputs.items()}
+
+    def _arguments(self, t: float, inputs: Mapping[str, Any]) -> tuple[Any, ...]:
+        values = tuple(inputs[port] for port in self.flow_inputs)
+        return (t, *values) if self.time_input else values
 
     def sample(self, t: float, inputs: Mapping[str, Any]) -> dict[str, Any]:
         if type(self).sample_into is not Loop.sample_into:
@@ -170,7 +181,7 @@ class Loop:
             return outputs
         if self.flow_inputs is None:
             raise NotImplementedError
-        result = self.equation(*(inputs[port] for port in self.flow_inputs))
+        result = self.equation(*self._arguments(t, inputs))
         return dict(zip(self.outputs, result))
 
     def sample_into(self, t: float, inputs: Mapping[str, Any], outputs: dict[str, Any]) -> None:
@@ -181,7 +192,7 @@ class Loop:
             raise NotImplementedError(
                 f"loop type {self.type!r} has no continuous-time implementation"
             )
-        result = self.flow_path(*(inputs[port] for port in self.flow_inputs))
+        result = self.flow_path(*self._arguments(t, inputs))
         n = len(self.outputs)
         return dict(zip(self.outputs, result[:n])), dict(zip(self.flow_state(), result[n:]))
 
@@ -192,7 +203,7 @@ class Loop:
             outputs.update(fresh_outputs)
             derivatives.update(fresh_derivatives)
             return
-        result = self.flow_path(*(inputs[port] for port in self.flow_inputs))
+        result = self.flow_path(*self._arguments(t, inputs))
         n = len(self.outputs)
         for name, value in zip(self.outputs, result[:n]):
             outputs[name] = value
@@ -213,6 +224,19 @@ class Loop:
 
     def flow_state(self) -> dict[str, Any]:
         return self.get_state()
+
+    def flow_derivative_bindings(self):
+        """Return direct derivative bindings for an equation made only from state blocks."""
+        if type(self).flow_path is not Loop.flow_path or self.state_names:
+            return None
+        bindings = {}
+        for prefix, block in self._state_blocks.items():
+            derivative_bindings = getattr(block, "derivative_bindings", None)
+            if derivative_bindings is None:
+                return None
+            bindings.update({join(prefix, name): binding
+                             for name, binding in derivative_bindings().items()})
+        return bindings if list(bindings) == list(self.flow_state()) else None
 
     def flow_state_bindings(self):
         names = self.state_names
@@ -328,7 +352,6 @@ class SRFPLL(Loop):
     outputs_from_state = True
     inputs = {"v": V_AB}
     outputs = {"theta": ANGLE, "frame": ANGLE, "omega": FREQUENCY}
-    flow_inputs = ("v",)
     experiment = LoopExperiment((ExperimentChannel("phase", "v", "theta", "phase"),))
 
     def __init__(self, cfg, unit, startup):
@@ -343,40 +366,31 @@ class SRFPLL(Loop):
         else:
             alpha = 2.0 * math.pi * cfg.bandwidth
             self.kp, self.ki = 2.0 * alpha, alpha * alpha
-        self.w0, self.T = unit.base.w0, cfg.period
+        self.w0 = unit.base.w0
+        self.angle = self.state_block(
+            "theta", Integrator(self.block_period, sample_point="updated")
+        )
+        self.amplitude = (None if cfg.normalisation != "amplitude" else self.state_block(
+            "u_g_pu", Integrator(self.block_period, 1.0, sample_point="updated")
+        ))
         self.pi = self.state_block("integral_pu", PI(self.kp, self.ki, self.block_period))
-        self.theta, self.omega = 0.0, self.w0
-        self.u_g = 1.0 if cfg.normalisation == "amplitude" else None
-        self.state_names = {"theta": "theta",
-                            **({} if self.u_g is None else {"u_g_pu": "u_g"})}
 
     def initial_outputs(self):
-        return {"theta": self.theta, "frame": self.theta, "omega": self.omega}
+        theta = self.angle.state
+        return {"theta": theta, "frame": theta, "omega": self.w0}
 
-    def _frequency(self, voltage):
-        """Set ``omega`` from the error in the present frame; return the rotated voltage."""
-        v = voltage * _into(self.theta)
-        u_g = self.u_g                                     # None: rated normalisation
-        eps = v.imag if u_g is None else v.imag / u_g if u_g > 0.0 else 0.0
-        self.omega = self.pi(eps, 0.0, self.w0)
-        return v
+    def equation(self, voltage):
+        frame = self.angle.state
+        v = voltage * _into(frame)
+        if self.amplitude is None:
+            error = v.imag
+        else:
+            amplitude = self.amplitude.state
+            error = v.imag / amplitude if amplitude > 0.0 else 0.0
+            self.amplitude(self.kp * (v.real - amplitude))
+        omega = self.pi(error, 0.0, self.w0)
+        return self.angle(omega), frame, omega
 
-    def sample(self, t, inputs):
-        frame, u_g = self.theta, self.u_g
-        v = self._frequency(inputs["v"])
-        self.theta += self.T * self.omega
-        if u_g is not None:
-            self.u_g = u_g + self.T * self.kp * (v.real - u_g)
-        return {"theta": self.theta, "frame": frame, "omega": self.omega}
-
-    def flow_path(self, voltage):
-        """Positional form used by the construction-time compiled continuous graph."""
-        v = self._frequency(voltage)
-        d_integral = self.pi.derivative
-        if self.u_g is not None:
-            return (self.theta, self.theta, self.omega, self.omega, d_integral,
-                    self.kp * (v.real - self.u_g))
-        return self.theta, self.theta, self.omega, self.omega, d_integral
 
 class CurrentLoop(Loop):
     """dq PI current loop: ``u = u_ff + (r_pu + j*omega/w0*x_pu)*i + kp*e + ki*integral`` (+ ``extra``).
@@ -406,7 +420,6 @@ class CurrentLoop(Loop):
               "frame": ANGLE, "omega": FREQUENCY,
               "extra": V_DQ}
     outputs = {"u_dq": V_DQ, "extra": V_DQ}
-    flow_inputs = ("id_ref", "iq_ref", "v", "i", "frame", "omega", "extra")
     experiment = LoopExperiment((
         ExperimentChannel("d", "id_ref", "i", "d", "frame"),
         ExperimentChannel("q", "iq_ref", "i", "q", "frame"),
@@ -426,20 +439,13 @@ class CurrentLoop(Loop):
             PI(self.kp, self.ki, self.block_period,
                antiwindup=cfg.antiwindup, initial=0j),
         )
-        self.extra = 0j
-
-    def initial_outputs(self):
-        return {"u_dq": 0j, "extra": 0j}
 
     def equation(self, id_ref, iq_ref, voltage, current, frame, omega, extra):
-        """One law for both PI realizations; the flow path binds directly to this call."""
         rot = _into(frame)
-        self.extra = extra
         i, u_ff = current * rot, voltage * rot
         reference = i if not self.startup.active else id_ref + 1j * iq_ref
-        ff = self.feedforward_voltage(i, u_ff, omega, self.extra)
-        output = self.pi(reference, i, ff)
-        return output, self.extra
+        ff = self.feedforward_voltage(i, u_ff, omega, extra)
+        return self.pi(reference, i, ff), extra
 
     def feedforward_voltage(self, i: complex, u_ff: complex, omega: float,
                             extra: complex = 0j) -> complex:
@@ -512,9 +518,8 @@ class DCVoltageControl(_LimitedPI):
     role = "dc_voltage"
     inputs = {"reference": GENERIC_VOLTAGE, "voltage": GENERIC_VOLTAGE}
     outputs = {"current_reference": GENERIC_CURRENT}
-    flow_inputs = ("reference", "voltage")
     experiment = LoopExperiment((ExperimentChannel("voltage", "reference", "voltage"),))
-    carried = ("n_updates", "n_limit_exceeded", "n_reverse", "first_limit_t", "limit_exceeded")
+    carried = ("n_updates", "n_limit_exceeded", "first_limit_t", "limit_exceeded")
 
     @staticmethod
     def _pi_gains(cfg):
@@ -525,30 +530,22 @@ class DCVoltageControl(_LimitedPI):
         self.error = self.raw = 0.0
         self.limit_exceeded = False
         self.n_updates = self.n_limit_exceeded = 0
-        self.n_reverse = 0
         self.first_limit_t = math.inf
 
-    def initial_outputs(self):
-        return {"current_reference": 0.0}
-
-    def _requested(self, reference, voltage):
+    def equation(self, reference, voltage):
         self.error = reference - voltage
         if self.startup is not None and not self.startup.active:
-            self.pi.derivative = 0.0
-            return 0.0
-        ramp = 1.0 if self.startup is None else self.startup.value
-        return self.pi(reference, voltage, ramp * self.cfg.feedforward)
-
-    def equation(self, reference, voltage):
-        self.raw = self._requested(reference, voltage)
+            self.pi.hold()
+            self.raw = 0.0
+        else:
+            ramp = 1.0 if self.startup is None else self.startup.value
+            self.raw = self.pi(reference, voltage, ramp * self.cfg.feedforward)
         return (self.limit.sample(0.0, self.raw),)
 
     def sample(self, t, inputs):
         current, = self.equation(inputs["reference"], inputs["voltage"])
         self.n_updates += 1
         self.observe_limit(t, self.raw, current, count=True)
-        if self.raw < 0.0:
-            self.n_reverse += 1
         return {"current_reference": current}
 
     def observe_limit(self, t, intended, output, *, count):
@@ -576,13 +573,8 @@ class SyncLaw(Loop):
     """Base of the grid-forming synchronization laws: angle (rad), frequency (rad/s) and voltage
     magnitude reference (pu) from the power feedback, the setpoints and the measured voltage.
 
-    A law implements ``_flow(p, q, v_mag, v_dc, p_ref, q_ref, v_ref, i_dq)``, which sets ``omega``
-    and ``v_mag`` and returns the derivatives of its named states (``theta`` first); its sampled
-    form is one forward-Euler step of that law unless it overrides ``_sample(T, ...)``. The inputs
-    are in pu (the voltage magnitude on the ac base, ``v_dc`` on the dc base) and ``i_dq`` is the
-    current in the law's frame.
-    The active-power setpoint follows the controller's start-up ramp. Before it runs, a grid-forming
-    law follows the measured terminal voltage so that it starts in phase with the grid.
+    The base owns power measurement, the rotating frame, angle integration and pre-start alignment.
+    A concrete law registers its dynamic blocks and implements ``law(...) -> (omega, v_ref)``.
     """
 
     role = "sync"
@@ -591,22 +583,18 @@ class SyncLaw(Loop):
               "p_ref": POWER, "q_ref": POWER, "v_ref": V}
     outputs = {"theta": ANGLE, "frame": ANGLE, "omega": FREQUENCY, "v_ref": V,
                "p": POWER, "q": POWER}
-    state_names = ("theta",)
-    flow_inputs = ("v", "i", "u_dc", "p_ref", "q_ref", "v_ref")
     experiment = LoopExperiment((
         ExperimentChannel("active_power", "p_ref", "p", behavior="incremental"),
         ExperimentChannel("reactive_power", "q_ref", "q", behavior="incremental"),
     ))
 
-    @classmethod
-    def supports_continuous(cls) -> bool:
-        return cls._flow is not SyncLaw._flow
-
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
-        self.w0, self.T = unit.base.w0, cfg.period
-        self.theta, self.omega = 0.0, self.w0
-        self.v_mag = unit.ctrl.references.v_ref_pu
+        self.w0 = unit.base.w0
+        self.v_ref0 = unit.ctrl.references.v_ref_pu
+        self.angle = self.state_block(
+            "theta", Integrator(self.block_period, sample_point="updated")
+        )
         power_filter = getattr(cfg, "power_filter", None)
         self.lpf_p = (None if power_filter is None
                       else _optional_filter(self, "p_pu", power_filter))
@@ -616,6 +604,7 @@ class SyncLaw(Loop):
             self._measure_power = self._filtered_power
         else:
             self._measure_power = self._instantaneous_power
+        self._shared_blocks = frozenset(self._state_blocks.values())
 
     @staticmethod
     def _instantaneous_power(voltage, current):
@@ -627,82 +616,56 @@ class SyncLaw(Loop):
         return self.lpf_p(power.real), self.lpf_q(power.imag)
 
     def initial_outputs(self):
-        return {"theta": self.theta, "frame": self.theta, "omega": self.omega,
-                "v_ref": self.unit.ctrl.references.v_ref_pu, "p": 0.0, "q": 0.0}
+        theta = self.angle.state
+        return {"theta": theta, "frame": theta, "omega": self.w0,
+                "v_ref": self.v_ref0, "p": 0.0, "q": 0.0}
 
-    def sample(self, t, inputs):
-        if not self.startup.active:
-            out = self.track(inputs)
-            if out is not None:
-                return out
-            p, q = self._measure_power(inputs["v"], inputs["i"])
-            return {"theta": self.theta, "frame": self.theta, "omega": self.omega,
-                    "v_ref": self.v_mag, "p": p, "q": q}
-        p, q = self._measure_power(inputs["v"], inputs["i"])
-        frame = self.theta
-        rot = _into(frame)
-        v, i = inputs["v"] * rot, inputs["i"] * rot
-        p_ref = self.startup.value * inputs["p_ref"]
-        q_ref, v_ref = inputs["q_ref"], inputs["v_ref"]
-        self._sample(
-            self.T, p, q, abs(v), inputs["u_dc"],
-            p_ref, q_ref, v_ref, i,
-        )
-        return {"theta": self.theta, "frame": frame, "omega": self.omega,
-                "v_ref": self.v_mag, "p": p, "q": q}
-
-    def _sample(self, T, *inputs) -> None:
-        """Advance the named states by one forward-Euler step of :meth:`_flow`."""
-        names = self.state_names
-        attributes = names if isinstance(names, tuple) else names.values()
-        values = [getattr(self, name) for name in attributes]  # before _flow sets omega, v_mag
-        for name, value, derivative in zip(attributes, values, self._flow(*inputs)):
-            setattr(self, name, value + T * derivative)
-
-    def flow_path(self, voltage, current, u_dc, p_ref, q_ref, v_ref):
-        """Shared continuous evaluation for all synchronization laws."""
+    def equation(self, voltage, current, u_dc, p_ref, q_ref, v_ref):
         p, q = self._measure_power(voltage, current)
-        block_derivatives = self._block_state_derivatives()
-        frame = self.theta
-        rot = _into(frame)
-        v, i = voltage * rot, current * rot
         if not self.startup.active:
-            self.omega = self.w0
-            magnitude = abs(v)
-            if magnitude > 0.1:
-                self.v_mag = magnitude
-            derivatives = getattr(self, "_inactive_flow", None)
-            if derivatives is None:
-                derivatives = (self.w0,) + (0.0,) * (len(self.state_names) - 1)
-                self._inactive_flow = derivatives
-            return (self.theta, frame, self.omega, self.v_mag, p, q,
-                    *derivatives, *block_derivatives)
-        derivatives = self._flow(
-            p, q, abs(v), u_dc, self.startup.value * p_ref, q_ref, v_ref, i
+            return (self._align(voltage, v_ref, p, q) if self.block_period is not None
+                    else self._rotate(voltage, v_ref, p, q))
+        frame = self.angle.state
+        rotation = _into(frame)
+        omega, magnitude = self.law(
+            p, q, abs(voltage * rotation), u_dc, self.startup.value * p_ref,
+            q_ref, v_ref, current * rotation,
         )
-        return (self.theta, frame, self.omega, self.v_mag, p, q,
-                *derivatives, *block_derivatives)
+        return self.angle(omega), frame, omega, magnitude, p, q
 
-    def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu, p_ref_pu,
-              q_ref_pu, v_ref_pu, i_dq) -> tuple[Any, ...]:
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu, p_ref_pu,
+            q_ref_pu, v_ref_pu, i_dq) -> tuple[Any, Any]:
         raise NotImplementedError
 
+    def _align(self, voltage, v_ref, p, q):
+        theta, magnitude = self.angle.state, abs(voltage)
+        if magnitude <= 0.1:
+            return theta, theta, self.w0, v_ref, p, q
+        rotated = voltage * np.exp(-1j * theta)
+        theta += np.arctan2(rotated.imag, rotated.real)
+        self.follow(theta, magnitude, v_ref)
+        return theta, theta, self.w0, magnitude, p, q
+
+    def _rotate(self, voltage, v_ref, p, q):
+        """Advance the shared frame while holding the concrete law's own states."""
+        for block in self._state_blocks.values():
+            if block not in self._shared_blocks:
+                block.hold()
+        frame = self.angle.state
+        magnitude = abs(voltage * _into(frame))
+        return (self.angle(self.w0), frame, self.w0,
+                magnitude if magnitude > 0.1 else v_ref, p, q)
+
     def track(self, inputs):
-        """Hold the law on a usable measured voltage before start-up."""
+        """Align the law with a usable measured voltage before start-up."""
         voltage = inputs["v"]
         if abs(voltage) <= 0.1:
             return None
         p, q = self._measure_power(voltage, inputs["i"])
-        theta = self.theta
-        rotated = voltage * np.exp(-1j * theta)
-        delta = np.arctan2(rotated.imag, rotated.real)
-        theta += delta
-        self.follow(theta, abs(voltage), inputs["v_ref"])
-        return {"theta": theta, "frame": theta, "omega": self.omega,
-                "v_ref": self.v_mag, "p": p, "q": q}
+        return dict(zip(self.outputs, self._align(voltage, inputs["v_ref"], p, q)))
 
     def follow(self, theta: float, v_mag_pu: float, v_ref_pu: float) -> None:
-        self.theta, self.omega, self.v_mag = theta, self.w0, v_mag_pu
+        self.angle.value = theta
 
 
 class PSC(SyncLaw):
@@ -720,7 +683,6 @@ class PSC(SyncLaw):
     experiment = LoopExperiment((
         ExperimentChannel("active_power", "p_ref", "p", behavior="incremental"),
     ))
-    state_names = ("theta",)
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
@@ -729,17 +691,10 @@ class PSC(SyncLaw):
             "v_int_pu", PI(self.k_v, self.k_vi, self.block_period)
         )
 
-    def _sample(self, T, p_pu, q_pu, v_mag_pu, v_dc_pu,
-                p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.omega = self.w0 + self.k_p * (p_ref_pu - p_pu)
-        self.theta += T * self.omega
-        self.v_mag = self.voltage_pi(v_ref_pu, v_mag_pu, v_ref_pu)
-
-    def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu, p_ref_pu,
-              q_ref_pu, v_ref_pu, i_dq):
-        self.omega = self.w0 + self.k_p * (p_ref_pu - p_pu)
-        self.v_mag = self.voltage_pi(v_ref_pu, v_mag_pu, v_ref_pu)
-        return self.omega, self.voltage_pi.derivative
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
+            p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
+        return (self.w0 + self.k_p * (p_ref_pu - p_pu),
+                self.voltage_pi(v_ref_pu, v_mag_pu, v_ref_pu))
 
     def follow(self, theta, v_mag_pu, v_ref_pu):
         super().follow(theta, v_mag_pu, v_ref_pu)
@@ -763,17 +718,16 @@ class Droop(SyncLaw):
         super().__init__(cfg, unit, startup)
         self.m_p, self.n_q = cfg.m_p_pu, cfg.n_q_pu
 
-    def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu, p_ref_pu,
-              q_ref_pu, v_ref_pu, i_dq):
-        self.omega = self.w0 + self.m_p * (p_ref_pu - p_pu)
-        self.v_mag = v_ref_pu + self.n_q * (q_ref_pu - q_pu)
-        return (self.omega,)
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
+            p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
+        return (self.w0 + self.m_p * (p_ref_pu - p_pu),
+                v_ref_pu + self.n_q * (q_ref_pu - q_pu))
 
 
 class VSG(SyncLaw):
     """Virtual synchronous generator: ``2H dw/dt = p* - p - d_p (w - w0)/w0`` and a Q-V droop.
 
-    Named states: ``theta`` (rad), ``dw_pu`` and, if ``t_q > 0``, ``v_mag`` (pu).
+    Named states: ``theta`` (rad), ``dw_pu`` and, if ``t_q > 0``, ``v_mag_pu`` (pu).
     """
 
     class Params(SyncLawParams):
@@ -787,41 +741,37 @@ class VSG(SyncLaw):
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
         self.h, self.d_p, self.k_q, self.t_q = cfg.h, cfg.d_p_pu, cfg.k_q_pu, cfg.t_q
-        self.dw_pu = 0.0
-        self.state_names = {"theta": "theta", "dw_pu": "dw_pu",
-                            **({"v_mag_pu": "v_mag"} if self.t_q > 0.0 else {})}
+        self.dw = self.state_block(
+            "dw_pu", Integrator(self.block_period, sample_point="updated")
+        )
+        self.lag = (None if self.t_q <= 0.0 else self.state_block(
+            "v_mag_pu", Integrator(
+                self.block_period, self.v_ref0, sample_point="updated"
+            )
+        ))
 
-    def _sample(self, T, p_pu, q_pu, v_mag_pu, v_dc_pu,
-                p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.dw_pu += T / (2.0 * self.h) * (p_ref_pu - p_pu - self.d_p * self.dw_pu)
-        self.omega = self.w0 * (1.0 + self.dw_pu)
-        self.theta += T * self.omega
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
+            p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
+        dw = self.dw((p_ref_pu - p_pu - self.d_p * self.dw.state) / (2.0 * self.h))
         v_cmd = v_ref_pu + self.k_q * (q_ref_pu - q_pu)
-        if self.t_q > 0.0:
-            self.v_mag += T / self.t_q * (v_cmd - self.v_mag)
-        else:
-            self.v_mag = v_cmd
-
-    def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu, p_ref_pu,
-              q_ref_pu, v_ref_pu, i_dq):
-        d_dw = (p_ref_pu - p_pu - self.d_p * self.dw_pu) / (2.0 * self.h)
-        self.omega = self.w0 * (1.0 + self.dw_pu)
-        v_cmd = v_ref_pu + self.k_q * (q_ref_pu - q_pu)
-        if self.t_q > 0.0:
-            return self.omega, d_dw, (v_cmd - self.v_mag) / self.t_q
-        self.v_mag = v_cmd
-        return self.omega, d_dw
+        if self.lag is None:
+            return self.w0 * (1.0 + dw), v_cmd
+        return (self.w0 * (1.0 + dw),
+                self.lag((v_cmd - self.lag.state) / self.t_q))
 
     def follow(self, theta, v_mag_pu, v_ref_pu):
         super().follow(theta, v_mag_pu, v_ref_pu)
-        self.dw_pu = 0.0
+        self.dw.value = 0.0
+        if self.lag is not None:
+            self.lag.value = v_mag_pu
 
 
 class DVOC(SyncLaw):
     """Dispatchable virtual oscillator control, integrated in polar form.
 
     ``dv/dt = j w0 v + eta e^{j kappa} ((p* - j q*) v / V*^2 - i) + eta alpha (1 - |v|^2 / V*^2) v``
-    with oscillator voltage ``v`` and current ``i`` in pu. Named states: ``theta`` (rad), ``v_mag`` (pu).
+    with oscillator voltage ``v`` and current ``i`` in pu. Named states: ``theta`` (rad) and
+    ``v_mag_pu`` (pu).
     """
 
     class Params(SyncLawParams):
@@ -830,21 +780,28 @@ class DVOC(SyncLaw):
         kappa: float  # rotation of the current error, rad
 
     type = "dvoc"
-    state_names = {"theta": "theta", "v_mag_pu": "v_mag"}
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
         self.eta, self.alpha = cfg.eta_pu, cfg.alpha_pu
         self.rot = _complex(np.exp(1j * cfg.kappa))
+        self.magnitude = self.state_block(
+            "v_mag_pu", Integrator(
+                self.block_period, self.v_ref0, sample_point="updated"
+            )
+        )
 
-    def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu, p_ref_pu,
-              q_ref_pu, v_ref_pu, i_dq):
-        V = max(self.v_mag, 1e-12)
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
+            p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
+        V = max(self.magnitude.state, 1e-12)
         i_star = (p_ref_pu - 1j * q_ref_pu) * V / (v_ref_pu * v_ref_pu)
         w = (self.eta * self.rot * (i_star - i_dq)
              + self.eta * self.alpha * (1.0 - V * V / (v_ref_pu * v_ref_pu)) * V)
-        self.omega = self.w0 + w.imag / V
-        return self.omega, w.real
+        return self.w0 + w.imag / V, self.magnitude(w.real)
+
+    def follow(self, theta, v_mag_pu, v_ref_pu):
+        super().follow(theta, v_mag_pu, v_ref_pu)
+        self.magnitude.value = v_mag_pu
 
 
 class Matching(SyncLaw):
@@ -875,11 +832,9 @@ class Matching(SyncLaw):
             "reactive_power", "q_ref", "q", behavior="incremental",
         ),)) if self.k_q else None)
 
-    def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu, p_ref_pu,
-              q_ref_pu, v_ref_pu, i_dq):
-        self.omega = self.k_theta * v_dc_pu
-        self.v_mag = v_ref_pu + self.k_q * (q_ref_pu - q_pu)
-        return (self.omega,)
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
+            p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
+        return self.k_theta * v_dc_pu, v_ref_pu + self.k_q * (q_ref_pu - q_pu)
 
 
 # ------------------------------------------------------------------ voltage-reference shaping
@@ -900,21 +855,15 @@ class VirtualImpedance(Loop):
     inputs = {"v_ref": V, "i": I_AB, "frame": ANGLE, "omega": FREQUENCY,
               "extra": V_DQ}
     outputs = {"u_dq": V_DQ}
-    flow_inputs = ("v_ref", "i", "frame", "omega", "extra")
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
         self.r_pu, self.x_pu, self.w0 = cfg.r_v_pu, cfg.x_v_pu, unit.base.w0
 
-    def initial_outputs(self):
-        return {"u_dq": 0j}
-
     def equation(self, v_ref, current, frame, omega, extra):
         i = current * _into(frame)
         drop = (self.r_pu + 1j * omega / self.w0 * self.x_pu) * i
         return (v_ref - drop + extra,)
-
-    flow_path = equation
 
 
 class VirtualAdmittance(Loop):
@@ -930,44 +879,27 @@ class VirtualAdmittance(Loop):
     role = "admittance"
     inputs = {"v_ref": V, "v": V_AB, "frame": ANGLE, "omega": FREQUENCY}
     outputs = {"id_ref": I, "iq_ref": I}
-    flow_inputs = ("v_ref", "v", "frame", "omega")
-    state_names = {"i_ref_pu": "i_ref"}
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
-        self.r_pu, self.x_pu, self.w0, self.T = cfg.r_v_pu, cfg.x_v_pu, unit.base.w0, cfg.period
-        self.i_limit = cfg.current_limit.limit_pu if cfg.current_limit.enable else math.inf
-        self.i_ref = 0j
-
-    def initial_outputs(self):
-        return {"id_ref": 0.0, "iq_ref": 0.0}
-
-    def sample(self, t, inputs):
-        v_ref_dq, v_dq, omega = inputs["v_ref"], inputs["v"] * _into(inputs["frame"]), inputs["omega"]
-        i_ref = self.i_ref + self.T * self.w0 / self.x_pu * (
-            v_ref_dq - v_dq - (self.r_pu + 1j * omega / self.w0 * self.x_pu) * self.i_ref)
-        mag = abs(i_ref)
-        if mag > self.i_limit:
-            i_ref *= self.i_limit / mag
-        self.i_ref = i_ref
-        return {"id_ref": i_ref.real, "iq_ref": i_ref.imag}
-
-    def flow_path(self, v_ref, voltage, frame, omega):
-        """Positional form used by the construction-time compiled continuous graph."""
-        v_ref_dq = v_ref
-        v_dq = voltage * _into(frame)
-        i_ref = self.i_ref
-        mag = abs(i_ref)
-        i_out = i_ref if mag <= self.i_limit else i_ref * (self.i_limit / mag)
-        derivative = self.w0 / self.x_pu * (
-            v_ref_dq - v_dq
-            - (self.r_pu + 1j * omega / self.w0 * self.x_pu) * i_out
+        self.r_pu, self.x_pu, self.w0 = cfg.r_v_pu, cfg.x_v_pu, unit.base.w0
+        limit = cfg.current_limit.limit_pu if cfg.current_limit.enable else None
+        if cfg.current_limit.enable and limit is None:
+            raise ConfigError("an enabled current limit needs limit_pu")
+        self.current = self.state_block(
+            "i_ref_pu",
+            Integrator(self.block_period, 0j, sample_point="updated", limit=limit),
         )
-        if mag >= self.i_limit:
-            radial = (derivative * i_out.conjugate()).real
-            if radial > 0.0:
-                derivative -= radial / (self.i_limit * self.i_limit) * i_out
-        return i_out.real, i_out.imag, derivative
+
+    def equation(self, v_ref, voltage, frame, omega):
+        current = self.current.state
+        derivative = self.w0 / self.x_pu * (
+            v_ref - voltage * _into(frame)
+            - (self.r_pu + 1j * omega / self.w0 * self.x_pu) * current
+        )
+        current = self.current(derivative)
+        return current.real, current.imag
+
 
 class ActiveDamping(Loop):
     """Damping voltage ``-r_a`` times the current high-pass filtered at ``alpha_d`` (rad/s).
@@ -983,7 +915,6 @@ class ActiveDamping(Loop):
     role = "damping"
     inputs = {"i": I_AB, "frame": ANGLE}
     outputs = {"extra": V_DQ}
-    flow_inputs = ("i", "frame")
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
@@ -991,9 +922,6 @@ class ActiveDamping(Loop):
         self.alpha_d = cfg.alpha_d
         self.lpf = self.state_block("hpf_pu", Filter((cfg.alpha_d,), (1.0, cfg.alpha_d),
                                                      self.block_period, initial=0j))
-
-    def initial_outputs(self):
-        return {"extra": 0j}
 
     def equation(self, current, frame):
         current = current * _into(frame)
@@ -1014,7 +942,6 @@ class InductorCurrentControl(_LimitedPI):
     inputs = {"reference": SI_CURRENT, "current": SI_CURRENT,
               "feedforward": DUTY_RATIO}
     outputs = {"duty": DUTY_RATIO, "requested_duty": DUTY_RATIO}
-    flow_inputs = ("reference", "current", "feedforward")
     experiment = LoopExperiment((ExperimentChannel("current", "reference", "current"),))
 
     def equation(self, reference, current, feedforward):
@@ -1095,7 +1022,6 @@ def _feedback_loop(name: str, measured: str, command: str, summary: str) -> type
         "inputs": {"reference": measured_type, measured: measured_type,
                    "feedforward": command_type},
         "outputs": {command: command_type, measured: measured_type},
-        "flow_inputs": ("reference", measured, "feedforward"),
         "log_outputs": (measured,),
         "experiment": LoopExperiment((ExperimentChannel(measured, "reference", measured),)),
     })
@@ -1206,23 +1132,18 @@ class ResonantModulation(_PeriodicModulation):
     """
 
     type = "resonant_modulation"
+    time_input = True
     inputs = {"modulation": MODULATION, "frequency": HERTZ, "phase": ANGLE}
     outputs = {"duty": DUTY_RATIO}
 
     def initial_outputs(self):
         return {"duty": 0.5}
 
-    def _duty(self, t, inputs):
-        q = self.startup.value * inputs["modulation"] * np.sin(
-            2.0 * math.pi * inputs["frequency"] * t + inputs["phase"]
+    def equation(self, t, modulation, frequency, phase):
+        value = self.startup.value * modulation * np.sin(
+            2.0 * math.pi * frequency * t + phase
         )
-        return 0.5 * (1.0 + q)
-
-    def sample(self, t, inputs):
-        return {"duty": self._duty(t, inputs)}
-
-    def flow(self, t, inputs):
-        return {"duty": self._duty(t, inputs)}, {}
+        return (0.5 * (1.0 + value),)
 
 
 class PhaseShiftModulation(_PeriodicModulation):
@@ -1240,7 +1161,6 @@ class PhaseShiftModulation(_PeriodicModulation):
     type = "phase_shift_modulation"
     inputs = {"width": MODULATION, "phase": ANGLE, "frequency": HERTZ, "mode": MODE}
     outputs = {"width": MODULATION, "phase": ANGLE, "frequency": HERTZ, "mode": MODE}
-    flow_inputs = ("width", "phase", "frequency", "mode")
 
     def initial_outputs(self):
         references = self.unit.ctrl.references
@@ -1258,7 +1178,6 @@ class DutyModulation(_ModulationLoop):
     type = "duty_modulation"
     inputs = {"duty": DUTY_RATIO}
     outputs = {"duty": DUTY_RATIO}
-    flow_inputs = ("duty",)
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)

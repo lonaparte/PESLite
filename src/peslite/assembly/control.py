@@ -51,11 +51,21 @@ _LOOP_ROLES = (
 )
 
 
-def _evaluate_equation_sample(loop: Loop, _t: float, inputs: Mapping[str, Any],
-                              outputs: dict[str, Any]) -> None:
-    result = loop.equation(*(inputs[port] for port in loop.flow_inputs))
-    for name, value in zip(loop.outputs, result):
-        outputs[name] = value
+def _equation_sample_evaluator(cls: type[Loop]):
+    """Compile one direct sampled call from a loop's declared port order."""
+    arguments = (["t"] if cls.time_input else []) + [
+        f"inputs[{port!r}]" for port in cls.flow_inputs
+    ]
+    body = [f"result = loop.equation({', '.join(arguments)})"]
+    body.extend(
+        f"outputs[{name!r}] = result[{index}]"
+        for index, name in enumerate(cls.outputs)
+    )
+    environment = {}
+    _compile_straight_line(environment, f"<{cls.type} sampled loop>", (
+        ("evaluate(loop, t, inputs, outputs)", body),
+    ))
+    return environment["evaluate"]
 
 
 def _evaluate_mapping_sample(loop: Loop, t: float, inputs: Mapping[str, Any],
@@ -91,12 +101,14 @@ def register_loop_type(cls: type[Loop]) -> type[Loop]:
         raise TypeError(f"loop type {name!r}: Params.type must default to {name!r}")
     if cls.role is not None and cls.role not in _LOOP_ROLES:
         raise ValueError(f"loop type {name!r}: role {cls.role!r} is not one of {_LOOP_ROLES}")
+    if cls.flow_inputs is None and cls.equation is not Loop.equation:
+        cls.flow_inputs = tuple(cls.inputs)
     if cls.sample_into is not Loop.sample_into:
         cls.sample_evaluator = cls.sample_into
-    elif cls.sample is not Loop.sample:
+    elif cls.sample is not Loop.sample or cls.flow_inputs is None:
         cls.sample_evaluator = _evaluate_mapping_sample
     else:
-        cls.sample_evaluator = _evaluate_equation_sample
+        cls.sample_evaluator = _equation_sample_evaluator(cls)
     LOOP_TYPES[name] = cls
     return cls
 
@@ -755,9 +767,12 @@ class ControlGraph:
             suffix = str(index)
             index += 1
             node = self.nodes[name]
-            path_ports = node.flow_inputs
+            path_ports = None if name in self._frozen else node.flow_inputs
+            derivative_bindings = (node.flow_derivative_bindings()
+                                   if path_ports is not None else None)
             environment[f"_evaluate{suffix}"] = (
-                node.flow_path if path_ports is not None else evaluate
+                evaluate if path_ports is None
+                else node.flow_path if derivative_bindings is None else node.equation
             )
             environment[f"_inputs{suffix}"] = inputs
             environment[f"_outputs{suffix}"] = outputs
@@ -784,15 +799,21 @@ class ControlGraph:
                 )
             else:
                 result = f"_result{suffix}"
-                body.append(
-                    f"{result} = _evaluate{suffix}("
-                    + ", ".join(sources[port] for port in path_ports) + ")"
-                )
+                arguments = (("t",) if node.time_input else ()) + tuple(
+                    sources[port] for port in path_ports)
+                body.append(f"{result} = _evaluate{suffix}(" + ", ".join(arguments) + ")")
                 output_values = {port: f"{result}[{position}]"
                                  for position, (port, _key, _complex_value) in enumerate(out_specs)}
                 offset = len(out_specs)
                 flow_values = {local: f"{result}[{position}]"
                                for position, (local, _key) in enumerate(flow_specs, start=offset)}
+                if derivative_bindings is not None:
+                    for position, (local, _key) in enumerate(flow_specs):
+                        owner, attribute, item = derivative_bindings[local]
+                        block = f"_block{suffix}_{position}"
+                        environment[block] = owner
+                        flow_values[local] = (f"{block}.{attribute}" if item is None
+                                              else f"{block}.{attribute}[{item}]")
                 for port, key, _complex_value in out_specs:
                     body.append(f"_values[{key!r}] = {output_values[port]}")
                 for local, key in flow_specs:

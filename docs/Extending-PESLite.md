@@ -19,96 +19,50 @@ registration mechanism.
 
 ## Custom control loops
 
-Register a control-loop class with `register_loop_type`:
+Define a control method by subclassing `Loop` and registering the class:
 
 ```python
-from dataclasses import field
-from typing import Optional
-
 from peslite import register_loop_type
-from peslite.control import SyncLaw
+from peslite.control import Loop, PI, SignalType
 
 @register_loop_type
-class LaggedSync(SyncLaw):
+class VoltagePI(Loop):
     class Params:
-        period: Optional[float] = field(default=None, metadata={"structural": True})
-        k_p_pu: float
-        tau: float
+        kp: float = 1.0
+        ki: float = 10.0
 
-    type = "lagged_sync"
-    state_names = {"theta": "theta", "p_f_pu": "p_f"}
+    type = "voltage_pi"
+    inputs = {
+        "reference": SignalType("voltage"),
+        "voltage": SignalType("voltage"),
+    }
+    outputs = {"current": SignalType("current")}
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
-        self.p_f = 0.0
+        self.pi = self.state_block(
+            "integral", PI(cfg.kp, cfg.ki, self.block_period)
+        )
 
-    def _sample(self, period, p_pu, q_pu, v_mag_pu, v_dc_pu,
-                p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.p_f += period / self.cfg.tau * (p_pu - self.p_f)
-        self.omega = self.w0 + self.cfg.k_p_pu * (p_ref_pu - self.p_f)
-        self.theta += period * self.omega
-        self.v_mag = v_ref_pu
-
-    def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
-              p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.omega = self.w0 + self.cfg.k_p_pu * (p_ref_pu - self.p_f)
-        self.v_mag = v_ref_pu
-        return self.omega, (p_pu - self.p_f) / self.cfg.tau
+    def equation(self, reference, voltage):
+        return (self.pi(reference, voltage),)
 ```
 
-The nested `Params` declaration defines the file schema and defaults; registration makes it frozen
-and keyword-only and supplies the loop `type`. The type and `period` are structural; `set` events
-may write other fields except those declared with field metadata
-`{"runtime": False}`. Use that metadata for additional fields that add or remove states, as the
-built-in loops do for `SRFPLL.normalisation` and the power-filter `enable`. A project module stored
-under `PESaddons/control/` is registered when its simulation file is loaded; the class name is then
-available directly under `units.<u>.ctrl.loops` exactly like a built-in loop:
+`Params` defines the configuration fields, `inputs` and `outputs` define the typed connections, and
+`equation()` returns the outputs in declaration order. Register stateful control blocks with
+`state_block()`; a stateless method needs only `equation()`. PESLite supplies the optional control
+period and selects the sampled or continuous block implementation for the assembled converter.
+
+Place the module under `PESaddons/control/` beside the simulation file. The registered class name
+is then available under `units.<u>.ctrl.loops`:
 
 ```yaml
 loops:
-  LaggedSync: {k_p_pu: 6.2832, tau: 0.02}
+  VoltagePI: {kp: 1.0, ki: 10.0}
 ```
 
 Repeated uses of one class follow the loop naming rules in
 [Bridge and PWM](Bridge-and-PWM.md#controller-and-loop-periods).
-
-A specialized loop may expose separate sampled and continuous-flow laws. When its dynamics can be
-built from the standard blocks, define one `equation()` instead: the graph supplies its inputs,
-collects the registered states and derivatives, and selects sampled or continuous block
-implementations during construction. Typed ports still validate all connections before running.
-
-The essential pattern is:
-
-```python
-from peslite.control import Filter, Integrator, PI
-
-def __init__(self, cfg, unit, startup):
-    super().__init__(cfg, unit, startup)
-    self.angle = self.state_block(
-        "theta", Integrator(self.block_period, initial=0.0)
-    )
-    self.regulator = self.state_block(
-        "integral_pu", PI(kp, ki, self.block_period)
-    )
-    self.feedback = self.state_block(
-        "feedback_pu",
-        Filter(num=(1.0,), den=(tau, 1.0), period=self.block_period),
-    )
-
-def equation(self, signal, omega, reference, feedforward):
-    measured = self.feedback(signal)
-    command = self.regulator(reference, measured, feedforward)
-    theta = self.angle(omega)
-    return command, theta
-```
-
-`Loop.block_period` is the configured loop period for sampled bridge models and `None` for ideal
-averaging. Construction therefore selects a sampled or continuous implementation once; the call
-itself has no mode branch. `Filter` follows the Transfer Fcn coefficient convention: numerator and
-denominator coefficients are in descending powers of `s`, and the transfer function must be
-proper. Its sampled implementation, and the sampled integral branch of `Integrator` and `PI`, use
-the trapezoidal (Tustin) method. The built-in `SRFPLL` uses the same block and state interfaces,
-including optional amplitude normalisation and bandwidth-based tuning.
 
 ## Custom circuit elements
 
