@@ -39,6 +39,13 @@ def _write(payload: dict, path: str | Path) -> Path:
     return path
 
 
+class _JSONResult:
+    """Shared JSON serialization for analysis results exposing ``to_dict``."""
+
+    def write_json(self, path: str | Path) -> Path:
+        return _write(self.to_dict(), path)
+
+
 def _fit(t: np.ndarray, y: np.ndarray, f: float, harmonics: int, origin: float):
     angle = math.tau * f * (t - origin)
     terms = [np.ones(len(t))]
@@ -59,7 +66,7 @@ def _fit(t: np.ndarray, y: np.ndarray, f: float, harmonics: int, origin: float):
 
 
 @dataclass(frozen=True)
-class FrequencyMeasurement:
+class FrequencyMeasurement(_JSONResult):
     """Fundamental gain, quality evidence and explicit measurement validity."""
 
     frequency_hz: float
@@ -98,9 +105,6 @@ class FrequencyMeasurement:
             "valid": self.valid, "flags": list(self.flags),
             "conditions": dict(self.conditions),
         }
-
-    def write_json(self, path: str | Path) -> Path:
-        return _write(self.to_dict(), path)
 
 
 def frequency_response(time: Iterable[float], excitation: Iterable[float],
@@ -199,7 +203,7 @@ def frequency_response(time: Iterable[float], excitation: Iterable[float],
 
 
 @dataclass(frozen=True)
-class FrequencyResponseResult:
+class FrequencyResponseResult(_JSONResult):
     """A frequency-ordered series of independently validated complex gains."""
 
     frequencies_hz: np.ndarray
@@ -222,9 +226,6 @@ class FrequencyResponseResult:
                          for valid, flags, conditions in zip(self.valid, self.flags,
                                                             self.conditions)],
         }
-
-    def write_json(self, path: str | Path) -> Path:
-        return _write(self.to_dict(), path)
 
 
 def frequency_sweep(measurements: Iterable[FrequencyMeasurement]) -> FrequencyResponseResult:
@@ -249,7 +250,7 @@ def frequency_sweep(measurements: Iterable[FrequencyMeasurement]) -> FrequencyRe
 
 
 @dataclass(frozen=True)
-class MatrixResponseResult:
+class MatrixResponseResult(_JSONResult):
     """Complex transfer matrices ordered by frequency, output and input."""
 
     frequencies_hz: np.ndarray
@@ -279,9 +280,6 @@ class MatrixResponseResult:
                          for good, reasons, conditions in zip(self.valid, self.flags,
                                                               self.conditions)],
         }
-
-    def write_json(self, path: str | Path) -> Path:
-        return _write(self.to_dict(), path)
 
 
 def impedance_matrix(frequencies: Iterable[float], current_phasors: np.ndarray,
@@ -778,7 +776,7 @@ def _crossings(logf, samples, level, accepted):
 
 
 @dataclass(frozen=True)
-class LoopGainResult:
+class LoopGainResult(_JSONResult):
     """Measured complex return ratios and interpolated classical stability margins."""
 
     frequencies_hz: np.ndarray
@@ -808,9 +806,6 @@ class LoopGainResult:
             },
             "diagnostics": list(self.diagnostics),
         }
-
-    def write_json(self, path: str | Path) -> Path:
-        return _write(self.to_dict(), path)
 
 
 def loop_gain_sweep(measurements: Mapping[float, FrequencyMeasurement]) -> LoopGainResult:

@@ -34,6 +34,18 @@ __all__ = [
 SIDES = ("primary", "secondary")
 
 
+def _winding_energy_rate(
+    _t: float,
+    _flux_linkage: np.ndarray,
+    currents: np.ndarray,
+    _state: Mapping[str, float],
+    flux_rate: np.ndarray,
+    _state_rate: Mapping[str, float],
+) -> float:
+    """Return electrical power entering a conservative magnetic winding law."""
+    return float(currents @ flux_rate)
+
+
 def two_winding_modes(primary: Any, secondary: Any, mutual: Any):
     """Diagonalize two windings while retaining symbolic scalar arithmetic."""
     nominal = tuple(getattr(value, "_peslite_numeric_value", value)
@@ -120,16 +132,7 @@ class LinearEnergyLaw:
         return float(0.5 * np.asarray(flux_linkage, dtype=float)
                      @ self.currents(t, flux_linkage, state))
 
-    @staticmethod
-    def stored_energy_rate(
-        _t: float,
-        _flux_linkage: np.ndarray,
-        currents: np.ndarray,
-        _state: Mapping[str, float],
-        flux_rate: np.ndarray,
-        _state_rate: Mapping[str, float],
-    ) -> float:
-        return float(currents @ flux_rate)
+    stored_energy_rate = staticmethod(_winding_energy_rate)
 
 def _validate_winding_names(winding_names: Any) -> tuple[str, ...]:
     names = tuple(winding_names)

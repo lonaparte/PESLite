@@ -11,8 +11,8 @@ from typing import Any, ClassVar, Mapping, Protocol, Sequence
 import numpy as np
 
 from ...assembly.elements import Element
-from ...solver import Bag, ConfigError
-from .thermal import _finite, _record
+from ...solver import Bag, ConfigError, record_type
+from .thermal import _finite
 
 __all__ = ["ThermalLaw", "ThermalPort", "ThermalPortModel", "load_thermalport"]
 
@@ -102,10 +102,10 @@ class ThermalPortModel:
             raise ValueError("thermal-law initial states must be named and finite")
         self.law = law
         self.state_names = tuple(initial)
-        self.state = _record("_ThermalPortState", self.state_names)(
+        self.state = record_type("_ThermalPortState", self.state_names)(
             **{name: float(value) for name, value in initial.items()}
         )
-        self.input = _record("_ThermalPortInput", self.heat_fields)(
+        self.input = record_type("_ThermalPortInput", self.heat_fields)(
             **dict.fromkeys(self.heat_fields, 0.0)
         )
         output_names = (
@@ -115,7 +115,7 @@ class ThermalPortModel:
             *self.signal_names,
         )
         self.output_names = output_names
-        self.output = _record("_ThermalPortOutput", output_names)()
+        self.output = record_type("_ThermalPortOutput", output_names)()
         self.set_outputs(0.0)
 
     def _state_vector(self) -> np.ndarray:

@@ -47,11 +47,6 @@ def _finite(value: float, label: str) -> float:
     return number
 
 
-def _record(prefix: str, names: tuple[str, ...]) -> type[Bag]:
-    """Return one cached state/input/output record type for a field layout."""
-    return record_type(prefix, names)
-
-
 @dataclass(frozen=True)
 class ThermalLink:
     """Thermal R in K/W between two named nodes, or a node and ambient (other=None)."""
@@ -265,13 +260,13 @@ class SharedThermalModel:
         initial = network.ambient_K if initial_K is None else _finite(initial_K, "initial_K")
         if initial <= 0:
             raise ValueError("initial_K must be positive")
-        self.state = _record("_SharedThermalState", self.state_names)(
+        self.state = record_type("_SharedThermalState", self.state_names)(
             **dict.fromkeys(self.state_names, initial)
         )
-        self.input = _record("_SharedThermalInput", self.input_names)(
+        self.input = record_type("_SharedThermalInput", self.input_names)(
             **dict.fromkeys(self.input_names, 0.0)
         )
-        self.output = _record("_SharedThermalOutput", self.output_names)()
+        self.output = record_type("_SharedThermalOutput", self.output_names)()
         self.set_outputs(0.0)
 
     def _temperatures(self) -> np.ndarray:
@@ -762,7 +757,7 @@ class ElectroThermalModel:
                      else _positive(initial_temperature_K, "initial_temperature_K"))
         values = ([reference - network.ambient_K] * len(self._temperature_names)
                   if self._foster else [reference] * len(self._temperature_names))
-        self.state = _record("_ThermalState", self.state_names)(
+        self.state = record_type("_ThermalState", self.state_names)(
             **dict(zip(self._temperature_names, values))
         )
         self.last_transition_id = -1

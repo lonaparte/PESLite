@@ -1383,6 +1383,9 @@ class _PredictiveLoopGenerator:
 
     shared_code = _NATIVE_KERNEL
 
+    def __init__(self, prediction: Callable[..., list[str]]) -> None:
+        self._prediction = prediction
+
     def members(self, generator: Any, loop_name: str, node: Any) -> list[str]:
         lines = []
         for local, value in node.get_state().items():
@@ -1397,10 +1400,6 @@ class _PredictiveLoopGenerator:
     @staticmethod
     def reset(_generator: Any, _loop_name: str, _node: Any) -> list[str]:
         return []
-
-    def _prediction(self, generator: Any, loop_name: str, node: Any,
-                    names: Mapping[str, str]) -> list[str]:
-        raise NotImplementedError
 
     @staticmethod
     def _bound(value: Any, lower: bool) -> Any:
@@ -1442,7 +1441,8 @@ class _PredictiveLoopGenerator:
         ]
         return lines, names
 
-    def _dc_prediction(self, generator: Any, loop_name: str, node: Any,
+    @staticmethod
+    def _dc_prediction(generator: Any, loop_name: str, node: Any,
                        names: Mapping[str, str]) -> list[str]:
         current = generator.input(loop_name, "current")
         voltage = generator.input(loop_name, "voltage")
@@ -1471,7 +1471,8 @@ class _PredictiveLoopGenerator:
             )],
         ]
 
-    def _three_phase_prediction(self, generator: Any, loop_name: str, node: Any,
+    @staticmethod
+    def _three_phase_prediction(generator: Any, loop_name: str, node: Any,
                                 names: Mapping[str, str]) -> list[str]:
         prefix = names["prefix"]
         plant = node.plant
@@ -1635,24 +1636,10 @@ class _PredictiveLoopGenerator:
         return lines
 
 
-class _DCPredictiveLoopGenerator(_PredictiveLoopGenerator):
-    """Lower the scalar converter prediction owned by PredictiveCurrentControl."""
-
-    def _prediction(self, generator: Any, loop_name: str, node: Any,
-                    names: Mapping[str, str]) -> list[str]:
-        return self._dc_prediction(generator, loop_name, node, names)
-
-
-class _ThreePhasePredictiveLoopGenerator(_PredictiveLoopGenerator):
-    """Lower the vector prediction owned by ThreePhasePredictiveCurrentControl."""
-
-    def _prediction(self, generator: Any, loop_name: str, node: Any,
-                    names: Mapping[str, str]) -> list[str]:
-        return self._three_phase_prediction(generator, loop_name, node, names)
-
-
-_DC_NATIVE_GENERATOR = _DCPredictiveLoopGenerator()
-_THREE_PHASE_NATIVE_GENERATOR = _ThreePhasePredictiveLoopGenerator()
+_DC_NATIVE_GENERATOR = _PredictiveLoopGenerator(_PredictiveLoopGenerator._dc_prediction)
+_THREE_PHASE_NATIVE_GENERATOR = _PredictiveLoopGenerator(
+    _PredictiveLoopGenerator._three_phase_prediction
+)
 
 
 def _numerical_configuration(value):
@@ -1919,6 +1906,7 @@ _PREDICTIVE_STRATEGIES = {
 class _PredictiveCurrentControl(Loop):
     """Shared prediction, optimization, fallback and named-state implementation."""
 
+    Params = _PredictiveCurrentParams
     n_current: ClassVar[int]
     n_input: ClassVar[int]
     outputs_from_state = True
@@ -2172,9 +2160,6 @@ class _PredictiveCurrentControl(Loop):
 class PredictiveCurrentControl(_PredictiveCurrentControl):
     """Scalar inductor-current MPC which directly supplies a converter duty ratio."""
 
-    class Params(_PredictiveCurrentParams):
-        pass
-
     type = "predictive_current_control"
     role = "current"
     native_generator = _DC_NATIVE_GENERATOR
@@ -2226,9 +2211,6 @@ class PredictiveCurrentControl(_PredictiveCurrentControl):
 @register_loop_type
 class ThreePhasePredictiveCurrentControl(_PredictiveCurrentControl):
     """Three-phase current MPC which directly supplies all bridge duty ratios."""
-
-    class Params(_PredictiveCurrentParams):
-        pass
 
     type = "three_phase_predictive_current_control"
     role = "modulation"
