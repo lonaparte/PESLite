@@ -14,14 +14,14 @@ import numpy as np
 from .magcomponent import (
     MagComponent,
     MagneticDescription,
-    MagneticParams,
     _MagneticElement,
     _magnetic_description,
+    _validate_magnetic_config,
     _validate_winding_names,
 )
 from .magcomponent import inductance_modes
-from ...components.network import register_component_type
 from ...solver import Bag, ConfigError, OutputMethod, Port, directional_derivative
+from ...solver import record_type
 
 __all__ = [
     "MAGPORT_FORMAT",
@@ -520,7 +520,7 @@ class MagPortModel(MagComponent):
         if self.internal_state_names and not callable(getattr(law, "derivatives", None)):
             raise TypeError("a stateful magnetic law must define derivatives")
         self.state_names = (*flux_names, *self.internal_state_names)
-        state_type = type("_MagPortState", (Bag,), {"__slots__": self.state_names})
+        state_type = record_type("_MagPortState", self.state_names)
         self.state = state_type(**{
             **dict.fromkeys(flux_names, 0.0),
             **{name: float(value) for name, value in initial.items()},
@@ -557,8 +557,8 @@ class MagPortModel(MagComponent):
                        (("temperature_K",)
                         if self.temperature_coefficient_per_K != 0.0 else ()))
         output_names = (*current_outputs, *current_rate_outputs, *loss_outputs)
-        input_type = type("_MagPortInput", (Bag,), {"__slots__": input_names})
-        output_type = type("_MagPortOutput", (Bag,), {"__slots__": output_names})
+        input_type = record_type("_MagPortInput", input_names)
+        output_type = record_type("_MagPortOutput", output_names)
         self.input = input_type(
             **{**dict.fromkeys(input_names, 0.0),
                "temperature_K": self.temperature_reference_K}
@@ -792,6 +792,7 @@ def _attach_magnetic_law(
     magnetic: MagneticDescription | None = None,
 ) -> None:
     """Attach one magnetic law through the common winding and signal contracts."""
+    _validate_magnetic_config(cfg)
     _names, resistance, endpoints = element._winding_data(
         name, cfg.windings, law.winding_names, buses
     )
@@ -811,19 +812,11 @@ def _attach_magnetic_law(
     )
 
 
-@register_component_type
 class MagPort(_MagneticElement):
     """Connect a file-backed linear or nonlinear magnetic law to electrical windings."""
 
-    @dataclass(frozen=True, kw_only=True)
-    class Params(MagneticParams):
+    class Params(MagComponent.Params):
         file: str = field(metadata={"asset": True, "runtime": False})
-        type: str = "magport"
-
-        def __post_init__(self) -> None:
-            super().__post_init__()
-            if not isinstance(self.file, str) or not self.file:
-                raise ConfigError("file must be a nonempty path")
 
     type = "magport"
 
@@ -837,6 +830,7 @@ class MagPort(_MagneticElement):
         law: MagneticLaw | None = None,
         magnetic: MagneticDescription | None = None,
     ) -> None:
+        _validate_magnetic_config(cfg)
         if law is not None:
             _attach_magnetic_law(self, name, cfg, buses, law, magnetic)
             return

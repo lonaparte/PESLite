@@ -1,6 +1,6 @@
 """Custom loop, element and event interfaces."""
 
-from dataclasses import dataclass
+from dataclasses import field
 from types import SimpleNamespace
 from typing import Optional
 
@@ -8,26 +8,27 @@ import numpy as np
 import pytest
 
 import peslite
+from peslite import register_loop_type
 from peslite.assembly import Event, register_event_type
-from peslite.assembly.params import ConfigError, from_dict
-from peslite.components import RLBranch, register_component_type
-from peslite.components.network import ELEMENT_TYPES, Element
-from peslite.control import ANGLE, FREQUENCY, V_AB, V_DQ, Loop, SyncLaw, register_loop_type
+from peslite.assembly.syntax import ConfigError, from_dict
+from peslite.components import Element, RLBranch
+from peslite.assembly.elements import ELEMENT_TYPES
+from peslite.control import ANGLE, FREQUENCY, V_AB, V_DQ, Integrator, Loop, SyncLaw
 from peslite.solver import SolverStep
 
 
 def test_declarative_component_builds_ports_states_and_network_plan(case, tmp_path):
-    from peslite.assembly.circuit import compile_network
+    from peslite.assembly.elements import compile_network
     from peslite.assembly.cpp import _ModelGenerator
     from peslite.solver import netlist as nl
 
-    @register_component_type
-    @dataclass(frozen=True, kw_only=True)
-    class DeclarativeRC:
-        bus: str
-        r: float
-        c: float
-        type: str = "test_declarative_rc"
+    class DeclarativeRC(Element):
+        class Params:
+            bus: str = field(metadata={"connection": True, "runtime": False})
+            r: float
+            c: float
+
+        type = "test_declarative_rc"
 
         def network(self, n):
             capacitor = n.internal()
@@ -38,11 +39,11 @@ def test_declarative_component_builds_ports_states_and_network_plan(case, tmp_pa
             n.port_output("voltage", "bus", "voltage")
             n.losses()
 
-    cfg = DeclarativeRC(bus="dc", r=2.0, c=1e-3)
+    cfg = DeclarativeRC.Params(bus="dc", r=2.0, c=1e-3)
     definition = ELEMENT_TYPES[cfg.type]
     element = definition(
         "rc", cfg,
-        {"dc": SimpleNamespace(phases=1, electrical_domain="dc")},
+        {"dc": SimpleNamespace(phases=1)},
         None,
     )
     component = element.model
@@ -78,42 +79,31 @@ def test_declarative_component_builds_ports_states_and_network_plan(case, tmp_pa
 
 @register_loop_type
 class _LaggedPSC(SyncLaw):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float
-        k_p_pu: float
-        tau: float
-        type: str = "test_lagged_psc"
-
-        _quantities = {"k_p_pu": "1/power"}
-
-        def __post_init__(self):
-            if not self.tau > 0.0:
-                raise ConfigError(f"tau must be > 0, got {self.tau}")
+        period: float = field(metadata={"structural": True})
+        k_p_pu: float = field(metadata={"quantity": "1/power"})
+        tau: float = field(metadata={"exclusive_minimum": 0.0})
 
     type = "test_lagged_psc"
-    state_names = {"theta": "theta", "p_f_pu": "p_f"}
 
     def __init__(self, cfg, unit, scenario):
         super().__init__(cfg, unit, scenario)
-        self.p_f = 0.0
+        self.p_f = self.state_block(
+            "p_f_pu", Integrator(self.block_period, sample_point="updated")
+        )
 
-    def _sample(self, period, p_pu, q_pu, v_mag_pu, v_dc_pu,
-                p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.p_f += period / self.cfg.tau * (p_pu - self.p_f)
-        self.omega = self.w0 + self.cfg.k_p_pu * (p_ref_pu - self.p_f)
-        self.theta += period * self.omega
-        self.v_mag = v_ref_pu
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
+            p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
+        filtered = self.p_f((p_pu - self.p_f.state) / self.cfg.tau)
+        return self.w0 + self.cfg.k_p_pu * (p_ref_pu - filtered), v_ref_pu
 
 
 @register_loop_type
 class _TrackingOscillator(Loop):
     """An independently implemented loop whose tracking owns nonstandard named state."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: Optional[float] = None
-        type: str = "test_tracking_oscillator"
+        period: Optional[float] = field(default=None, metadata={"structural": True})
 
     type = "test_tracking_oscillator"
     inputs = {"voltage": V_AB}
@@ -148,27 +138,18 @@ class _TrackingOscillator(Loop):
         return self.phase, self.unit.base.w0, 1.0 + 0j, self.unit.base.w0, 0.0
 
 
-@register_component_type
 class _ShuntRL(Element):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_shunt_rl"
-        bus: str
-        r: float
-        l: float
-
-        _quantities = {"r": "resistance", "l": "inductance"}
-        _input_aliases = {"x_pu": "l_pu"}
-
-        def __post_init__(self):
-            if not (self.l > 0.0 and self.r >= 0.0):
-                raise ConfigError(f"l must be > 0 and r >= 0, got l = {self.l}, r = {self.r}")
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        r: float = field(metadata={"quantity": "resistance", "minimum": 0.0})
+        l: float = field(metadata={"quantity": "inductance", "aliases": ("x_pu",),
+                                   "exclusive_minimum": 0.0})
 
     type = "test_shunt_rl"
 
     def __init__(self, name, cfg, buses, _params):
         self.name, self.cfg = name, cfg
-        self.branch = RLBranch(cfg.l, cfg.r)
+        self.branch = RLBranch(L=cfg.l, R=cfg.r)
 
     def subsystems(self):
         return {f"{self.name}.branch": self.branch}
@@ -181,21 +162,15 @@ class _ShuntRL(Element):
 
     def retune(self, cfg):
         self.cfg = cfg
-        self.branch.retune(cfg.l, cfg.r)
+        return self.branch.set_parameters(l=cfg.l, r=cfg.r)
 
 
 @register_event_type
 class _LoadStep(Event):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_load_step"
         target: str
         t: float
-        factor: float
-
-        def __post_init__(self):
-            if not self.factor > 0.0:
-                raise ConfigError(f"factor must be > 0, got {self.factor}")
+        factor: float = field(metadata={"exclusive_minimum": 0.0})
 
     type = "test_load_step"
 
@@ -278,9 +253,9 @@ def test_custom_variable_bindings_use_the_preceding_parameter_state(case):
 @pytest.mark.parametrize(
     ("path", "value", "message"),
     [
-        ("units.vsc.ctrl.loops.sync.tau", 0.0, "tau must be > 0"),
+        ("units.vsc.ctrl.loops.sync.tau", 0.0, "tau: must be > 0"),
         ("elements.load.bus", "missing", "unknown bus"),
-        ("events.load_step.factor", -1.0, "factor must be > 0"),
+        ("events.load_step.factor", -1.0, "factor: must be > 0"),
     ],
 )
 def test_custom_part_parameters_are_validated(case, path, value, message):

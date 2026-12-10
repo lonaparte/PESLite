@@ -1,7 +1,7 @@
 """Composite WPT configuration, assembly and compensated-link behavior."""
 
 import copy
-from dataclasses import dataclass
+from dataclasses import field
 
 import numpy as np
 import pytest
@@ -9,7 +9,7 @@ import pytest
 import peslite
 from conftest import EXAMPLES
 from peslite.assembly import Event, register_event_type
-from peslite.assembly.params import ConfigError, _unit_leaves, from_dict, read_tree, to_dict
+from peslite.assembly.syntax import ConfigError, _unit_leaves, from_dict, read_tree, to_dict
 from peslite.addons.components.magcomponent import CompensatedLink
 from peslite.control import GraphController, ResonantModulation
 
@@ -39,14 +39,10 @@ def test_link_templates_share_only_layout_and_release_their_instances():
 
 @register_event_type
 class _PortScaledEvent(Event):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_wpt_port_scale"
         target: str
         t: float
-        level_pu: float
-
-        _quantities = {"level_pu": "dc_current"}
+        level_pu: float = field(metadata={"quantity": "dc_current"})
 
     type = "test_wpt_port_scale"
 
@@ -310,13 +306,13 @@ def test_dc_converter_allows_an_unattached_power_port():
 def test_scalar_converter_connects_a_registered_load_without_a_composite():
     tree = _tree()
     tree["units"] = {"port": tree["units"]["charger"]["primary"]}
-    tree["elements"] = {"load": {"type": "load", "bus": "port.power", "l": 1e-3, "r": 20.0}}
+    tree["elements"] = {"load": {"type": "series_rlc", "bus": "port.power", "l": 1e-3, "r": 20.0}}
     tree["simulation"]["t_end"] = 20e-6
     tree["simulation"]["output"].update(states=False, signals=False, energy=False)
     sim = peslite.Simulation(from_dict(tree))
     result = sim.run(out_dir=None)
     assert result.summary["t_stop"] == pytest.approx(20e-6)
-    assert abs(result.final_states()["load.branch.i"]) > 0.0
+    assert abs(result.final_states()["load.i"]) > 0.0
 
 
 def test_wpt_tree_round_trips_without_losing_child_unit_types():
@@ -466,7 +462,7 @@ def test_wpt_power_feedback_restart_preserves_filter_pi_and_adc_window(mode, tmp
 
 
 def test_power_measurement_is_optional_and_precedes_adc_channel_averaging():
-    from peslite.components.adc import ADC, MeasurementPorts
+    from peslite.assembly.adc import ADC, MeasurementPorts
 
     plain = peslite.System(from_dict(_tree())).units["charger.primary"]
     assert set(plain.ports.readers) == {"current", "voltage", "vin"}

@@ -15,14 +15,13 @@ from scipy.linalg import expm
 
 from conftest import EXAMPLES
 from peslite.addons.functions.online_analysis import small_signal, small_signal_report
-from peslite.components.adc import ADC, MeasurementPorts
+from peslite.assembly.adc import ADC, MeasurementPorts
 from peslite.defaults import DEFAULT_LINEARIZATION_RELATIVE_STEP
-from peslite.solver.linearization import (LoopMap, active_coordinates, coordinate_difference,
-                                         linearize_loop)
+from peslite.solver.linearization import (LoopMap, _period_map, active_coordinates,
+                                         coordinate_difference, linearize_loop)
 from peslite.solver.model import Empty, Model, StateRegistry
 from peslite.solver.simulation import SimulationTransition
 from peslite.solver.timing import common_period
-from peslite.solver.splitbound import LoopMap as SplitLoopMap, _period_map
 
 pytestmark = pytest.mark.long
 
@@ -61,7 +60,6 @@ class _AffineMap:
 
 def test_shared_map_matches_known_discrete_matrix_and_preserves_split_inputs():
     loop, row = _AffineMap(), {"x": 1.5, "y": -0.5, "gate": 1.0}
-    assert LoopMap is SplitLoopMap
     assert isinstance(loop, LoopMap)
     linear = linearize_loop(loop, row, 0.0, loop.cols)
     assert linear.active == (0, 1)

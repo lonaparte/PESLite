@@ -1,7 +1,7 @@
 """Array-callable black-box subsystems on the ordinary model kernel."""
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import field
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,24 +10,20 @@ import pytest
 import peslite
 from conftest import EXAMPLES
 from peslite import BlackBoxSubsystem, Simulation
-from peslite.assembly.params import from_dict
-from peslite.components import register_component_type
-from peslite.components.network import Element
+from peslite.assembly.syntax import from_dict
+from peslite.assembly.elements import Element
 from peslite.solver import Bag, Model, StateRegistry
 from peslite.solver.energy import Port
 from peslite.solver.simulation import SimulationTransition
 
 
-@register_component_type
 class _Counter(Element):
     """A discrete model ``name`` counting its updates and a continuous lag ``name.lag``."""
 
     type = "test_black_box_counter"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float
-        type: str = "test_black_box_counter"
+        period: float = field(metadata={"structural": True})
 
     def __init__(self, name, cfg, buses, p):
         self.name = name
@@ -52,15 +48,13 @@ class _Counter(Element):
         return ()
 
 
-@register_component_type
 class _Swap(Element):
     """Two discrete models taking each other's output at the same instants."""
 
     type = "test_black_box_swap"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_black_box_swap"
+        pass
 
     def __init__(self, name, cfg, buses, p):
         def block(initial):
@@ -83,17 +77,14 @@ class _Swap(Element):
         return ()
 
 
-@register_component_type
 class _Load(Element):
     """A stateless black-box resistor declaring its port and dissipation."""
 
     type = "test_black_box_load"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        bus: str
+        bus: str = field(metadata={"connection": True, "runtime": False})
         r: float
-        type: str = "test_black_box_load"
 
     def __init__(self, name, cfg, buses, p):
         self.name, self.cfg = name, cfg
@@ -119,18 +110,15 @@ class _Load(Element):
         return ((self.cfg.bus, self.model.ports[0]),)
 
 
-@register_component_type
 class _StateCurrentBranch(Element):
     """State-backed two-terminal current law used to exercise total-rate propagation."""
 
     type = "test_state_current_branch"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        positive: str
-        negative: str
+        positive: str = field(metadata={"connection": True, "runtime": False})
+        negative: str = field(metadata={"connection": True, "runtime": False})
         inductance: float
-        type: str = "test_state_current_branch"
 
     def __init__(self, name, cfg, buses, p):
         self.name, self.cfg = name, cfg
@@ -165,15 +153,13 @@ class _StateCurrentBranch(Element):
                 (self.cfg.negative, self.model.ports[1]))
 
 
-@register_component_type
 class _WindowedSampler(Element):
     """A clocked model sampling a continuous neighbour inside its solver window."""
 
     type = "test_black_box_windowed_sampler"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_black_box_windowed_sampler"
+        pass
 
     def __init__(self, name, cfg, buses, p):
         self.name = name
@@ -281,13 +267,17 @@ def test_state_backed_physical_output_propagates_its_total_rate(tmp_path):
                 "inductance": 2.0e-3,
             },
             "positive_resistance": {"type": "resistor", "bus": "positive", "r": 1.0},
-            "return": {"type": "load", "bus": "return", "l": 1.0e-3, "r": 0.5},
+        },
+        "branches": {
+            "return_path": {
+                "bus1": "return", "bus2": "ground", "l": 1.0e-3, "r": 0.5,
+            },
         },
         "simulation": {
             "t_end": 1.0e-3,
             "initial": {"states": {
                 "dynamic.current": 0.4,
-                "return.branch.i": 0.4,
+                "return_path.i": 0.4,
             }},
             "solver": {"dt": 1.0e-5},
             "output": {"period": 1.0e-4, "precision": 17, "states": True},

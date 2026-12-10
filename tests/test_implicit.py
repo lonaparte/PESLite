@@ -10,9 +10,9 @@ from scipy.linalg import expm
 import peslite
 from conftest import EXAMPLES
 from peslite.solver import AdaptiveSolver, AutoSolver, ConfigError, DormandPrince45, FixedStepSolver, make_solver
-from peslite.solver.integrators import integrator
-from peslite.solver.implicit import (ImplicitSolver, LinearSystem, ModeJacobian, Structure,
-                                     _Factor, _ShiftFactor, _TABLEAUX, _increment, linear_system)
+from peslite.solver.integrators import (ImplicitSolver, LinearSystem, ModeJacobian, Structure,
+                                        _Factor, _ShiftFactor, _TABLEAUX, _increment, integrator,
+                                        linear_system)
 
 
 A_OSCILLATOR = np.array([[-1.0, 10.0], [-10.0, -1.0]])
@@ -353,7 +353,7 @@ def test_jacobian_includes_state_feedback_inside_a_source(form):
     linear = linear_system(model)
     linear.ensure(model.rhs, 0.0, y, model.rhs(0.0, y))
     assert linear.J[index, index] == pytest.approx(
-        -dclink.source.k_dc / dclink.capacitor.C, rel=2e-6
+        -dclink.k_dc / dclink.C, rel=2e-6
     )
 
 

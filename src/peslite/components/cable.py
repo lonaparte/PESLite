@@ -3,54 +3,73 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from functools import lru_cache
+from dataclasses import field
 from typing import Any, ClassVar
 
-from .network import Element, NetworkComponent, register_component_type
-from ..solver import Bag, ConfigError, Empty, Port, StoragePort
-from ..solver.history import AcceptedSignal, DelayedSignal, DelayHistory
+from ..assembly.elements import Element, register_component
+from ..solver import Bag, Empty, Port, StoragePort
+from ..solver.signals import AcceptedSignal, DelayedSignal, DelayHistory
+from ..solver.model import ConfigError, record_type
 
-__all__ = ["BergeronCableModel", "Cable", "LumpedCableModel"]
-
-
-class _CableOutput(Bag):
-    __slots__ = ("i1", "i2")
+__all__ = ["CableModel", "BergeronCableModel", "LumpedCableModel"]
 
 
-@lru_cache(maxsize=None)
 def _state_record(sections: int) -> type[Bag]:
     names = tuple(f"iL{k}" for k in range(1, sections + 2)) + tuple(
         f"uC{k}" for k in range(1, sections + 1)
     )
-    return type(f"_LumpedCableState{sections}", (Bag,), {"__slots__": names})
+    return record_type(f"_LumpedCableState{sections}", names)
 
 
-class LumpedCableModel(NetworkComponent):
-    """Segmented two-port R-L/G-C cable; both currents are positive into the cable."""
+class CableModel(Element):
+    """Common two-port boundary of every cable formulation."""
 
+    class Params:
+        type: str = field(default="cable", metadata={"structural": True})
+        bus1: str = field(metadata={"connection": True, "runtime": False})
+        bus2: str = field(metadata={"connection": True, "runtime": False})
+        length_km: float = field(metadata={"exclusive_minimum": 0.0})
+        r_per_km: float = field(metadata={"minimum": 0.0})
+        l_per_km: float = field(metadata={"exclusive_minimum": 0.0})
+        c_per_km: float = field(metadata={"exclusive_minimum": 0.0})
+        g_per_km: float = field(default=0.0, metadata={"minimum": 0.0})
+        model: str = field(default="bergeron", metadata={"structural": True})
+        sections: int = field(default=4, metadata={"structural": True, "minimum": 1})
+
+    Output = record_type("CableOutput", ("i1", "i2"))
     outputs_need_inputs: ClassVar[bool] = False
+    signal_fields = {"i1": "i1", "i2": "i2"}
+
+    def __init__(self, output: Bag, voltage0: complex) -> None:
+        initial = complex(voltage0)
+        self.input = Empty()
+        self.output = output
+        self.port1 = Port(
+            self, "1", voltage=initial, current=0j, scale=1.5,
+            standalone="voltage",
+        )
+        self.port2 = Port(
+            self, "2", voltage=initial, current=0j, scale=1.5,
+            standalone="voltage",
+        )
+        self.ports = (self.port1, self.port2)
+
+
+class LumpedCableModel(CableModel):
+    """Segmented two-port R-L/G-C cable; both currents are positive into the cable."""
 
     def __init__(self, *, length_km: float, r_per_km: float, l_per_km: float,
                  g_per_km: float, c_per_km: float, sections: int,
-                 voltage0: complex) -> None:
+                 base: Any) -> None:
         self.sections = sections
-        self.state_names = _state_record(sections).__slots__
+        state_type = _state_record(sections)
+        self.state_names = state_type.__slots__
         self.state_dimensions = dict.fromkeys(self.state_names, 2)
         initial = {name: 0j for name in self.state_names}
+        voltage0 = complex(base.v_phase_peak)
         initial.update({f"uC{k}": complex(voltage0) for k in range(1, sections + 1)})
-        self.state = _state_record(sections)(**initial)
-        self.input = Empty()
-        self.output = _CableOutput(i1=0j, i2=0j)
-        self.port1 = Port(
-            self, "1", voltage=complex(voltage0), current=0j, scale=1.5,
-            electrical_domain="ac", standalone="voltage"
-        )
-        self.port2 = Port(
-            self, "2", voltage=complex(voltage0), current=0j, scale=1.5,
-            electrical_domain="ac", standalone="voltage"
-        )
-        self.ports = (self.port1, self.port2)
+        self.state = state_type(**initial)
+        super().__init__(self.Output(i1=0j, i2=0j), voltage0)
         self.set_parameters(
             length_km=length_km,
             r_per_km=r_per_km,
@@ -60,8 +79,18 @@ class LumpedCableModel(NetworkComponent):
         )
 
     def set_parameters(self, *, length_km: float, r_per_km: float, l_per_km: float,
-                       g_per_km: float, c_per_km: float) -> None:
+                       g_per_km: float, c_per_km: float) -> bool:
         """Set the segmented values and their stored-energy declarations."""
+        values = {
+            "length_km": length_km,
+            "r_per_km": r_per_km,
+            "l_per_km": l_per_km,
+            "g_per_km": g_per_km,
+            "c_per_km": c_per_km,
+        }
+        changed = any(getattr(self, name, None) != value for name, value in values.items())
+        for name, value in values.items():
+            setattr(self, name, value)
         cell = length_km / self.sections
         end = 0.5 * cell
         lengths = (end, *(cell for _ in range(self.sections - 1)), end)
@@ -81,6 +110,7 @@ class LumpedCableModel(NetworkComponent):
             StoragePort(f"uC{k + 1}", self.shunt_c, 1.5, kind="capacitor")
             for k in range(self.sections)
         )
+        return changed
 
     def network(self, nb):
         """Declare the segmented R-L/G-C network."""
@@ -115,37 +145,30 @@ class LumpedCableModel(NetworkComponent):
         nb.losses(self)
 
 
-class _BergeronOutput(Bag):
-    __slots__ = ("i1", "i2", "i_mid", "wave_1_left", "wave_1_right",
-                 "wave_2_left", "wave_2_right")
-
-
-class BergeronCableModel(NetworkComponent):
+class BergeronCableModel(CableModel):
     """PSCAD-style Bergeron line: distributed LC delay with lumped series resistance."""
-
+    Output = record_type(
+        "BergeronCableOutput",
+        ("i1", "i2", "i_mid", "wave_1_left", "wave_1_right",
+         "wave_2_left", "wave_2_right"),
+    )
     state_names: ClassVar[tuple[str, ...]] = ()
-    outputs_need_inputs: ClassVar[bool] = False
     energy_states: ClassVar[tuple[str, ...]] = ()
 
     def __init__(self, *, length_km: float, r_per_km: float, l_per_km: float,
-                 c_per_km: float, voltage0: complex) -> None:
+                 c_per_km: float, g_per_km: float, base: Any) -> None:
+        if g_per_km != 0.0:
+            raise ConfigError(
+                "model='bergeron' requires g_per_km=0 because shunt loss is not represented"
+            )
         self.state = Empty()
-        self.input = Empty()
+        voltage0 = complex(base.v_phase_peak)
         initial = complex(voltage0)
-        self.output = _BergeronOutput(
+        super().__init__(self.Output(
             i1=0j, i2=0j, i_mid=0j,
             wave_1_left=initial, wave_1_right=initial,
             wave_2_left=initial, wave_2_right=initial,
-        )
-        self.port1 = Port(
-            self, "1", voltage=initial, current=0j, scale=1.5,
-            electrical_domain="ac", standalone="voltage",
-        )
-        self.port2 = Port(
-            self, "2", voltage=initial, current=0j, scale=1.5,
-            electrical_domain="ac", standalone="voltage",
-        )
-        self.ports = (self.port1, self.port2)
+        ), initial)
         self.length_km = float(length_km)
         self.total_resistance = float(r_per_km * length_km)
         self.surge_impedance = math.sqrt(l_per_km / c_per_km)
@@ -245,103 +268,9 @@ class BergeronCableModel(NetworkComponent):
         nb.port_output(self, "i2", self.port2, "current")
 
 
-@register_component_type
-class Cable(Element):
-    """Registered two-port cable with Bergeron and segmented lumped models."""
+CABLE_MODELS = {
+    "bergeron": BergeronCableModel,
+    "lumped": LumpedCableModel,
+}
 
-    @dataclass(frozen=True, kw_only=True)
-    class Params:
-        bus1: str
-        bus2: str
-        length_km: float
-        r_per_km: float
-        l_per_km: float
-        c_per_km: float
-        g_per_km: float = 0.0
-        model: str = field(default="bergeron", metadata={"structural": True})
-        sections: int = field(default=4, metadata={"structural": True})
-        type: str = "cable"
-
-        def __post_init__(self) -> None:
-            positive = {
-                "length_km": self.length_km,
-                "l_per_km": self.l_per_km,
-                "c_per_km": self.c_per_km,
-            }
-            nonnegative = {"r_per_km": self.r_per_km, "g_per_km": self.g_per_km}
-            for name, value in positive.items():
-                if not math.isfinite(value) or value <= 0.0:
-                    raise ConfigError(f"{name} must be finite and > 0, got {value}")
-            for name, value in nonnegative.items():
-                if not math.isfinite(value) or value < 0.0:
-                    raise ConfigError(f"{name} must be finite and >= 0, got {value}")
-            if self.model not in ("bergeron", "lumped"):
-                raise ConfigError(
-                    f"model must be 'bergeron' or 'lumped', got {self.model!r}"
-                )
-            if self.sections < 1:
-                raise ConfigError(f"sections must be >= 1, got {self.sections}")
-            if self.model == "bergeron" and self.g_per_km != 0.0:
-                raise ConfigError(
-                    "model='bergeron' requires g_per_km=0 because the Bergeron loss "
-                    "approximation uses lumped series resistance"
-                )
-            if self.bus1 == self.bus2:
-                raise ConfigError("bus1 and bus2 must name different buses")
-
-    type = "cable"
-    domain_transparent = True
-
-    def __init__(self, name: str, cfg: Any, buses: dict, p: Any) -> None:
-        self.name, self.cfg = name, cfg
-        common = dict(
-            length_km=cfg.length_km,
-            r_per_km=cfg.r_per_km,
-            l_per_km=cfg.l_per_km,
-            c_per_km=cfg.c_per_km,
-            voltage0=complex(p.base.v_phase_peak),
-        )
-        self.model = (
-            BergeronCableModel(**common)
-            if cfg.model == "bergeron" else
-            LumpedCableModel(
-                **common, g_per_km=cfg.g_per_km, sections=cfg.sections,
-            )
-        )
-
-    def subsystems(self) -> dict[str, NetworkComponent]:
-        return {self.name: self.model}
-
-    @staticmethod
-    def connections() -> dict:
-        return {}
-
-    def port_bindings(self) -> tuple[tuple[str, Port], ...]:
-        return ((self.cfg.bus1, self.model.port1),
-                (self.cfg.bus2, self.model.port2))
-
-    def signals(self) -> dict[str, complex]:
-        return {f"{self.name}.i1": self.model.output.i1,
-                f"{self.name}.i2": self.model.output.i2}
-
-    def retune(self, cfg: Any) -> bool:
-        """Apply numerical changes without replacing the selected physical model."""
-        if self.cfg == cfg:
-            return False
-        if isinstance(self.model, LumpedCableModel):
-            self.cfg = cfg
-            self.model.set_parameters(
-                length_km=cfg.length_km,
-                r_per_km=cfg.r_per_km,
-                l_per_km=cfg.l_per_km,
-                g_per_km=cfg.g_per_km,
-                c_per_km=cfg.c_per_km,
-            )
-            return True
-        if any(getattr(self.cfg, name) != getattr(cfg, name)
-               for name in ("length_km", "r_per_km", "l_per_km", "c_per_km")):
-            raise ConfigError(
-                "Bergeron cable parameters define its delay history and cannot change during a run"
-            )
-        self.cfg = cfg
-        return False
+register_component(CableModel.Params, CABLE_MODELS, selector="model")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,8 +11,8 @@ from scipy.linalg import expm
 
 import peslite
 from conftest import EXAMPLES, QUIET
-from peslite.assembly.circuit import (Circuit, NetworkView, _live_statements, _ModeStructure,
-                                      bind_device, compile_network)
+from peslite.assembly.elements import (Circuit, NetlistBuilder, NetworkView, _live_statements,
+                                      _ModeStructure, bind_device, compile_network)
 from peslite.components.source import ACVoltageSource
 from peslite.solver import FixedStepSolver
 from peslite.solver import netlist as nl
@@ -21,6 +22,20 @@ from peslite.solver.netlist import (Capacitor, CurrentSource, Diode, Inductor, N
 
 FORMS = ("statewise", "nodal")
 CIRCUIT_MODELS = ("statewise", "nodal")
+
+
+def test_source_rate_uses_one_shared_central_difference_interval():
+    evaluated = []
+
+    def value(t):
+        evaluated.append(t)
+        return t * t
+
+    source = SimpleNamespace(derivative=None, value=value)
+    actual = Netlist.source_rate(source, 2.0)
+
+    assert len(evaluated) == 2
+    assert actual == pytest.approx(4.0)
 
 
 def test_symbolic_solve_uses_a_free_reference_only_for_a_proven_gauge():
@@ -66,6 +81,30 @@ def test_symbolic_solve_propagates_varying_entries_through_elimination():
     source = "\n".join((*shared, *expressions))
     assert "third / parameter" in source
     assert "/ (1 + (-(ratio)))" not in source
+
+
+def test_symbolic_dag_renders_backend_specific_scalar_operations():
+    x, y, z = (nl._Symbolic.value(name) for name in ("x", "y", "z"))
+    condition = (x < y) & (y <= 3.0)
+    expressions = (
+        (x + 2.0) * y / 3.0,
+        np.maximum(x, y),
+        np.minimum(x, y),
+        np.where(condition, x, y),
+        z.real + z.imag,
+    )
+    python_shared, python_results = nl._symbolic_source(expressions)
+    cpp_shared, cpp_results = nl._symbolic_source(expressions, language="cpp")
+
+    namespace = {"x": 1.0, "y": 2.0, "z": 3.0 + 4.0j}
+    exec("\n".join(python_shared), {}, namespace)
+    assert tuple(eval(value, {}, namespace) for value in python_results) == pytest.approx(
+        (2.0, 2.0, 1.0, 1.0, 7.0)
+    )
+    cpp = "\n".join((*cpp_shared, *cpp_results))
+    assert "std::max" in cpp and "std::min" in cpp
+    assert " ? " in cpp and " && " in cpp
+    assert "std::real" in cpp and "std::imag" in cpp
 
 
 def _affine(A, b, initial, t):
@@ -351,17 +390,32 @@ def test_dynamic_transformer_reports_coverage_by_its_declared_ratio_bounds():
     assert not transformer.within_bounds(transformer.ratio())
 
 
+def test_coefficient_producer_can_guarantee_its_assembled_range():
+    record = SimpleNamespace(ratio=0.5)
+    source = NetlistBuilder(Netlist("device")).value(
+        record, "ratio", guaranteed_range=(0.0, 1.0),
+    )
+    transformer = Transformer(Node(), None, Node(), None, source)
+
+    assert transformer.range_guaranteed
+    np.testing.assert_allclose(transformer.bounds, (np.array([[0.0]]), np.array([[1.0]])))
+    record.ratio = 2.0
+    assert not transformer.within_bounds(transformer.ratio())
+    with pytest.raises(ValueError, match="declared twice"):
+        Transformer(Node(), None, Node(), None, source, bounds=(0.0, 1.0))
+
+
 def test_custom_ac_waveform_remains_the_source_of_its_declared_netlist():
     class CustomSource(ACVoltageSource):
         def set_outputs(self, t):
-            self.output.e_g = 40.0 + t
+            self.output.voltage = 40.0 + t
 
     source = CustomSource(2.0 * np.pi * 50.0, 325.0, phases=1)
     declaration = compile_network(source)
     assert declaration is not None
     bind_device("source", source, declaration)
     source.set_outputs(2.0)
-    assert source.output.e_g == 42.0
+    assert source.output.voltage == 42.0
 
 
 @pytest.mark.parametrize("form", FORMS)
@@ -905,6 +959,27 @@ def test_assembled_netlist_preserves_component_views(circuit_model):
     assert simulation.ph_report.verdict == "port-hamiltonian"
 
 
+def test_energy_audit_evaluates_device_circuit_power_once(monkeypatch):
+    simulation = peslite.Simulation(peslite.load(
+        EXAMPLES / "gfl-example.pes", **QUIET,
+        **{"simulation.solver.circuit_model": "device"},
+    ))
+    model = simulation.system.model
+    circuit, = simulation.system.circuits
+    assert sum(map(bool, circuit._loss_elements.values())) > 1
+    evaluate = circuit.netlist.evaluate_scalar_raw
+    calls = 0
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(circuit.netlist, "evaluate_scalar_raw", counted)
+    model.energy_balance(0.0, model.get_initial_values())
+    assert calls == 1
+
+
 @pytest.mark.parametrize("circuit_model", CIRCUIT_MODELS)
 @pytest.mark.parametrize("example", [path.stem for path in sorted(EXAMPLES.glob("*.pes"))])
 def test_every_example_builds_with_an_electrical_netlist(example, circuit_model):
@@ -941,3 +1016,25 @@ def test_projection_parts_use_their_own_scale():
     assert projector.changed_states(state, [0.0, 100.0]) == [True, False]
     assert projector.significant(state, np.array([0.0, 100.0]), 0.0)
     assert not projector.significant(state, state.copy(), 0.0)
+
+
+def test_symbolic_factors_replay_the_joint_elimination():
+    ratio = nl._Symbolic.value("ratio")
+    matrix = [
+        [2.0, ratio, 0.0, 1.0],
+        [1.0, 3.0, -ratio, 0.0],
+        [0.0, 1.0, 4.0, ratio],
+        [ratio, 0.0, 1.0, 5.0],
+    ]
+    reference = np.array([
+        [2.0, 0.5, 0.0, 1.0], [1.0, 3.0, -0.5, 0.0],
+        [0.0, 1.0, 4.0, 0.5], [0.5, 0.0, 1.0, 5.0],
+    ])
+    varying = {(0, 1), (1, 2), (2, 3), (3, 0)}
+    factors = nl._SymbolicFactors(matrix, reference, varying)
+    for leaves in (("a", "b", "c", "d"), ("x", "x", "0", "y")):
+        right = [0.0 if leaf == "0" else nl._Symbolic.value(leaf) for leaf in leaves]
+        joint = nl._symbolic_solve(matrix, right, reference, varying)
+        assert nl._symbolic_source(factors.solve(right)) == nl._symbolic_source(joint)
+    with pytest.raises(ValueError):
+        factors.solve([0.0, 0.0, 0.0])

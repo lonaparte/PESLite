@@ -1,16 +1,15 @@
 """Component switching, retuning and registered circuit elements."""
 
-from dataclasses import dataclass
+from dataclasses import field
 
 import numpy as np
 import pytest
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.params import ConfigError, from_dict, read_tree, to_dict
-from peslite.components import RLBranch, register_component_type
-from peslite.components.network import Element
-from peslite.control import Measurement
+from peslite.assembly.syntax import ConfigError, from_dict, read_tree, to_dict
+from peslite.components import RLBranch, SeriesRLC
+from peslite.assembly.elements import ELEMENT_TYPES, Element
 from peslite.solver import netlist as nl
 
 
@@ -20,7 +19,7 @@ def _tree():
 
 def _load(tree, name="load", **values):
     tree["elements"] = {
-        name: {"type": "load", "bus": "pcc", "x_pu": 0.5, "r_pu": 2.0, **values}
+        name: {"type": "series_rlc", "bus": "pcc", "x_pu": 0.5, "r_pu": 2.0, **values}
     }
     return tree
 
@@ -34,28 +33,26 @@ def _line(tree):
 
 
 def _measurement(p, t):
-    return Measurement(t, 0j, 0j, p.unit("vsc").dclink.vdc_ref, np.zeros(3))
+    return peslite.ADCSample(t=t, values={
+        "u_g": 0j,
+        "i_c": 0j,
+        "u_dc": p.unit("vsc").dclink.vdc_ref,
+    })
 
 
-@register_component_type
 class _PassiveShunt(Element):
     """Test element without switching or retuning support."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_passive_shunt"
-        bus: str
-        r: float
-        l: float
-
-        _quantities = {"r": "resistance", "l": "inductance"}
-        _input_aliases = {"x_pu": "l_pu"}
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        r: float = field(metadata={"quantity": "resistance"})
+        l: float = field(metadata={"quantity": "inductance", "aliases": ("x_pu",)})
 
     type = "test_passive_shunt"
 
     def __init__(self, name, cfg, buses, p):
         self.name, self.cfg = name, cfg
-        self.branch = RLBranch(cfg.l, cfg.r)
+        self.branch = RLBranch(L=cfg.l, R=cfg.r)
 
     def subsystems(self):
         return {f"{self.name}.branch": self.branch}
@@ -73,15 +70,15 @@ def test_builtin_load_is_typed_scaled_built_and_written(tmp_path):
     assert (cfg.r, cfg.l) == pytest.approx(
         (2.0 * p.base.z_base, 0.5 * p.base.z_base / p.base.w0)
     )
-    assert to_dict(p)["elements"]["load"]["type"] == "load"
+    assert to_dict(p)["elements"]["load"]["type"] == "series_rlc"
     assert from_dict(to_dict(p)).elements == p.elements
-    assert peslite.register_component_type is register_component_type
+    assert not hasattr(peslite, "register_component_type")
 
     system = peslite.System(p)
-    branch = system.named_elements["load"].branch
+    branch = system.named_elements["load"]
     assert any(getattr(subsystem, "component", subsystem) is branch
                for subsystem in system.model.subsystems)
-    assert "load.branch.i" in system.model.get_state()
+    assert "load.i" in system.model.get_state()
 
     quick = p.replace(**{
         "events.connect_vsc.t": 0.0,
@@ -90,16 +87,16 @@ def test_builtin_load_is_typed_scaled_built_and_written(tmp_path):
         "simulation.energy_check": "off",
     })
     result = peslite.Simulation(quick).run(out_dir=tmp_path)
-    assert "load.branch.i.re" in result.states
+    assert "load.i.re" in result.states
 
 
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"type": "unknown"}, "Register a custom component type"),
+        ({"type": "unknown"}, "Define it in an imported component module"),
         ({"bus": "nowhere"}, "elements.load.bus: unknown bus"),
-        ({"x_pu": -0.1}, "l must be > 0"),
-        ({"r_pu": float("inf")}, "elements.load.r must be finite"),
+        ({"x_pu": -0.1}, "elements.load.l: must be >= 0"),
+        ({"r_pu": float("inf")}, "elements.load.r: must be a finite number"),
     ],
 )
 def test_builtin_element_parameters_are_checked(change, message):
@@ -116,17 +113,18 @@ def test_element_names_are_section_scoped_and_registrations_are_checked():
     signals = system.signals(params.simulation.initial.t)
 
     assert "pcc" in params.buses and "pcc" in params.elements
+    assert "elements.pcc" in system.model.names
     assert {"pcc.u", "pcc.i"} <= set(signals)
 
     class NoType(Element):
-        @dataclass(frozen=True)
         class Params:
-            bus: str
+            bus: str = field(metadata={"connection": True, "runtime": False})
 
-    with pytest.raises(TypeError, match="needs a name"):
-        register_component_type(NoType)
+    assert "NoType" not in ELEMENT_TYPES
     with pytest.raises(ValueError, match="already registered"):
-        register_component_type(_PassiveShunt)
+        class DuplicatePassiveShunt(Element):
+            type = _PassiveShunt.type
+            Params = _PassiveShunt.Params
 
 
 def test_system_checks_optional_custom_element_operations():
@@ -166,8 +164,13 @@ def test_system_switches_units_sources_and_loads():
     system = peslite.System(p)
     system.check_events(p)
 
+    assert type(system.named_elements["load"]) is SeriesRLC
+    assert isinstance(system.sources["grid"].branch, RLBranch)
+    assert isinstance(system.branches["line"], RLBranch)
+    assert isinstance(system.units["vsc"].branch_f, RLBranch)
+
     for name, branch in (("grid", system.sources["grid"].branch),
-                         ("load", system.named_elements["load"].branch),
+                         ("load", system.named_elements["load"]),
                          ("line", system.branches["line"])):
         branch.state.i = 2 + 3j
         system.switch(name, False, 0.1)
@@ -178,17 +181,17 @@ def test_system_switches_units_sources_and_loads():
     unit = system.units["vsc"]
     source = unit.dclink.source
     system.switch("vsc", False, 0.1)
-    assert unit.branch_f.breaker_open and source(0.15, source.u_ref) == 0.0
+    assert unit.branch_f.breaker_open and unit.dclink(0.15, unit.dclink.u_ref) == 0.0
     cc = unit.ctrl.graph.nodes["CurrentLoop"]
     dvc = unit.ctrl.graph.nodes["DCVoltageControl"]
-    cc.integral, dvc.integral = 0.2 + 0.1j, 0.3
+    cc.pi.integral, dvc.pi.integral = 0.2 + 0.1j, 0.3
     unit.ctrl(0.15, _measurement(p, 0.15))
     assert not unit.ctrl.startup.active
-    assert cc.integral == 0.2 + 0.1j and dvc.integral == 0.3
+    assert cc.pi.integral == 0.2 + 0.1j and dvc.pi.integral == 0.3
 
     system.switch("vsc", True, 0.2, 0.1)
     assert unit.breaker and unit.branch_f.breaker_open  # gates stay blocked until a PWM load enables them
-    assert 0.0 < source(0.25, source.u_ref) < source.i_nom
+    assert 0.0 < unit.dclink(0.25, unit.dclink.u_ref) < source.current
     unit.trip(0.25, "test")
     system.switch("vsc", True, 0.3)
     assert unit.tripped and unit.branch_f.breaker_open
@@ -230,28 +233,28 @@ def test_system_applies_retunes_and_control_loops_keep_their_state():
     bus.state.u_C = 3 + 4j
     source.branch.state.i = 5 + 6j
     line.state.i = 6 + 7j
-    load.branch.state.i = 7 + 8j
+    load.state.i = 7 + 8j
     old_pll = unit.ctrl.graph.nodes["SRFPLL"]
-    old_pll.theta, old_pll.integral = 1.2, 0.3
+    old_pll.set_state({"theta": 1.2, "integral_pu": 0.3})
     old_dvc = unit.ctrl.graph.nodes["DCVoltageControl"]
-    old_dvc.integral, old_dvc.n_updates, old_dvc.n_limit_exceeded = 0.2, 5, 2
-    old_dvc.n_reverse, old_dvc.first_limit_t = 1, 4e-4
+    old_dvc.pi.integral, old_dvc.n_updates, old_dvc.n_limit_exceeded = 0.2, 5, 2
+    old_dvc.first_limit_t = 4e-4
     system.model.energy_balance(change.t, system.model.get_initial_values())  # compiles the audit
     system.apply(change)
     current = change.params
     assert bus.state.u_C == 3 + 4j
     assert (bus.C, bus.R_d) == (current.buses["pcc"].c, current.buses["pcc"].r_d)
     assert source.branch.state.i == 5 + 6j
-    assert (source.branch.L, source.branch.R, source.emf.e_peak) == pytest.approx(
+    assert (source.branch.L, source.branch.R, source.voltage) == pytest.approx(
         (current.sources["grid"].l, current.sources["grid"].r,
          current.sources["grid"].v)
     )
-    assert source.emf.phi(change.t) == pytest.approx(0.1)
-    assert source.emf.phi(change.t + 0.001) == pytest.approx(0.1 + 2 * np.pi * 0.001)
+    assert source.phase(change.t) == pytest.approx(0.1)
+    assert source.phase(change.t + 0.001) == pytest.approx(0.1 + 2 * np.pi * 0.001)
     assert line.state.i == 6 + 7j
     assert (line.L, line.R) == (current.branches["line"].l, current.branches["line"].r)
-    assert load.branch.state.i == 7 + 8j and load.branch.R == current.elements["load"].r
-    assert unit.dclink.source.i_nom == current.unit("vsc").dclink.source.i
+    assert load.state.i == 7 + 8j and load.R == current.elements["load"].r
+    assert unit.dclink.source.current == current.unit("vsc").dclink.source.i
     assert unit.protection.cfg.hold == 0.01
     assert unit.protection._rocof_window == pytest.approx(0.2)
     assert unit.ctrl.graph.nodes["SRFPLL"] is old_pll  # queued until the next controller update
@@ -260,19 +263,21 @@ def test_system_applies_retunes_and_control_loops_keep_their_state():
     pll = unit.ctrl.graph.nodes["SRFPLL"]
     assert pll is not old_pll and pll.kp == 10.0
     # The retuned loop first takes over the old state, then performs this interrupt's update.
-    assert pll.integral == pytest.approx(0.3)
-    assert pll.theta == pytest.approx(1.2 + pll.T * (pll.w0 + pll.ki * 0.3))
+    assert pll.pi.integral == pytest.approx(0.3)
+    assert pll.get_state()["theta"] == pytest.approx(
+        1.2 + pll.cfg.period * (pll.w0 + pll.ki * 0.3)
+    )
     dvc = unit.ctrl.graph.nodes["DCVoltageControl"]
     assert dvc is not old_dvc and dvc.cfg.kp == 0.4 and dvc.kp == -0.4
-    assert dvc.integral == 0.2
-    assert (dvc.n_updates, dvc.n_limit_exceeded, dvc.n_reverse, dvc.first_limit_t) == (6, 3, 2, 4e-4)
+    assert dvc.pi.integral == 0.2
+    assert (dvc.n_updates, dvc.n_limit_exceeded, dvc.first_limit_t) == (6, 3, 4e-4)
     assert unit.ctrl.graph.references["p_ref_pu"] == 0.4
 
     specs = system.model.energy_specs
     assert specs["pcc"].storage[0].value == current.buses["pcc"].c
     assert specs["grid.branch"].storage[0].value == current.sources["grid"].l
     assert specs["line"].storage[0].value == current.branches["line"].l
-    assert specs["load.branch"].storage[0].value == current.elements["load"].l
+    assert specs["load"].storage[0].value == current.elements["load"].l
     audit = system.model.energy_balance(change.t, system.model.get_initial_values())
     stored = next(entry.energy for entry in audit.subsystems if entry.name == "pcc")
     assert stored == pytest.approx(0.5 * bus.power_scale * current.buses["pcc"].c * 25.0)

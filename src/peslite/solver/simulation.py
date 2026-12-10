@@ -29,18 +29,19 @@ import numpy as np
 from ..defaults import DEFAULT_OUTPUT_PRECISION, DEFAULT_OUTPUT_WRITE_LENGTH
 from ..assembly.events import Scenario, switching_schedule
 from ..assembly.exporter import _signal_names
-from ..assembly.params import (Params, _connection_variable, _parameterized, _unit_at, _unit_items,
+from ..assembly.syntax import (Params, _connection_variable, _parameterized, _unit_at, _unit_items,
                                _unit_leaves, connection_defaults, dump, unit_type)
 from ..assembly.system import System, _start_connections
-from ..assembly.unit import Plant, Unit
+from ..components.unit import Unit
+from ..assembly.system import Plant
 from .timing import TIME_EPS, common_period
 from ..control.blocks import abc2complex, complex2abc
 from .commutation import Commutation
 from .integrators import Solver, _accepted_steps, make_solver
-from .linearization import coordinate_width
-from .model import ConfigError, StateRegistry, expand_aliases, flatten, resolve
+from .linearization import coordinate_width, split_error_bound
+from .model import (ConfigError, StateRegistry, _compile_straight_line, expand_aliases, flatten,
+                    resolve)
 from .multirate import rated_effort
-from .splitbound import split_error_bound
 
 __all__ = ["Simulation", "SimulationResult", "Recorder", "json_value", "read_csv",
            "validate_model"]
@@ -111,6 +112,14 @@ def _optional_output(t: float, name: str, read: Callable, *args):
         warnings.warn(f"optional output unavailable at t = {t:.8g} s ({name}): {exc}",
                       RuntimeWarning, stacklevel=2)
         return _UNAVAILABLE
+
+
+def _checkpoint_at(history: list[tuple[float, tuple]], t: float, label: str) -> tuple:
+    """Return the accepted checkpoint at one physical time."""
+    for when, checkpoint in reversed(history):
+        if abs(when - t) <= TIME_EPS:
+            return checkpoint
+    raise RuntimeError(f"{label} checkpoint missing at t = {t:.12g} s")
 
 
 class _SnapshotRead:
@@ -248,10 +257,7 @@ class _AcceptedEnergy:
         return self._state()
 
     def checkpoint_at(self, t: float) -> tuple:
-        for when, checkpoint in reversed(self.history):
-            if abs(when - t) <= TIME_EPS:
-                return checkpoint
-        raise RuntimeError(f"accepted-step checkpoint missing at t = {t:.12g} s")
+        return _checkpoint_at(self.history, t, "accepted-step")
 
     def restore(self, checkpoint: tuple) -> None:
         (self.supplied, self.dissipated, self.last_t,
@@ -332,10 +338,7 @@ class _AcceptedHistory:
         return self._state()
 
     def checkpoint_at(self, t: float) -> tuple:
-        for when, checkpoint in reversed(self.history):
-            if abs(when - t) <= TIME_EPS:
-                return checkpoint
-        raise RuntimeError(f"accepted-history checkpoint missing at t = {t:.12g} s")
+        return _checkpoint_at(self.history, t, "accepted-history")
 
     def restore(self, checkpoint: tuple) -> None:
         self.last_t, histories, size = checkpoint
@@ -422,10 +425,9 @@ def _compile_interval_integrator(solver, rhs, commutation, settle, project, step
         env["project"] = project
         body.append("y = project(y)")
     body.append("return y")
-    source = "def integrate(t_a, t_b, y, event):\n" + "\n".join(
-        "    " + line for line in body
-    )
-    exec(compile(source, "<peslite interval integrator>", "exec"), env)
+    _compile_straight_line(env, "<peslite interval integrator>", (
+        ("integrate(t_a, t_b, y, event)", body),
+    ))
     return np.errstate(over="raise")(env["integrate"])
 
 
@@ -870,7 +872,8 @@ class Simulation:
         check_events = getattr(self.system, "check_events", None)
         if check_events is not None:
             check_events(p)
-        for needed, what in (("switch", switching_schedule(p.changes)), ("apply", p.changes)):
+        for needed, what in (("switch", switching_schedule(p.changes)),
+                             ("apply_changes", p.changes)):
             if what and not hasattr(self.system, needed):
                 raise ConfigError(f"the events need a system with {needed}(); "
                                   f"{type(self.system).__name__} has none")
@@ -995,11 +998,14 @@ class Simulation:
         parts.append(("solver", self.solver))
         return parts
 
-    def _apply_change(self, change) -> None:
-        """Apply one checked write and retain its existing effective parameter snapshot."""
-        self.system.apply(change)
-        if change.params is not None:
-            self._parameters = change.params
+    def _apply_changes(self, changes, boundary: float) -> None:
+        """Apply ordered changes through one explicit physical-boundary transaction."""
+        if not changes:
+            return
+        self.system.apply_changes(changes, boundary)
+        for change in changes:
+            if change.params is not None:
+                self._parameters = change.params
 
     def _parameter_value(self, path: str, t: float):
         if _connection_variable(self.p, path) is not None:
@@ -1127,11 +1133,15 @@ class Simulation:
                   for prefix in (f"{name}.ctrl", f"{name}.{unit.bridge.state_prefix}", f"{name}.meas")}
         self._states.load(values, [prefix for prefix, _part in system.state_parts()
                                   if prefix not in timing])
+        initial_changes = []
         for event_t, _, what in self._actions():
             if event_t <= t0 + TIME_EPS:
                 paths = tuple(path for path in what.paths if path not in what.connections)
                 if paths:
-                    self._apply_change(dataclasses.replace(what, paths=paths, connections=()))
+                    initial_changes.append(
+                        dataclasses.replace(what, paths=paths, connections=())
+                    )
+        self._apply_changes(initial_changes, t0)
         # 2. each connection owner establishes its initial command once
         _start_connections(system, self.p, t0)
         # 3. controllers, PWM registers, measurement windows and solver
@@ -1185,7 +1195,7 @@ class Simulation:
             observe: Callable[..., float | None] | None = None,
             times: Iterable[float] | None = None, observe_values: Iterable[str] | None = (),
             name: str = "simulation", timeout: float | None = None,
-            max_rhs: int | None = None) -> SimulationResult:
+            max_rhs: int | None = None, step_observer: Any = None) -> SimulationResult:
         """Run once, streaming configured histories directly into ``out_dir``.
 
         The default directory is ``output/run``. ``None`` is reserved for internal runs that
@@ -1205,6 +1215,11 @@ class Simulation:
         ``None`` and ``read_values()`` is empty; the reason remains available. A terminal
         callback must not request another observation time. ``timeout`` and ``max_rhs`` are
         checked at the existing event boundaries and preserve the last valid partial result.
+        ``step_observer`` is an optional accepted-step observer with ``begin_interval``,
+        ``accept``, ``checkpoint``, ``checkpoint_at`` and ``restore`` methods. It participates in
+        the solver's existing transactional accepted-step lifecycle, so rejected or rolled-back
+        steps are removed by the observer itself. It must treat the supplied state arrays as
+        read-only. No step-observer work is performed when it is omitted.
         """
         if self.result is not None:
             raise RuntimeError("a Simulation runs once; build a new one for another run")
@@ -1316,6 +1331,7 @@ class Simulation:
         accepted_steps = _AcceptedObservers(
             accepted_energy,
             accepted_history if accepted_history.signals else None,
+            step_observer,
         )
         phs_check_step = p.simulation.solver.phs_check_step
         limit_observers = tuple(
@@ -1336,6 +1352,11 @@ class Simulation:
         coarse_reported = False
         stopped = False
         sync_if_needed = plant.outputs
+        protection_requirements = getattr(system, "protection_outputs", ())
+        protection_outputs = (
+            mdl.output_evaluator(protection_requirements)
+            if protection_requirements else None
+        )
 
         def snapshot(t_now: float, final: bool = False, record: bool = True,
                      notify: bool = True) -> None:
@@ -1596,14 +1617,19 @@ class Simulation:
                         mdl.set_states(plant.state)
                     else:
                         settle_now()
+                    due = []
                     while actions and actions[0][0] <= t_stop + TIME_EPS:
-                        self._apply_change(actions.popleft()[2])
+                        due.append(actions.popleft()[2])
+                    self._apply_changes(due, t_stop)
                     if parameters_changed is not None:
                         parameters_changed()
                     plant.read_state()
                     plant.inputs_changed = True
                 # Every unit protects first, then every event owner samples before any owner
                 # actuates. Coincident updates are therefore independent of assembly order.
+                if (protection_outputs is not None
+                        and any(unit.protection_due(t_stop) for unit in units)):
+                    plant.selected_outputs(t_stop, protection_outputs)
                 for unit in units:
                     if unit.protect(t_stop, plant):
                         protection_changed = True
@@ -1764,7 +1790,7 @@ class SimulationTransition:
         if repeat_forcing:
             for source in getattr(sim.system, "sources", {}).values():
                 relative = abs(source.cfg.f - frequency)
-                if relative > 0.0 and source.emf.e_peak != 0.0:
+                if relative > 0.0 and source.voltage != 0.0:
                     periods.add(1.0 / relative)
         if any(not math.isfinite(value) or value <= 0.0 for value in periods):
             raise ValueError("transition periods must be finite and positive")

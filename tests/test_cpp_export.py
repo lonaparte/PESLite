@@ -5,9 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 
 import pytest
@@ -16,9 +17,9 @@ import yaml
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.params import from_dict, to_dict
-from peslite.components import Bag, Port, register_component_type
-from peslite.components.network import Element
+from peslite.assembly.syntax import from_dict, to_dict
+from peslite.components import Bag, Port
+from peslite.assembly.elements import Element
 from peslite.solver import BlackBoxSubsystem
 from test_measurement_network import load_case
 
@@ -63,18 +64,15 @@ class _ConditionalModel:
         return ((self.input.u - resistance * self.state.i) / self.inductance,)
 
 
-@register_component_type
 class _ConditionalElement(Element):
     type = "test_conditional_element"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        bus: str
+        bus: str = field(metadata={"connection": True, "runtime": False})
         inductance: float
         resistance_low: float
         resistance_high: float
         threshold: float
-        type: str = "test_conditional_element"
 
     def __init__(self, name, cfg, buses, p):
         self.name, self.cfg = name, cfg
@@ -96,16 +94,13 @@ class _ConditionalElement(Element):
                 f"{self.name}.i_mag": abs(self.model.output.i)}
 
 
-@register_component_type
 class _BlackBoxElement(Element):
     type = "test_black_box"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         decay: float
         initial: float
         native: bool = True
-        type: str = "test_black_box"
 
     def __init__(self, name, cfg, buses, p):
         self.name = name
@@ -133,16 +128,13 @@ class _BlackBoxElement(Element):
         return {f"{self.name}.y": self.model.output.y}
 
 
-@register_component_type
 class _DiscreteBlackBoxElement(Element):
     type = "test_discrete_black_box"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float
+        period: float = field(metadata={"structural": True})
         increment: float
         initial: float
-        type: str = "test_discrete_black_box"
 
     def __init__(self, name, cfg, buses, p):
         self.name = name
@@ -220,15 +212,45 @@ def _quick(mode: str):
     })
 
 
+def test_generated_cpp_retains_only_consumed_observations_and_reuses_step_storage(tmp_path):
+    sources = []
+    for signals in (False, True):
+        project = tmp_path / str(signals).lower()
+        params = _quick("switching").replace(**{
+            "simulation.t_end": 1.0e-3,
+            "simulation.output.signals": signals,
+            "simulation.output.energy": False,
+        })
+        peslite.export(params, "cpp", project, name="case")
+        sources.append((project / "peslite.cpp").read_text(encoding="utf-8"))
+
+    pattern = re.compile(r"\b(?:double|Complex) (obs_[A-Za-z0-9_]+)\{\};")
+    private, public = ({name for name in pattern.findall(source)} for source in sources)
+    assert private < public
+    for source, names in zip(sources, (private, public)):
+        assert all(len(re.findall(rf"\b{re.escape(name)}\b", source)) >= 3 for name in names)
+
+    assert "std::vector<std::tuple<double, int, double>> u_vsc_carrier_edges;" in sources[0]
+    assert "auto& edges = u_vsc_carrier_edges;" in sources[0]
+    assert "edges.clear();" in sources[0]
+    assert "std::vector<std::tuple<double, int, double>> edges;" not in sources[0]
+    assert "State k0, k1, k2, k3, x;" in sources[0]
+    assert "State k0{}" not in sources[0]
+
+
 def test_sampled_measurements_reuse_the_parameterized_unit_adapter(monkeypatch):
-    from peslite.assembly.cpp import (_Expression, _ModelGenerator, _RuntimeParameters,
-                                      _make_unit_generator)
+    from peslite.assembly.cpp import (_CppGenerator, _ModelGenerator, _make_unit_generator,
+                                      _prepare_export)
 
     sim = peslite.Simulation(_quick("pwm_averaging"))
-    unit = sim.units["vsc"]
-    original_cfg, original_ctrl = unit.cfg, unit.ctrl
-    runtime = _RuntimeParameters(sim.p, ("base.v_ll_rms", "units.vsc.dclink.vdc_ref"))
-    generator = _make_unit_generator("vsc", unit, _ModelGenerator(sim, runtime))
+    original = sim.units["vsc"]
+    original_cfg, original_ctrl = original.cfg, original.ctrl
+    variables = ("base.v_ll_rms", "units.vsc.dclink.vdc_ref")
+    prepared, initializations = _prepare_export(sim, variables, False)
+    backend = _CppGenerator(prepared, "test", variables, initializations)
+    model = _ModelGenerator(prepared, backend.runtime, zoh_initial=backend.zoh_initial)
+    unit = prepared.units["vsc"]
+    generator = _make_unit_generator("vsc", unit, model)
     original = type(unit).control_inputs_from
     calls = []
 
@@ -241,14 +263,17 @@ def test_sampled_measurements_reuse_the_parameterized_unit_adapter(monkeypatch):
     assert len(calls) == 1
     assert calls[0][0] is generator.cfg
     assert calls[0][1] is generator.ctrl
-    assert unit.cfg is original_cfg and unit.ctrl is original_ctrl
-    scales = {"u_g": generator.cfg.base.v_phase_peak,
-              "i_c": generator.cfg.base.i_phase_peak, "u_dc": generator.cfg.dc_base.v}
-    for channel, scale in scales.items():
-        reading = _Expression(generator._adc_value(channel), inputs["meas." + channel].kind)
-        assert inputs["meas." + channel].code == (reading / scale).code
-    assert "parameters.param_base_v_ll_rms" in inputs["meas.u_g"].code
-    assert "parameters.param_units_vsc_dclink_vdc_ref" in inputs["meas.u_dc"].code
+    assert sim.units["vsc"].cfg is original_cfg and sim.units["vsc"].ctrl is original_ctrl
+    members = backend.runtime._parameter_members
+    dependencies = {
+        name: tuple(sorted({members[symbol]
+                            for symbol in backend.runtime.expression_symbols(value.code)
+                            if symbol in members}))
+        for name, value in inputs.items()
+    }
+    assert dependencies["meas.u_g"] == ("base.v_ll_rms",)
+    assert dependencies["meas.i_c"] == ("base.v_ll_rms",)
+    assert dependencies["meas.u_dc"] == ("units.vsc.dclink.vdc_ref",)
     assert generator.cfg.dc_base.i.default == pytest.approx(
         unit.cfg.base.s_base / unit.cfg.dclink.vdc_ref)
 
@@ -262,7 +287,7 @@ def test_export_preserves_system_factories_without_mutating_the_caller(tmp_path)
     def make_system(params):
         system = peslite.System(params)
         branch = system.units["vsc"].branch_f
-        branch.retune(1.8 * branch.L, branch.R)
+        branch.set_parameters(l=1.8 * branch.L, r=branch.R)
         calls.append(system)
         return system
 
@@ -367,8 +392,11 @@ def test_export_does_not_silently_lower_a_controller_subclass_as_its_parent(tmp_
         def __call__(self, t, measurement):
             raise RuntimeError("replacement controller boundary")
 
-    simulation = peslite.Simulation(_quick("pwm_averaging"),
-                                   parts={"vsc.ctrl": ModifiedController})
+    simulation = peslite.Simulation(_quick("pwm_averaging"), parts={
+        "vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=ModifiedController,
+        ),
+    })
     destination = tmp_path / "export"
     with pytest.raises(TypeError, match="ModifiedController.*no generator"):
         peslite.export(simulation, "cpp", destination)
@@ -415,7 +443,9 @@ def test_native_adapters_accept_inherited_behavior_and_read_modulator_settings(m
         "events.connect_vsc.ramp": 0.0,
     })
     simulation = peslite.Simulation(params, parts={
-        "vsc.ctrl": InheritedController,
+        "vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=InheritedController,
+        ),
         "vsc.modulator": lambda cfg: InheritedCarrier(cfg.pwm.f_sw, min_interval=minimum_interval),
         "solver": lambda cfg: InheritedSolver(cfg.simulation.solver.dt, cfg.simulation.solver.method),
     })
@@ -492,7 +522,7 @@ def test_fixed_solver_lowering_uses_the_shared_tableau(method, tmp_path):
 
 def test_native_continuous_control_feedback_checks_convergence(tmp_path):
     from test_control import _AffineFeedback  # noqa: F401 - Register the feedback loop used below.
-    from peslite.assembly.params import read_tree
+    from peslite.assembly.syntax import read_tree
 
     compiler = _compiler()
     if compiler is None:
@@ -637,7 +667,7 @@ def test_native_vsc_uses_the_same_measurement_binding_and_rms(mode, method, tmp_
     params = peslite.load(EXAMPLES / "gfl-example.pes").replace(**{
         "units.vsc.bridge.model": mode,
         "units.vsc.pwm.method": method,
-        "units.vsc.meas.sources": {"u_g": "grid.emf.e_g", "i_c": "vsc.branch_f.i"},
+        "units.vsc.meas.sources": {"u_g": "grid.voltage", "i_c": "vsc.branch_f.i"},
         "units.vsc.meas.rms": {"i_c": 1e-3},
         "units.vsc.protection.overcurrent.enable": False,
         "units.vsc.protection.undervoltage.enable": False,
@@ -756,6 +786,35 @@ def test_generated_cpp_runs_gfm_function_owned_power_filter(mode, tmp_path):
     expected = _final_csv(python_out / "ctrl.vsc.csv")
     actual = _final_csv(cpp_out / "ctrl.vsc.csv")
     assert max(abs(actual[key] - expected[key]) for key in ("id_pu", "iq_pu", "vd_pu", "vq_pu")) <= tolerance
+
+
+def test_generated_cpp_keeps_filtering_power_of_a_stopped_gfm(tmp_path):
+    """A stopped continuous synchronization law holds only its own dynamic states."""
+    compiler = _compiler()
+    if compiler is None:
+        pytest.skip("no C++17 compiler installed")
+    params = _quick_gfm("averaging").replace(**{
+        "units.vsc.ctrl.loops.PSC.power_filter.bandwidth": 50.0,
+        "events.stop_vsc": {"type": "disconnect", "target": "vsc", "t": 0.01},
+        "simulation.t_end": 0.02,
+    })
+    _source, cpp_out, python_out = _run_generated(params, tmp_path / "stop", compiler)
+
+    def rows(path):
+        with path.open(newline="", encoding="utf-8") as stream:
+            return {float(row["t"]): row for row in csv.DictReader(stream)}
+
+    expected, actual = rows(python_out / "states.csv"), rows(cpp_out / "states.csv")
+    assert actual.keys() == expected.keys()
+    p, v_int = "vsc.ctrl.PSC.p_pu", "vsc.ctrl.PSC.v_int_pu"
+    stopped, end = expected[0.01], expected[0.02]
+    assert abs(float(end[p])) < 0.1 * abs(float(stopped[p]))
+    assert float(end[v_int]) == pytest.approx(float(stopped[v_int]), rel=1e-3)
+    for t, row in expected.items():
+        for key in (p, "vsc.ctrl.PSC.q_pu", "vsc.ctrl.PSC.theta", v_int):
+            assert float(actual[t][key]) == pytest.approx(
+                float(row[key]), rel=1e-4, abs=1e-7
+            ), (t, key)
 
 
 @pytest.mark.parametrize("bridge_type,source,reference,load", (
@@ -1073,7 +1132,7 @@ def test_generated_cpp_matches_composite_wpt_switching_events(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    from peslite.assembly.params import read_tree
+    from peslite.assembly.syntax import read_tree
     tree = read_tree(EXAMPLES / "wpt-example.pes")
     for side in ("primary", "secondary"):
         tree["units"]["charger"][side]["bridge"] = {"model": "pwm_averaging"}
@@ -1291,7 +1350,7 @@ def test_generic_cpp_fallback_lowers_custom_equations_and_state_branches(tmp_pat
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    from peslite.assembly.params import read_tree
+    from peslite.assembly.syntax import read_tree
     tree = read_tree(EXAMPLES / "gfl-example.pes")
     tree["elements"] = {"conditional": {
         "type": "test_conditional_element",
@@ -1402,3 +1461,28 @@ def test_generated_cpp_runtime_parameters(tmp_path):
     )
     assert rejected.returncode == 1
     assert "parameter 'units.vsc.ctrl.references.q_ref_pu' is not variable" in rejected.stderr
+
+
+def test_output_stages_share_symbolic_network_elimination(monkeypatch, tmp_path):
+    from peslite.assembly import cpp
+
+    counts = {"factorizations": 0, "traces": 0}
+    factor = cpp._SymbolicFactors.__init__
+    trace = cpp._ModelGenerator._trace_dynamic_netlist
+
+    def counted_factor(self, *args, **kwargs):
+        counts["factorizations"] += 1
+        factor(self, *args, **kwargs)
+
+    def counted_trace(self, *args, **kwargs):
+        counts["traces"] += 1
+        return trace(self, *args, **kwargs)
+
+    monkeypatch.setattr(cpp._SymbolicFactors, "__init__", counted_factor)
+    monkeypatch.setattr(cpp._ModelGenerator, "_trace_dynamic_netlist", counted_trace)
+    params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **{
+        "simulation.progress.enable": False,
+        "simulation.energy_check": "off",
+    })
+    peslite.export(params, "cpp", tmp_path)
+    assert 0 < counts["factorizations"] < counts["traces"]

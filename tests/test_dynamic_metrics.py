@@ -45,6 +45,25 @@ def test_missing_step_or_incomplete_response_is_flagged_not_fabricated():
     assert incomplete.settling_time is None
 
 
+def test_settling_dwell_requires_enough_observation_after_entering_the_band():
+    t = np.arange(6, dtype=float)
+    late = [0.0, 0.4, 0.8, 0.95, 0.97, 1.0]
+    assert dynamic_performance(t, late, reference=1, initial=0).settling_time == 5.0
+
+    unresolved = dynamic_performance(
+        t, late, reference=1, initial=0, settling_dwell=1.0,
+    )
+    assert unresolved.settling_time is None
+    assert "settling_dwell_unobserved" in unresolved.flags
+
+    settled = dynamic_performance(
+        t, [0.0, 0.5, 0.9, 0.99, 1.0, 1.0], reference=1, initial=0,
+        settling_dwell=2.0,
+    )
+    assert settled.settling_time == 3.0
+    assert settled.to_dict()["conditions"]["settling_dwell_s"] == 2.0
+
+
 def test_time_varying_reference_keeps_tracking_metrics_but_rejects_step_metrics():
     t = np.linspace(0, 1, 101)
     ref = 2 + t
@@ -65,3 +84,8 @@ def test_time_varying_reference_keeps_tracking_metrics_but_rejects_step_metrics(
 def test_invalid_measurements_are_rejected(t, y):
     with pytest.raises(ValueError):
         dynamic_performance(t, y, reference=1)
+
+
+def test_negative_settling_dwell_is_rejected():
+    with pytest.raises(ValueError, match="settling_dwell"):
+        dynamic_performance([0, 1, 2], [0, 0.5, 1], reference=1, settling_dwell=-1)

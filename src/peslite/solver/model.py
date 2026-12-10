@@ -19,11 +19,14 @@ import linecache
 import math
 import numbers
 import re
+import sys
 import weakref
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import Field, dataclass, field
+from functools import lru_cache
 from types import MethodType
-from typing import Any, Callable, ClassVar, Iterable, Mapping, Protocol, Sequence, runtime_checkable
+from typing import (Any, Callable, ClassVar, Iterable, Mapping, Protocol, Sequence,
+                    get_args, get_origin, get_type_hints, runtime_checkable)
 
 import numpy as np
 from numpy.typing import NDArray
@@ -34,7 +37,7 @@ from . import energy as _energy
 from .differentiation import directional_derivative
 from .timing import TIME_EPS, PeriodicClock
 
-__all__ = ["ConfigError", "LocatedZero", "Bag", "Empty", "OutputMethod", "Subsystem",
+__all__ = ["ConfigError", "LocatedZero", "Bag", "Empty", "record_type", "OutputMethod", "Subsystem",
            "BlackBoxSubsystem", "Model", "SolverCheck", "SolverRegion", "SpectralBound",
            "GroupPlan", "Stateful", "StateRegistry", "join", "gather", "scatter", "flatten", "resolve",
            "expand_aliases", "assign"]
@@ -44,6 +47,61 @@ __all__ = ["ConfigError", "LocatedZero", "Bag", "Empty", "OutputMethod", "Subsys
 
 class ConfigError(ValueError):
     """Invalid model or solver configuration."""
+
+
+def _resolved_hints(cls: type) -> dict[str, Any]:
+    """Type hints of ``cls``, resolved in the modules and namespaces of its whole MRO."""
+    namespace, localns = {}, {}
+    for base in reversed(cls.__mro__):
+        namespace.update(vars(sys.modules[base.__module__]))
+        localns.update(vars(base))
+    return get_type_hints(cls, globalns=namespace, localns=localns)
+
+
+def _parameter_type(cls: type, *, type_name: str | None = None) -> type:
+    """Make a plain parameter declaration immutable and keyword-only.
+
+    Existing dataclasses keep their established constructor contract. New component, loop and
+    event parameter declarations need only annotations and defaults; every registration and
+    syntax-construction path applies this policy once.
+    """
+    if not isinstance(cls, type):
+        raise TypeError("parameters must be declared by a class")
+    if cls.__dict__.get("_peslite_parameter_type", False):
+        return cls
+    parameters = cls.__dict__.get("__dataclass_params__")
+    if parameters is not None:
+        if not parameters.frozen:
+            raise TypeError(f"{cls.__name__} parameters must be frozen")
+    else:
+        annotations = cls.__dict__.get("__annotations__", {})
+        if type_name is not None and "type" not in annotations:
+            cls.__annotations__ = {"type": str, **annotations}
+            cls.type = field(default=type_name, metadata={"structural": True})
+        for base in cls.__bases__:
+            if base is not object and getattr(base, "__annotations__", None):
+                _parameter_type(base)
+
+    def visit(annotation: Any) -> None:
+        origin = get_origin(annotation)
+        if origin is not None:
+            for argument in get_args(annotation):
+                visit(argument)
+        elif (isinstance(annotation, type)
+              and annotation is not cls
+              and (any(isinstance(value, Field) for value in vars(annotation).values())
+                   or annotation.__name__ == "Params"
+                   or (annotation.__module__ == cls.__module__
+                       and annotation.__qualname__.startswith(cls.__qualname__ + ".")))
+              and getattr(annotation, "__annotations__", None)):
+            _parameter_type(annotation)
+
+    for annotation in _resolved_hints(cls).values():
+        visit(annotation)
+    if parameters is None:
+        cls = dataclass(frozen=True, kw_only=True)(cls)
+    cls._peslite_parameter_type = True
+    return cls
 
 
 def commutation_tolerance(t: float) -> float:
@@ -69,10 +127,9 @@ class LocatedZero:
         return value - self.residual
 
     def margin(self, value: float, tolerance: float = 0.0) -> float:
-        """Nonnegative while ``value`` keeps ``sign``, or (sign 0) stays within ``tolerance`` of
-        its located zero."""
+        """Nonnegative while ``value`` remains within ``tolerance`` of its valid half-line."""
         offset = value - self.residual
-        return self.sign * offset if self.sign else tolerance - abs(offset)
+        return tolerance + self.sign * offset if self.sign else tolerance - abs(offset)
 
     def locate(self, value: float, sign: float) -> None:
         """Record a located zero with residual ``value``; the signal continues with ``sign``."""
@@ -121,6 +178,12 @@ class Empty(Bag):
     """Record with no fields."""
 
     __slots__ = ()
+
+
+@lru_cache(maxsize=None)
+def record_type(name: str, fields: tuple[str, ...]) -> type[Bag]:
+    """Return one shared fixed-record class for a name and ordered field layout."""
+    return type(name, (Bag,), {"__slots__": fields})
 
 
 def _record_fields(record: Any) -> tuple[str, ...]:
@@ -228,8 +291,8 @@ def _black_box_record(
     for name, value in entries:
         if not isinstance(value, numbers.Number):
             raise TypeError(f"{label} field {name!r} must have a scalar numeric initial value")
-    record_type = type(f"_BlackBox_{label}", (Bag,), {"__slots__": names})
-    return names, record_type(**dict(entries))
+    record_class = record_type(f"_BlackBox_{label}", names)
+    return names, record_class(**dict(entries))
 
 
 def _black_box_values(record: Any, names: Sequence[str]) -> NDArray:
@@ -1117,10 +1180,11 @@ class _AlgebraicLoop:
         r0 = y0 - x0
         scale = max(1.0, abs(x0), abs(y0))
         inverse = self._inverse
-        if abs(r0) <= atol + rtol * scale and inverse is not None:
-            corrected = x0 - inverse * r0
-            if cmath.isfinite(corrected) and abs(corrected - x0) <= limit * scale:
-                sweep(t, corrected)
+        if abs(r0) <= atol + rtol * scale:
+            if inverse is not None:
+                corrected = x0 - inverse * r0
+                if cmath.isfinite(corrected) and abs(corrected - x0) <= limit * scale:
+                    sweep(t, corrected)
             return
         x1 = x0 - inverse * r0 if inverse is not None else y0
         if not cmath.isfinite(x1) or abs(x1 - x0) > limit * scale:
@@ -1457,6 +1521,7 @@ class SolverRegion:
 
     selectors: tuple[bool, ...]
     coefficient_ranges: tuple[tuple[float, float] | None, ...]
+    coefficient_guarantees: tuple[bool, ...]
     spectral_bound: float
 
 
@@ -1599,13 +1664,9 @@ class Model:
                 raise TypeError(
                     f"{type(sub).__name__} does not satisfy the Subsystem protocol "
                     "(needs state/input/output, state_names, outputs_need_inputs, set_outputs, rhs)")
-        from .netlist import prepare_device
-        for sub in subsystems:
-            rhs = getattr(getattr(sub, "rhs", None), "__func__", None)
-            if (callable(getattr(type(sub), "network", None))
-                    and getattr(rhs, "_peslite_device_adapter", False)
-                    and not hasattr(sub, "_device_circuit")):
-                prepare_device(sub)
+            prepare = getattr(type(sub), "prepare_model", None)
+            if callable(prepare):
+                prepare(sub)
         self.subsystems: list[Subsystem] = list(subsystems)
         self.connections = dict(connections)
         self.zoh_connections = dict(zoh_connections or {})
@@ -1713,25 +1774,23 @@ class Model:
     def _build_state_layout(self) -> None:
         """Map every state field to a slice of the flat real vector."""
         ops: list[tuple[Any, str, int, bool]] = []
-        index = 0
-        for sub in self.subsystems:
-            for name in sub.state_names:
-                value = getattr(sub.state, name)
-                is_complex = isinstance(value, complex)
-                ops.append((sub.state, name, index, is_complex))
-                index += 2 if is_complex else 1
-        self._state_ops = tuple(ops)
-        self.n_states = index
-        # per-subsystem packing of the rhs return values
         rhs_layout = []
+        self._state_slices: dict[tuple[int, str], slice] = {}
+        index = 0
         for sub in self.subsystems:
             entries = []
             for name in sub.state_names:
-                for st, nm, idx, is_c in ops:
-                    if st is sub.state and nm == name:
-                        entries.append((idx, is_c))
-                        break
+                is_complex = isinstance(getattr(sub.state, name), complex)
+                ops.append((sub.state, name, index, is_complex))
+                state_slice = self._state_slices.setdefault(
+                    (id(sub.state), name),
+                    slice(index, index + (2 if is_complex else 1)),
+                )
+                entries.append((state_slice.start, is_complex))
+                index += 2 if is_complex else 1
             rhs_layout.append((sub, tuple(entries)))
+        self._state_ops = tuple(ops)
+        self.n_states = index
         self._rhs_layout = tuple(rhs_layout)
         self._state_entries = {
             id(subsystem): (subsystem, entries)
@@ -1897,6 +1956,13 @@ class Model:
         # Reuse the scheduling pass: DAGs need neither SCC analysis nor a condensed graph.
         graph = _dependency_plan(dependencies)
         order, residual = list(graph.order), graph.residual
+        output_nodes = dict(producers)
+        for sub in self.subsystems:
+            node = legacy.get(id(sub))
+            if node is not None:
+                output_nodes.update(
+                    ((id(sub), field), node) for field in _public_fields(sub.output)
+                )
         if residual:
             # Residual nodes can be downstream of a loop. Only cyclic SCCs become solver groups.
             components = _ordered_components(graph)
@@ -1950,6 +2016,9 @@ class Model:
 
             operations, owners, dependencies, rhs_required = (
                 compact_ops, compact_owners, compact_deps, compact_rhs)
+            output_nodes = {
+                key: component_of[node] for key, node in output_nodes.items()
+            }
             graph = _dependency_plan(dependencies)
             order, residual = list(graph.order), graph.residual
             if residual:
@@ -1962,7 +2031,6 @@ class Model:
             if rhs_required[node]:
                 for dependency in dependencies[node]:
                     rhs_required[dependency] = True
-        self.dependency_plan = graph
         position = {node: i for i, node in enumerate(order)}
         self._plan = tuple(operations[i] for i in order)
         self._plan_rhs = tuple(rhs_required[i] for i in order)
@@ -1970,6 +2038,9 @@ class Model:
         self._plan_dependencies = tuple(
             tuple(position[d] for d in sorted(dependencies[i])) for i in order
         )
+        self._output_plan_nodes = {
+            key: position[node] for key, node in output_nodes.items()
+        }
         self.algebraic_loops = tuple(
             operations[i][1] for i in order if operations[i][0] == "algebraic"
         )
@@ -1983,12 +2054,59 @@ class Model:
                 affected.add(i)
         self._zoh_plan = tuple(sorted(affected))
 
+    def _operation_closure(self, seeds: Sequence[int]) -> tuple[int, ...]:
+        """Return plan operations required by ``seeds``, in execution order."""
+        needed = set(seeds)
+        pending = list(needed)
+        while pending:
+            for dependency in self._plan_dependencies[pending.pop()]:
+                if dependency not in needed:
+                    needed.add(dependency)
+                    pending.append(dependency)
+        return tuple(sorted(needed))
+
+    def output_evaluator(
+        self, requirements: Sequence[tuple[Any, str]],
+    ) -> Callable[[float, NDArray[np.float64]], None]:
+        """Compile the minimal output plan producing the requested public fields."""
+        nodes = []
+        for subsystem, field in requirements:
+            node = self._output_plan_nodes.get((id(subsystem), field))
+            if node is None:
+                if subsystem.output is subsystem.state and hasattr(subsystem.output, field):
+                    continue
+                name = next((name for name, item in zip(self.names, self.subsystems)
+                             if item is subsystem), None)
+                if name is None:
+                    raise KeyError("an output requirement is not a model subsystem") from None
+                raise KeyError(f"{name}.output.{field}: no output producer")
+            nodes.append(node)
+        selected = self._operation_closure(nodes)
+        env: dict[str, Any] = {}
+        emitter = _PlanCodeEmitter(env)
+        load = [
+            emitter.put(
+                state, name,
+                f"complex(v[{index}], v[{index + 1}])" if complex_value else f"v[{index}]",
+            )
+            for state, name, index, complex_value in self._state_ops
+        ]
+        plan = [
+            line
+            for index in selected
+            for line in emitter.operation(self._plan[index])
+        ]
+        _compile_straight_line(
+            env, "<peslite selected outputs>", (("evaluate(t, v)", [*load, *plan]),)
+        )
+        return env["evaluate"]
+
     def _compile(self) -> None:
         """Generate and compile ``_load``, ``_outputs``, ``rhs_list`` (source in ``compiled_source``)."""
         owners = {id(s): n for n, s in zip(self.names, self.subsystems)}
         env: dict[str, Any] = {}
         emitter = _PlanCodeEmitter(env)
-        ref, put = emitter.ref, emitter.put
+        put = emitter.put
         load = [put(st, name, f"complex(v[{idx}], v[{idx + 1}])" if is_c else f"v[{idx}]")
                 for st, name, idx, is_c in self._state_ops]
 
@@ -2075,19 +2193,9 @@ class Model:
             if any(st is m.state for m in members):
                 mask[idx:idx + (2 if is_c else 1)] = True
 
-        def closure(seeds):
-            needed = set(seeds)
-            pending = list(needed)
-            while pending:
-                for dep in self._plan_dependencies[pending.pop()]:
-                    if dep not in needed:
-                        needed.add(dep)
-                        pending.append(dep)
-            return tuple(self._plan[i] for i in sorted(needed))
-
         member_ops = [i for i, (owners, _) in enumerate(self._plan_owners)
                       if any(id(owner) in member_ids for owner in owners)]
-        plan = closure(member_ops)
+        plan = tuple(self._plan[i] for i in self._operation_closure(member_ops))
         own = tuple(item for item, (owners, srcs) in zip(self._plan, self._plan_owners)
                     if any(id(owner) in member_ids for owner in owners)
                     and (item[0] in ("output", "algebraic")
@@ -2098,7 +2206,7 @@ class Model:
                     and any(id(x) not in member_ids for x in srcs)]
         inputs = tuple(self._plan[i] for i in boundary)
         # only the stages producing boundary signals
-        feed = closure(boundary)
+        feed = tuple(self._plan[i] for i in self._operation_closure(boundary))
         rhs = tuple((sub, entries) for sub, entries in self._rhs_layout if entries and id(sub) in member_ids)
         return GroupPlan(tuple(members), mask, plan, own, feed, inputs, rhs)
 
@@ -2214,10 +2322,10 @@ class Model:
 
     def state_slice(self, sub: Subsystem, name: str) -> slice:
         """Position of a subsystem's state field in the flat vector."""
-        for st, nm, idx, is_c in self._state_ops:
-            if st is sub.state and nm == name:
-                return slice(idx, idx + (2 if is_c else 1))
-        raise KeyError(f"{type(sub).__name__} has no state {name!r}")
+        try:
+            return self._state_slices[id(sub.state), name]
+        except KeyError:
+            raise KeyError(f"{type(sub).__name__} has no state {name!r}") from None
 
     # --------------------------------------------------------- evaluation
     def set_zoh_input(

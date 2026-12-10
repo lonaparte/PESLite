@@ -57,10 +57,10 @@ equations. Directed `input` and `output` records are reserved for control and si
 
 ## Control
 
-Each loop owns its parameter schema, typed ports, state and sampled/continuous update. `ControlGraph`
-checks wiring and creates an execution plan. Sampled graphs require an explicit delay to break a
-cycle; continuous graphs identify strongly connected loop groups and solve only those cyclic
-groups iteratively.
+Each loop owns its parameter schema, typed ports, state and sampled/continuous update. Control
+assembly checks wiring and creates a `ControlGraph` execution plan. Sampled graphs require an
+explicit delay to break a cycle; continuous graphs identify strongly connected loop groups and
+solve only those cyclic groups iteratively.
 
 The graph has one typed, directed boundary. Its input ports are measured feedback signals
 (`meas.*`) and controller references (`references.*`). Its output schema belongs to the attached

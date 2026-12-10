@@ -13,7 +13,7 @@ import sys
 import threading
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .preview_cache import PreviewLayoutCache
 from .workspace import Workspace, WorkspaceError
@@ -45,7 +45,7 @@ def _native_preview(text: str, path: Path) -> dict[str, Any]:
             "range": {"start": {"line": line, "column": column},
                       "end": {"line": line, "column": column + 1}},
         })
-    return {"format": "native", "model": None, "fields": [],
+    return {"format": "native", "model": None,
             "diagnostics": diagnostics, "source": text}
 
 
@@ -60,13 +60,64 @@ class SimulationProcess:
         self.log: deque[str] = deque(maxlen=300)
         self._lock = threading.RLock()
 
-    def start(self, name: str, *, trust_addons: bool = False) -> dict:
-        path = self.workspace.path(name, suffixes={".pes", ".pesdbg"})
+    def command(self, name: str, *, trust_addons: bool = False,
+                action: str | None = None, finding: str | None = None,
+                skip_events: bool = False,
+                loop_options: Mapping[str, Any] | None = None) -> list[str]:
+        """Validate one run request and return its CLI command."""
+        suffixes = {".json"} if action is not None else {".pes", ".pesdbg"}
+        path = self.workspace.path(name, suffixes=suffixes)
         if not path.is_file():
-            raise WorkspaceError("select an existing .pes or .pesdbg file")
+            raise WorkspaceError("select an existing simulation, debug plan, or debug report")
         model = path
         command = [self.python, "-m", "peslite.cli"]
-        if path.suffix == ".pesdbg":
+        if action is not None:
+            if action not in {"zoom", "loops"}:
+                raise WorkspaceError(f"unknown debug run action: {action}")
+            report = self.workspace.json_document(name)["document"]
+            if (not isinstance(report, dict) or report.get("schema") != "peslite.debug/v1"
+                    or path.name != "report.json"):
+                raise WorkspaceError("debug actions require a PESLite debug report")
+            model = Path(report.get("model", {}).get("path", "")).resolve()
+            if (not model.is_relative_to(self.workspace.root) or model.suffix != ".pes"
+                    or not model.is_file()):
+                raise WorkspaceError("the debug report model is outside the workspace")
+            expected = self.workspace.root / "output" / model.stem / "debug" / path.parent.name
+            if path.parent != expected:
+                raise WorkspaceError("the report is not in this model's debug history")
+            model_name = model.relative_to(self.workspace.root).as_posix()
+            command.extend(("debug", action, str(model), path.parent.name))
+            if action == "zoom" and finding:
+                if not isinstance(finding, str):
+                    raise WorkspaceError("the debug finding must be text")
+                command.extend(("--finding", finding))
+            if action == "loops" and skip_events:
+                command.append("--skip-events")
+            if action == "loops":
+                if loop_options is not None and not isinstance(loop_options, Mapping):
+                    raise WorkspaceError("loop options must be a mapping")
+                options = dict(loop_options or {})
+                stages = options.pop("stage", ())
+                if isinstance(stages, str):
+                    stages = (stages,)
+                if not isinstance(stages, (list, tuple)) \
+                        or any(not isinstance(stage, str) or not stage for stage in stages):
+                    raise WorkspaceError("loop stages must be nonempty text")
+                for stage in stages:
+                    command.extend(("--stage", stage))
+                flags = {
+                    "at": "--at", "period": "--period", "step": "--step",
+                    "periods": "--periods", "overshoot": "--overshoot",
+                    "settlingBand": "--settling-band",
+                }
+                unknown = set(options) - set(flags)
+                if unknown:
+                    raise WorkspaceError(f"unknown loop options: {sorted(unknown)}")
+                for key, flag in flags.items():
+                    value = options.get(key)
+                    if value is not None:
+                        command.extend((flag, str(value)))
+        elif path.suffix == ".pesdbg":
             from ..addons.functions.debug import read_debug_plan
             plan = read_debug_plan(path)
             model, model_name = _debug_model(self.workspace, path, plan)
@@ -76,6 +127,15 @@ class SimulationProcess:
             command.append(str(path))
         if self.workspace.has_project_addons(model_name) and not trust_addons:
             raise WorkspaceError("project-local PESaddons execute Python code; explicit trust is required")
+        return command
+
+    def start(self, name: str, *, trust_addons: bool = False,
+              action: str | None = None, finding: str | None = None,
+              skip_events: bool = False,
+              loop_options: Mapping[str, Any] | None = None) -> dict:
+        command = self.command(name, trust_addons=trust_addons, action=action,
+                               finding=finding, skip_events=skip_events,
+                               loop_options=loop_options)
         with self._lock:
             if self.process is not None and self.process.poll() is None:
                 raise WorkspaceError("another simulation is already running")
@@ -133,14 +193,6 @@ class Host:
             return {"files": self.files.tree(name)}
         if method == "file.read":
             return self.files.read(name)
-        if method == "file.write":
-            return self.files.write(name, params["text"], params.get("version"))
-        if method == "file.create":
-            return self.files.write(name, params.get("text", ""), None, create=True)
-        if method == "file.rename":
-            return self.files.rename(params["source"], params["destination"], params["version"])
-        if method == "file.delete":
-            return self.files.delete(name, params["version"])
         if method == "csv.read":
             return self.files.csv(name, offset=int(params.get("offset", 0)),
                                   stride=int(params.get("stride", 1)),
@@ -149,6 +201,8 @@ class Host:
                                                if params.get("byteOffset") is not None else None))
         if method == "summary.read":
             return self.files.summary(name)
+        if method == "json.read":
+            return self.files.json_document(name)
         if method == "debug.inspect":
             target = self.files.path(name, suffixes={".pesdbg"})
             text = params.get("text")
@@ -164,7 +218,7 @@ class Host:
                     )
                 from ..assembly.addons import register_project
                 register_project(model)
-            from ..assembly.params import _load_case
+            from ..assembly.syntax import _load_case
             configured, _interface = _load_case(model)
             prepared = prepare_debug(configured, plan, directory=target.parent)
             source = self.files.read(model_name)["text"]
@@ -173,7 +227,7 @@ class Host:
                 "preview": _native_preview(source, model),
                 "operations": [
                     {"kind": item.kind, "source": item.source, "target": item.target,
-                     "path": item.path, "value": item.value}
+                     "path": item.path, "value": item.value, "scope": item.scope}
                     for item in plan.operations
                 ],
                 "sources": list(plan.sources), "probes": dict(plan.probes),
@@ -190,16 +244,13 @@ class Host:
         if method == "preview.layout.clear":
             self.preview_cache.clear()
             return {"cleared": True}
-        if method in {"preview", "parameter.patch", "component.add", "component.remove",
-                      "connection.rewire"}:
+        if method == "preview":
             target = self.files.path(name, suffixes={".pes"})
             text = params.get("text")
             if not isinstance(text, str):
                 raise WorkspaceError("preview requires source text")
             from ..assembly.syntax import is_native_source
             if is_native_source(text):
-                if method != "preview":
-                    raise WorkspaceError("new-syntax schematics must be edited in source text")
                 return _native_preview(text, target)
             if params.get("trustAddons") is True and self.files.has_project_addons(name):
                 from ..assembly.addons import register_project
@@ -208,27 +259,22 @@ class Host:
                 if (self.files.root / "PESaddons").is_dir():
                     register_project(self.files.root / "workspace.pes")
                 register_project(target)
-            from .legacy_yaml import (
-                validated_add_component as legacy_yaml_add_component,
-                validated_patch as legacy_yaml_patch,
-                preview as legacy_yaml_preview,
-                validated_remove_component as legacy_yaml_remove_component,
-                validated_rewire as legacy_yaml_rewire,
-            )
-            if method == "parameter.patch":
-                return {"edit": legacy_yaml_patch(text, target, params["key"], params["value"])}
-            if method == "component.add":
-                return {"edit": legacy_yaml_add_component(
-                    text, target, params["section"], params["name"], params["definition"])}
-            if method == "component.remove":
-                return {"edit": legacy_yaml_remove_component(
-                    text, target, params["section"], params["name"])}
-            if method == "connection.rewire":
-                return {"edit": legacy_yaml_rewire(
-                    text, target, params["key"], params["target"])}
+            from .legacy_yaml import preview as legacy_yaml_preview
             return legacy_yaml_preview(text, target)
+        if method == "run.command":
+            return {"command": self.runs.command(
+                name, trust_addons=params.get("trustAddons") is True,
+                action=params.get("action"), finding=params.get("finding"),
+                skip_events=params.get("skipEvents") is True,
+                loop_options=params.get("loopOptions"),
+            )}
         if method == "run.start":
-            return self.runs.start(name, trust_addons=params.get("trustAddons") is True)
+            return self.runs.start(
+                name, trust_addons=params.get("trustAddons") is True,
+                action=params.get("action"), finding=params.get("finding"),
+                skip_events=params.get("skipEvents") is True,
+                loop_options=params.get("loopOptions"),
+            )
         if method == "run.stop":
             return self.runs.stop()
         if method == "run.status":

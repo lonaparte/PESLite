@@ -1,7 +1,7 @@
-"""All protection decisions and the trip latch of one converter unit.
+"""Protection control shared by AC and DC converters.
 
-Protection is owned by the unit.  Fast criteria and sampled criteria run on different clocks, but
-they feed the same latch and the same physical trip action.  Quantities passed to this module are
+Protection shares the control boundary with regulation. Fast and sampled criteria run on different
+clocks, but feed the same latch and physical trip command. Quantities passed to this module are
 already in pu except for time (s) and frequency deviation (Hz).
 """
 
@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, Mapping, Optional, Sequence
 
-from ..control.blocks import HoldTimer, MovingWindow, peak_abs
+from .blocks import HoldTimer, MovingWindow, peak_abs
 from ..solver.model import _real, gather, scatter
 
 __all__ = ["Protection", "ProtectionSample", "TripEvent", "ProtectionStats"]
@@ -58,8 +58,8 @@ class Protection:
     """Protection subsystem of a unit.
 
     :meth:`check_fast` runs at PWM switching/load edges. :meth:`check_sampled` runs once per
-    controller interrupt.  Both latch the same :attr:`trip`; the owning unit performs the physical
-    gate, breaker and DC-source action.
+    controller interrupt. Both latch the same :attr:`trip`; assembly applies it to the physical
+    gate, breaker and source boundaries.
     """
 
     def __init__(self, cfg: Any, T: float, i_base: float, *, rms_available: bool = False) -> None:

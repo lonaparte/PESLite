@@ -22,8 +22,9 @@ from typing import Any, Callable, ClassVar
 import numpy as np
 
 from ...control.blocks import abc2complex
+from ...assembly.control import register_loop_type
 from ...control.loops import (ANGLE, DUTY_RATIO, ENABLE, FREQUENCY, I, I_AB, SI_CURRENT,
-                              SI_VOLTAGE, V, V_AB, Loop, register_loop_type)
+                              SI_VOLTAGE, V, V_AB, ExperimentChannel, Loop, LoopExperiment)
 from ...solver.model import ConfigError
 from ...solver.timing import TIME_EPS, PeriodicClock
 
@@ -1739,12 +1740,13 @@ class _RLCurrentPrediction:
         return LinearModel(A, B, C, np.r_[offset, np.zeros(m)])
 
 
-@dataclass(frozen=True, kw_only=True)
 class _PredictiveCurrentParams:
     """Parameters shared by scalar and three-phase predictive current loops."""
 
-    period: float | None = None
-    algorithm: str = field(default="ccs", metadata={"runtime": False})
+    period: float | None = field(default=None, metadata={"structural": True})
+    algorithm: str = field(
+        default="ccs", metadata={"runtime": False, "choices": ("ccs", "fcs")},
+    )
     prediction_horizon: int = field(default=3, metadata={"runtime": False})
     control_horizon: int | None = field(default=None, metadata={"runtime": False})
     tracking_weight: Any = 1.0
@@ -1758,50 +1760,160 @@ class _PredictiveCurrentParams:
     max_evaluations: int = 10000
     tolerance: float = 1e-9
     feasibility_tolerance: float = 1e-7
-    fallback: str = "hold"
+    fallback: str = field(default="hold", metadata={"choices": ("hold", "fixed", "block")})
     fallback_input: list[float] | None = field(default=None, metadata={"runtime": False})
 
-    def __post_init__(self) -> None:
-        if self.algorithm not in ("ccs", "fcs"):
-            raise ConfigError("algorithm must be 'ccs' or 'fcs'")
-        if self.fallback not in ("hold", "fixed", "block"):
-            raise ConfigError("fallback must be 'hold', 'fixed' or 'block'")
-        if not (math.isfinite(self.input_min) and math.isfinite(self.input_max)
-                and 0.0 <= self.input_min < self.input_max <= 1.0):
-            raise ConfigError("input bounds must satisfy 0 <= input_min < input_max <= 1")
-        for name in ("current_min", "current_max"):
-            value = getattr(self, name)
-            if (value is not None
-                    and (not math.isfinite(value)
-                         or hasattr(value, "_peslite_numeric_value")
-                         and not np.isfinite(value))):
-                raise ConfigError(f"{name} must be finite")
-        if (self.current_min is not None and self.current_max is not None
-                and self.current_min > self.current_max):
-            raise ConfigError("current_min must not exceed current_max")
-        _positive_configuration(self.prediction_horizon, "prediction_horizon", integer=True)
-        if self.control_horizon is not None:
-            _positive_configuration(self.control_horizon, "control_horizon", integer=True)
-            if self.control_horizon > self.prediction_horizon:
-                raise ConfigError("control_horizon must not exceed prediction_horizon")
-        _positive_configuration(self.max_iterations, "max_iterations", integer=True)
-        _positive_configuration(self.max_evaluations, "max_evaluations", integer=True)
-        _positive_configuration(self.tolerance, "tolerance")
-        _positive_configuration(self.feasibility_tolerance, "feasibility_tolerance")
-        for name in ("tracking_weight", "input_weight", "rate_weight"):
-            _scalar_weight_configuration(getattr(self, name), name)
-        if (self.algorithm == "fcs"
-                and self.input_min * (1.0 - self.input_max) != 0.0):
+
+def _validate_predictive_config(cfg: Any) -> None:
+    if not (math.isfinite(cfg.input_min) and math.isfinite(cfg.input_max)
+            and 0.0 <= cfg.input_min < cfg.input_max <= 1.0):
+        raise ConfigError("input bounds must satisfy 0 <= input_min < input_max <= 1")
+    for name in ("current_min", "current_max"):
+        value = getattr(cfg, name)
+        if (value is not None
+                and (not math.isfinite(value)
+                     or hasattr(value, "_peslite_numeric_value")
+                     and not np.isfinite(value))):
+            raise ConfigError(f"{name} must be finite")
+    if (cfg.current_min is not None and cfg.current_max is not None
+            and cfg.current_min > cfg.current_max):
+        raise ConfigError("current_min must not exceed current_max")
+    _positive_configuration(cfg.prediction_horizon, "prediction_horizon", integer=True)
+    if cfg.control_horizon is not None:
+        _positive_configuration(cfg.control_horizon, "control_horizon", integer=True)
+        if cfg.control_horizon > cfg.prediction_horizon:
+            raise ConfigError("control_horizon must not exceed prediction_horizon")
+    _positive_configuration(cfg.max_iterations, "max_iterations", integer=True)
+    _positive_configuration(cfg.max_evaluations, "max_evaluations", integer=True)
+    _positive_configuration(cfg.tolerance, "tolerance")
+    _positive_configuration(cfg.feasibility_tolerance, "feasibility_tolerance")
+    for name in ("tracking_weight", "input_weight", "rate_weight"):
+        _scalar_weight_configuration(getattr(cfg, name), name)
+    if (cfg.algorithm == "fcs" and cfg.input_min * (1.0 - cfg.input_max) != 0.0):
+        raise ConfigError("input bounds exclude every finite control action")
+    if cfg.fallback_input is not None:
+        for value in cfg.fallback_input:
+            if (not isinstance(value, Real) or not math.isfinite(value)
+                    or not 0.0 <= value <= 1.0
+                    or not cfg.input_min <= value <= cfg.input_max
+                    or cfg.algorithm == "fcs" and value not in (0.0, 1.0)):
+                raise ConfigError("fallback_input must contain finite admissible commands")
+
+
+class _CCSCurrentStrategy:
+    """Continuous-control-set optimizer bound to one predictive-current loop."""
+
+    discrete_history = False
+
+    def __init__(self, owner, unit):
+        cfg = owner.cfg
+        plant = _RLCurrentPrediction(
+            _numerical_configuration(owner.plant.L),
+            _numerical_configuration(owner.plant.R),
+            _numerical_configuration(owner.plant.period),
+            _numerical_configuration(owner.plant.delay),
+            owner.plant.voltage_map,
+            blocked_min=owner.plant.blocked_min,
+        )
+        template = plant.model(
+            _numerical_configuration(unit.dclink.vdc_ref), np.zeros(owner.n_current),
+            np.zeros(owner.n_current), np.zeros(owner.n_current), previous_applied=True,
+        )
+        self.default_input = np.full(
+            owner.n_input, _numerical_configuration(cfg.input_min), dtype=float,
+        )
+        self.optimizer = CCSMPC(
+            template, _numerical_configuration(cfg.prediction_horizon),
+            (_numerical_configuration(cfg.control_horizon)
+             if cfg.control_horizon is not None else None),
+            tracking_weight=_numerical_configuration(cfg.tracking_weight),
+            input_weight=_numerical_configuration(cfg.input_weight),
+            rate_weight=_numerical_configuration(cfg.rate_weight),
+            input_bounds=(_numerical_configuration(cfg.input_min),
+                          _numerical_configuration(cfg.input_max)),
+            output_bounds=(
+                -np.inf if cfg.current_min is None
+                else _numerical_configuration(cfg.current_min),
+                np.inf if cfg.current_max is None
+                else _numerical_configuration(cfg.current_max),
+            ), max_iterations=_numerical_configuration(cfg.max_iterations),
+            tolerance=_numerical_configuration(cfg.tolerance),
+            feasibility_tolerance=_numerical_configuration(cfg.feasibility_tolerance),
+        )
+
+    def solve(self, state, reference, previous, models):
+        return self.optimizer.solve(state, reference, previous, models=models)
+
+    @staticmethod
+    def admissible(_action) -> bool:
+        return True
+
+    @staticmethod
+    def valid_history(_action) -> bool:
+        return True
+
+
+class _FCSCurrentStrategy:
+    """Finite-control-set optimizer bound to one predictive-current loop."""
+
+    discrete_history = True
+
+    def __init__(self, owner, _unit):
+        cfg = owner.cfg
+        input_min = _numerical_configuration(cfg.input_min)
+        input_max = _numerical_configuration(cfg.input_max)
+        actions = np.array(list(product((0.0, 1.0), repeat=owner.n_input)))
+        self.actions = np.array([
+            action for action in actions
+            if all(input_min <= float(value) <= input_max for value in action)
+        ])
+        if len(self.actions) == 0:
             raise ConfigError("input bounds exclude every finite control action")
-        if self.fallback_input is not None:
-            for value in self.fallback_input:
-                if (not isinstance(value, Real) or not math.isfinite(value)
-                        or not 0.0 <= value <= 1.0
-                        or not self.input_min <= value <= self.input_max
-                        or self.algorithm == "fcs" and value not in (0.0, 1.0)):
-                    raise ConfigError(
-                        "fallback_input must contain finite admissible commands"
-                    )
+        self.default_input = self.actions[0]
+        self.owner = owner
+        self.models = ()
+        self.cost = _QuadraticStageCost(
+            owner.n_current, owner.n_input,
+            _numerical_configuration(cfg.tracking_weight),
+            _numerical_configuration(cfg.input_weight),
+            _numerical_configuration(cfg.rate_weight),
+        )
+        self.optimizer = FCSMPC(
+            self.actions, _numerical_configuration(cfg.prediction_horizon),
+            self._predict, self._stage_cost,
+            control_horizon=(_numerical_configuration(cfg.control_horizon)
+                             if cfg.control_horizon is not None else None),
+            constraint=owner._constraint,
+            max_evaluations=_numerical_configuration(cfg.max_evaluations),
+            feasibility_tolerance=_numerical_configuration(cfg.feasibility_tolerance),
+            vectorized=True,
+        )
+
+    def _predict(self, state, action, k):
+        model = self.models[k]
+        return state @ model.A.T + action @ model.B.T + model.offset
+
+    def _stage_cost(self, state, action, reference, previous, _k):
+        return self.cost.evaluate(
+            state[..., :self.owner.n_current], action, reference, previous,
+        )
+
+    def solve(self, state, reference, previous, models):
+        self.models = models
+        return self.optimizer.solve(state, reference, previous)
+
+    def admissible(self, action) -> bool:
+        return bool(np.any(np.all(self.actions == action, axis=1)))
+
+    @staticmethod
+    def valid_history(action) -> bool:
+        return bool(np.all((action == 0.0) | (action == 1.0)))
+
+
+_PREDICTIVE_STRATEGIES = {
+    "ccs": _CCSCurrentStrategy,
+    "fcs": _FCSCurrentStrategy,
+}
 
 
 class _PredictiveCurrentControl(Loop):
@@ -1817,6 +1929,7 @@ class _PredictiveCurrentControl(Loop):
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
+        _validate_predictive_config(cfg)
         pwm_timed = unit.bridge.pwm_timed
         if pwm_timed and (
                 unit.pwm.sync != "asynchronous" or unit.pwm.pattern_sync != "interval"):
@@ -1847,20 +1960,8 @@ class _PredictiveCurrentControl(Loop):
             raise ConfigError("predictive-control execution delay must be within one loop period")
         self.delay = min(self.T, max(0.0, delay))
         self.plant = self._configure_plant(unit)
-        if cfg.algorithm == "fcs":
-            input_min = _numerical_configuration(cfg.input_min)
-            input_max = _numerical_configuration(cfg.input_max)
-            actions = np.array(list(product((0.0, 1.0), repeat=self.n_input)))
-            self.actions = np.array([
-                action for action in actions
-                if all(input_min <= float(value) <= input_max for value in action)
-            ])
-            if len(self.actions) == 0:
-                raise ConfigError("input bounds exclude every finite control action")
-            default = self.actions[0]
-        else:
-            default = [cfg.input_min] * self.n_input
-        fixed = default if cfg.fallback_input is None else cfg.fallback_input
+        self.strategy = _PREDICTIVE_STRATEGIES[cfg.algorithm](self, unit)
+        fixed = self.strategy.default_input if cfg.fallback_input is None else cfg.fallback_input
         self.fixed_input = np.asarray(_numerical_configuration(fixed), dtype=float).copy()
         if self.fixed_input.shape != (self.n_input,):
             raise ConfigError(
@@ -1873,55 +1974,6 @@ class _PredictiveCurrentControl(Loop):
         self.solve_seconds = 0.0
         self.last_result: MPCResult | None = None
         self._last_diagnostics = self._diagnostics(None, False)
-        if cfg.algorithm == "ccs":
-            numerical_plant = _RLCurrentPrediction(
-                _numerical_configuration(self.plant.L),
-                _numerical_configuration(self.plant.R),
-                _numerical_configuration(self.plant.period),
-                _numerical_configuration(self.plant.delay),
-                self.plant.voltage_map,
-                blocked_min=self.plant.blocked_min,
-            )
-            template = numerical_plant.model(
-                _numerical_configuration(unit.dclink.vdc_ref), np.zeros(self.n_current),
-                np.zeros(self.n_current), np.zeros(self.n_current),
-                previous_applied=True,
-            )
-            self.optimizer = CCSMPC(
-                template, _numerical_configuration(cfg.prediction_horizon),
-                (_numerical_configuration(cfg.control_horizon)
-                 if cfg.control_horizon is not None else None),
-                tracking_weight=_numerical_configuration(cfg.tracking_weight),
-                input_weight=_numerical_configuration(cfg.input_weight),
-                rate_weight=_numerical_configuration(cfg.rate_weight),
-                input_bounds=(_numerical_configuration(cfg.input_min),
-                              _numerical_configuration(cfg.input_max)),
-                output_bounds=(
-                    -np.inf if cfg.current_min is None
-                    else _numerical_configuration(cfg.current_min),
-                    np.inf if cfg.current_max is None
-                    else _numerical_configuration(cfg.current_max),
-                ), max_iterations=_numerical_configuration(cfg.max_iterations),
-                tolerance=_numerical_configuration(cfg.tolerance),
-                feasibility_tolerance=_numerical_configuration(cfg.feasibility_tolerance),
-            )
-        else:
-            self._cost = _QuadraticStageCost(
-                self.n_current, self.n_input,
-                _numerical_configuration(cfg.tracking_weight),
-                _numerical_configuration(cfg.input_weight),
-                _numerical_configuration(cfg.rate_weight),
-            )
-            self.optimizer = FCSMPC(
-                self.actions, _numerical_configuration(cfg.prediction_horizon),
-                self._predict, self._stage_cost,
-                control_horizon=(_numerical_configuration(cfg.control_horizon)
-                                 if cfg.control_horizon is not None else None),
-                constraint=self._constraint,
-                max_evaluations=_numerical_configuration(cfg.max_evaluations),
-                feasibility_tolerance=_numerical_configuration(cfg.feasibility_tolerance),
-                vectorized=True,
-            )
 
     def _configure_plant(self, unit) -> _RLCurrentPrediction:
         raise NotImplementedError
@@ -1962,13 +2014,6 @@ class _PredictiveCurrentControl(Loop):
             ))
         return np.r_[current, self.previous_input], references, models
 
-    def _predict(self, state, action, k):
-        model = self._models[k]
-        return state @ model.A.T + action @ model.B.T + model.offset
-
-    def _stage_cost(self, state, action, reference, previous, k):
-        return self._cost.evaluate(state[..., :self.n_current], action, reference, previous)
-
     def _constraint(self, state, action, k):
         current = state[..., :self.n_current]
         residuals = []
@@ -1980,12 +2025,8 @@ class _PredictiveCurrentControl(Loop):
 
     def solve(self, t: float, inputs: Mapping[str, Any]) -> MPCResult:
         """Optimize once; a custom registered loop may override this method."""
-        state, reference, self._models = self.prediction(t, inputs)
-        if self.cfg.algorithm == "ccs":
-            return self.optimizer.solve(
-                state, reference, self.previous_input, models=self._models,
-            )
-        return self.optimizer.solve(state, reference, self.previous_input)
+        state, reference, models = self.prediction(t, inputs)
+        return self.strategy.solve(state, reference, self.previous_input, models)
 
     def _admissible(self, action) -> bool:
         if not self._valid_history(action):
@@ -1995,8 +2036,7 @@ class _PredictiveCurrentControl(Loop):
         input_max = _numerical_configuration(self.cfg.input_max)
         if any(not input_min <= float(value) <= input_max for value in action):
             return False
-        return (self.cfg.algorithm != "fcs"
-                or bool(np.any(np.all(self.actions == action, axis=1))))
+        return self.strategy.admissible(action)
 
     def _valid_history(self, action) -> bool:
         """Whether an action can represent a previously applied bridge command."""
@@ -2005,7 +2045,12 @@ class _PredictiveCurrentControl(Loop):
                 or not np.all(np.isfinite(action))
                 or np.any(action < 0.0) or np.any(action > 1.0)):
             return False
-        return self.cfg.algorithm != "fcs" or bool(np.all((action == 0.0) | (action == 1.0)))
+        return self.strategy.valid_history(action)
+
+    @property
+    def actions(self):
+        """The finite action set, when the selected strategy defines one."""
+        return self.strategy.actions
 
     def _diagnostics(self, result, valid):
         return {
@@ -2056,11 +2101,6 @@ class _PredictiveCurrentControl(Loop):
         self._write_action(outputs, action)
         outputs["enable"] = float(enable)
 
-    def sample(self, t, inputs):
-        outputs = self.initial_outputs()
-        self.sample_into(t, inputs, outputs)
-        return outputs
-
     def get_state(self):
         return {
             **{f"previous_input.{i}": float(value)
@@ -2073,7 +2113,7 @@ class _PredictiveCurrentControl(Loop):
     @property
     def discrete_state_names(self):
         names = ("previous_enabled", "solve_count", "fallback_count")
-        if self.cfg.algorithm == "fcs":
+        if self.strategy.discrete_history:
             return tuple(f"previous_input.{i}" for i in range(self.n_input)) + names
         return names
 
@@ -2132,9 +2172,8 @@ class _PredictiveCurrentControl(Loop):
 class PredictiveCurrentControl(_PredictiveCurrentControl):
     """Scalar inductor-current MPC which directly supplies a converter duty ratio."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(_PredictiveCurrentParams):
-        type: str = "predictive_current_control"
+        pass
 
     type = "predictive_current_control"
     role = "current"
@@ -2150,6 +2189,7 @@ class PredictiveCurrentControl(_PredictiveCurrentControl):
         "duty": DUTY_RATIO,
         "enable": ENABLE,
     }
+    experiment = LoopExperiment((ExperimentChannel("current", "reference", "current"),))
 
     def _configure_plant(self, unit):
         bridge = unit.bridge
@@ -2187,9 +2227,8 @@ class PredictiveCurrentControl(_PredictiveCurrentControl):
 class ThreePhasePredictiveCurrentControl(_PredictiveCurrentControl):
     """Three-phase current MPC which directly supplies all bridge duty ratios."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params(_PredictiveCurrentParams):
-        type: str = "three_phase_predictive_current_control"
+        pass
 
     type = "three_phase_predictive_current_control"
     role = "modulation"
@@ -2210,6 +2249,10 @@ class ThreePhasePredictiveCurrentControl(_PredictiveCurrentControl):
         "d_c": DUTY_RATIO,
         "enable": ENABLE,
     }
+    experiment = LoopExperiment((
+        ExperimentChannel("d", "id_ref", "i", "d", "frame"),
+        ExperimentChannel("q", "iq_ref", "i", "q", "frame"),
+    ))
 
     def _configure_plant(self, unit):
         if unit.bridge.type != "three_phase_bridge":

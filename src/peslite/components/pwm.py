@@ -8,8 +8,9 @@ from __future__ import annotations
 import math
 import numbers
 import warnings
-from dataclasses import dataclass, fields
-from typing import Any, Callable, Iterator, Mapping, Protocol, NamedTuple, runtime_checkable
+from dataclasses import dataclass, field, fields
+from typing import (Any, Callable, Iterator, Literal, Mapping, NamedTuple, Protocol,
+                    runtime_checkable)
 
 import numpy as np
 from numpy.typing import NDArray
@@ -18,6 +19,7 @@ from ..defaults import (DEFAULT_PWM_ALIGNMENT, DEFAULT_PWM_CARRIER_PHASE,
                         DEFAULT_PWM_MIN_INTERVAL)
 from ..solver.model import ConfigError, _integer, _real
 from ..solver.timing import TIME_EPS, PeriodicClock
+from ..assembly.elements import MODULATOR_TYPES, register_modulator_type
 
 PWM_ALIGNMENTS = ("center", "trailing", "leading")
 
@@ -32,7 +34,7 @@ PHASE_SHIFT_MODES = {
 __all__ = ["PWM", "PhaseClock", "PulseSequence", "SwitchingSequence",
            "Modulator", "CarrierComparison",
            "SynchronousCarrier", "ZOH", "PhaseShiftModulator",
-           "phase_shift_level", "carrier", "carrier_position", "MODULATOR_TYPES",
+           "phase_shift_level", "carrier", "carrier_position",
            "make_modulator"]
 
 
@@ -392,9 +394,52 @@ class PWM:
     carried through exactly the same register path as the commands.
     """
 
+    class Params:
+        f_sw: float = field(metadata={"runtime": False})
+        modulation_limit: float = field(default=1.0, metadata={"runtime": False})
+        update: Literal["single", "double"] = field(
+            default="single", metadata={"runtime": False},
+        )
+        carrier_phase: float = field(
+            default=DEFAULT_PWM_CARRIER_PHASE,
+            metadata={"modulator": True, "runtime": False},
+        )
+        alignment: str = field(
+            default=DEFAULT_PWM_ALIGNMENT,
+            metadata={"modulator": True, "choices": PWM_ALIGNMENTS, "runtime": False},
+        )
+        method: Literal["spwm", "svpwm"] = field(
+            default="spwm", metadata={"runtime": False},
+        )
+        sync: Literal["asynchronous", "synchronous"] = field(
+            default="asynchronous", metadata={"modulator": True, "runtime": False},
+        )
+        pattern_sync: Literal["interval", "pulse"] = field(
+            default="interval", metadata={"runtime": False},
+        )
+        dead_time: float = field(
+            default=0.0, metadata={"structural": True, "runtime": False},
+        )
+        dead_time_compensation: bool = field(default=False, metadata={"runtime": False})
+
+        @property
+        def switching_period(self) -> float:
+            return 1.0 / self.f_sw
+
+        @property
+        def load_period(self) -> float:
+            return self.switching_period / 2.0 if self.update == "double" else self.switching_period
+
+        @property
+        def grid_offset(self) -> float:
+            if self.sync == "synchronous":
+                return 0.0
+            return ((-self.carrier_phase) % 1.0) * self.switching_period
+
     def __init__(self, period: float, load_period: float, control_offset: float,
                  load_offset: float, computation: float,
                  carrier_period: float, modulator: Modulator, *,
+                 control: Any = None,
                  pattern_sync: str = "interval",
                  dead_time: float = 0.0,
                  dead_time_compensation: bool = False,
@@ -403,6 +448,7 @@ class PWM:
                  switching_state: Callable[[Any], Any]) -> None:
         if not math.isfinite(computation) or computation < 0.0:
             raise ValueError(f"the computation time must be finite and >= 0, got {computation}")
+        self.control = control
         self.control_clock = PeriodicClock(_real(period), _real(control_offset))
         self.load_clock = PeriodicClock(_real(load_period), _real(load_offset))
         self.period, self.load_period = self.control_clock.period, self.load_clock.period
@@ -491,6 +537,32 @@ class PWM:
     def control_count(self, t_a: float, t_b: float) -> int:
         """Number of control interrupts in ``[t_a, t_b]``, including both ends."""
         return max(0, self.after(t_b) - int(self.control_clock.index_at_or_after(t_a)))
+
+    @property
+    def event_periods(self) -> list[float]:
+        """Periods which can change the sampled-data map."""
+        periods = [self.period, self.load_period]
+        if not isinstance(self.modulator, ZOH):
+            periods.append(self.carrier_period)
+        return periods
+
+    def next_time(self) -> float:
+        """Next controller, register-load or internal switching event."""
+        return min(self.t_interrupt, self.t_load, self.next_switch)
+
+    @property
+    def next_control_time(self) -> float:
+        return self.t_interrupt
+
+    @property
+    def control_index(self) -> int:
+        return self.k
+
+    def previous_control_time(self) -> float:
+        return self.interrupt(self.k - 1)
+
+    def control_due(self, t: float) -> bool:
+        return abs(self.t_interrupt - t) < TIME_EPS
 
     def describe(self) -> str:
         double = self.load_period < 0.75 * self.carrier_period
@@ -894,6 +966,9 @@ class SynchronousCarrier(Modulator):
         self.phase = _real(phase)
         self.min_interval = min_interval
         self.alignment = alignment
+        self.comparison = CarrierComparison(
+            1.0, 0.0, min_interval, alignment=alignment,
+        )
         self._angle = self._frequency = 0.0
         self._time = None
         self._restored = set()
@@ -908,10 +983,9 @@ class SynchronousCarrier(Modulator):
         self._frequency, self._time = frequency, t
         self._restored.clear()
         position = self._angle / (2.0 * math.pi)
-        return CarrierComparison(
-            frequency, position - t * frequency, self.min_interval,
-            alignment=self.alignment,
-        )(t, T_s, d_abc)
+        self.comparison.f_sw = frequency
+        self.comparison.phase = position - t * frequency
+        return self.comparison(t, T_s, d_abc)
 
     def get_state(self):
         return {"angle": float(self._angle), "frequency": float(self._frequency)}
@@ -1035,7 +1109,7 @@ class PhaseShiftModulator:
     # -- registers -------------------------------------------------------------------------------
     def command_registers(self, output: Any) -> tuple[float, ...]:
         """The register word written by one controller output."""
-        return tuple(getattr(output, name) for name in self.registers)
+        return tuple(output.commands[name] for name in self.registers)
 
     def neutral_registers(self) -> tuple[float, ...]:
         """Registers before the first controller write: zero width at the nominal frequency."""
@@ -1097,7 +1171,7 @@ class PhaseShiftModulator:
                                    ((x, self.pulse_groups[0], _LEGS[after]) for x, after in changes))
 
 
-MODULATOR_TYPES = {"phase_shift": PhaseShiftModulator}
+register_modulator_type("phase_shift", PhaseShiftModulator)
 
 
 def modulator_type(pwm, model, kind=None):

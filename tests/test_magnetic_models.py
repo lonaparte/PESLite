@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -13,7 +12,6 @@ from scipy.linalg import expm
 from scipy.optimize import brentq
 
 import peslite
-from peslite.components import register_component_type
 from peslite.addons.components.magcircuit import MagCircuitLaw
 from peslite.addons.components.magport import (
     MagPort,
@@ -26,15 +24,15 @@ from peslite.addons.functions.magcircuit import (
     export_magnetic_circuit, reluctance_inductance,
 )
 from peslite.addons.functions.magport import magnetic_field, write_magport
-from peslite.assembly.params import from_dict
+from peslite.assembly.syntax import from_dict
 from peslite.addons.components.magcomponent import (
     CoupledCoilsModel,
+    MagComponent,
     MagneticBranchDescription,
     MagneticDescription,
-    MagneticParams,
 )
 from peslite.addons.components.magcomponent import LinearEnergyLaw
-from peslite.components.network import ELEMENT_TYPES
+from peslite.assembly.elements import ELEMENT_TYPES
 from peslite.solver import ConfigError
 from peslite.solver.energy import spec_of
 
@@ -366,14 +364,11 @@ def test_project_addon_replaces_the_magnetic_law_through_public_interfaces(tmp_p
         ):
             return float(currents @ flux_rate)
 
-    @dataclass(frozen=True, kw_only=True)
-    class ProjectParams(MagneticParams):
-        gain: float
-        type: str = "test_project_magnet"
-
     class ProjectMagnet(MagPort):
         type = "test_project_magnet"
-        Params = ProjectParams
+
+        class Params(MagComponent.Params):
+            gain: float
 
         def __init__(self, name, cfg, buses, _params):
             super().__init__(
@@ -384,7 +379,6 @@ def test_project_addon_replaces_the_magnetic_law_through_public_interfaces(tmp_p
                 law=ProjectLaw(cfg.windings, cfg.gain),
             )
 
-    register_component_type(ProjectMagnet)
     try:
         case = {
             "base": {"s_base": 1.0},
@@ -433,7 +427,7 @@ def _linear_equivalence_case(inductance):
                 "inductance": np.asarray(inductance).tolist(),
             },
             "p_load": {"type": "resistor", "bus": "p", "r": 1.2},
-            "return": {"type": "load", "bus": "n", "l": 2.0e-3, "r": 0.4},
+            "return": {"type": "series_rlc", "bus": "n", "l": 2.0e-3, "r": 0.4},
             "s_load": {"type": "resistor", "bus": "s", "r": 1.7},
         },
         "simulation": {
@@ -457,7 +451,7 @@ def test_base_inductance_magport_and_magcircuit_are_numerically_equivalent(tmp_p
         "states": {
             "coils.i_mode_1": float(modal_initial[0]),
             "coils.i_mode_2": float(modal_initial[1]),
-            "return.branch.i": float(physical_initial[0]),
+            "return.i": float(physical_initial[0]),
         }
     }
 
@@ -627,10 +621,10 @@ def test_nonlinear_magport_file_and_magcircuit_branch_law(tmp_path):
         series = deepcopy(case)
         series["buses"]["return"] = {"phases": 1}
         series["elements"]["magnet"]["windings"]["coil"]["negative"] = "return"
-        series["elements"]["return"] = {
-            "type": "load", "bus": "return", "l": 1.0e-3, "r": 0.5,
+        series["elements"]["return_path"] = {
+            "type": "series_rlc", "bus": "return", "l": 1.0e-3, "r": 0.5,
         }
-        series["simulation"]["initial"]["states"]["return.branch.i"] = initial_current
+        series["simulation"]["initial"]["states"]["return_path.i"] = initial_current
         simulation = peslite.Simulation(from_dict(series))
         result = simulation.run(out_dir=tmp_path / f"nonlinear_{label}_series")
         assert not simulation.energy_problems

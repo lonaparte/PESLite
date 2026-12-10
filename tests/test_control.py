@@ -2,19 +2,21 @@
 
 import ast
 import math
-from dataclasses import dataclass, replace
+from dataclasses import field, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.params import from_dict, read_tree, runtime_changeable, to_dict
-from peslite.control import (ANGLE, CONTROL_INTERFACE, DUTY_RATIO, FREQUENCY, I, I_AB, I_DQ,
-                             LOOP_TYPES, POWER, V, V_AB, V_DQ, Filter, Integrator, Loop,
-                             Measurement, ModulationLimiter, OutputStage, PI, SignalType, SyncLaw,
-                             complex_power, register_loop_type, unit_delay)
+from peslite.assembly.syntax import from_dict, read_tree, runtime_changeable, to_dict
+from peslite.assembly.control import CONTROL_INTERFACE, LOOP_TYPES, register_loop_type
+from peslite.control import (ANGLE, DUTY_RATIO, FREQUENCY, I, I_AB, I_DQ,
+                             POWER, V, V_AB, V_DQ, Filter, Integrator, Loop,
+                             ModulationLimiter, OutputStage, PI, SignalType, SyncLaw,
+                             complex_power, unit_delay)
 from peslite.solver.model import ConfigError
 
 CONTROL = Path(peslite.control.__file__).parent
@@ -22,41 +24,45 @@ QUIET = {"simulation.progress.enable": 0, "simulation.solver.linearisations": 0}
 FAST = {"events.connect_vsc.t": 0.0, "events.connect_vsc.ramp": 0.01}
 
 
+def _sample(t, u_g, i_c, u_dc):
+    return peslite.ADCSample(t=t, values={"u_g": u_g, "i_c": i_c, "u_dc": u_dc})
+
+
 @register_loop_type
 class _FixedFrequency(SyncLaw):
     """A registered synchronization law at nominal frequency."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float
-        type: str = "test_fixed_frequency"
+        period: float = field(metadata={"structural": True})
 
     type = "test_fixed_frequency"
 
-    def _sample(self, T, p_pu, q_pu, v_mag_pu, v_dc_pu,
-                p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.omega = self.w0
-        self.theta += T * self.omega
-        self.v_mag = v_ref_pu
+    def law(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
+            p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
+        return self.w0, v_ref_pu
+
+
+@register_loop_type
+class _SampledFixedFrequency(_FixedFrequency):
+    type = "test_sampled_fixed_frequency"
+
+    @classmethod
+    def supports_continuous(cls) -> bool:
+        return False
 
 
 @register_loop_type
 class _AffineFeedback(Loop):
     """A stateless continuous loop used to exercise automatic loop-level feedback solving."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         gain: float
         bias: complex
-        period: float | None = None
-        type: str = "test_affine_feedback"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "test_affine_feedback"
     inputs = {"x": V_DQ}
     outputs = {"y": V_DQ}
-
-    def initial_outputs(self):
-        return {"y": 0j}
 
     def sample(self, t, inputs):
         return {"y": self.cfg.bias + self.cfg.gain * inputs["x"]}
@@ -69,20 +75,14 @@ class _AffineFeedback(Loop):
 class _UnobservedDCVoltage(Loop):
     """A stateless registered dc_voltage-role loop without DCVoltageControl's limit observer."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         gain: float
-        period: float | None = None
-        type: str = "test_unobserved_dc_voltage"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "test_unobserved_dc_voltage"
     role = "dc_voltage"
     inputs = {"reference": V, "voltage": V}
     outputs = {"current_reference": I}
-    flow_inputs = ("reference", "voltage")
-
-    def initial_outputs(self):
-        return {"current_reference": 0.0}
 
     def equation(self, reference, voltage):
         return (self.cfg.gain * (voltage - reference),)
@@ -92,10 +92,8 @@ class _UnobservedDCVoltage(Loop):
 class _SampledDuty(Loop):
     """A registered modulation loop with only a sampled law."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float | None = None
-        type: str = "test_sampled_duty"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "test_sampled_duty"
     role = "modulation"
@@ -113,10 +111,8 @@ class _SampledDuty(Loop):
 class _DirectThreePhaseDuty(Loop):
     """A terminal actuator loop which replaces voltage control and modulation together."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        period: float | None = None
-        type: str = "test_direct_three_phase_duty"
+        period: float | None = field(default=None, metadata={"structural": True})
 
     type = "test_direct_three_phase_duty"
     role = "modulation"
@@ -134,9 +130,11 @@ def test_terminal_actuator_loop_replaces_current_control_and_modulation(gfl):
     params = gfl()
     loops = dict(params.unit("vsc").ctrl.loops)
     loops.pop("ThreePhaseModulation")
-    implicit = params.replace(**{"units.vsc.ctrl.loops": loops}).unit("vsc")
+    implicit_params = params.replace(**{"units.vsc.ctrl.loops": loops})
+    implicit = implicit_params.unit("vsc")
     assert implicit.ctrl.loops["ThreePhaseModulation"].period == implicit.ctrl.period
-    assert "ctrl.loops.ThreePhaseModulation" in implicit.derived_defaults
+    assert "units.vsc.ctrl.loops.ThreePhaseModulation" in implicit_params.derived_defaults
+    assert replace(implicit_params, events={}).derived_defaults == implicit_params.derived_defaults
     loops.pop("CurrentLoop")
     loops["_DirectThreePhaseDuty"] = _DirectThreePhaseDuty.Params(
         period=params.unit("vsc").ctrl.period,
@@ -145,9 +143,8 @@ def test_terminal_actuator_loop_replaces_current_control_and_modulation(gfl):
     controller = peslite.Simulation(params).unit().ctrl
 
     controller.command(True, 0.0)
-    output = controller(0.0, Measurement(
-        0.0, controller.p.base.v_phase_peak + 0j, 0j,
-        controller.p.dclink.vdc_ref, np.zeros(3),
+    output = controller(0.0, _sample(
+        0.0, controller.p.base.v_phase_peak + 0j, 0j, controller.p.dclink.vdc_ref,
     ))
 
     assert "CurrentLoop" not in controller.graph.nodes
@@ -191,11 +188,11 @@ def test_sampled_only_active_loops_use_held_commands_with_averaging():
     )
     loops = dict(p.unit().ctrl.loops)
     loops.pop("PSC")
-    loops["_FixedFrequency"] = _FixedFrequency.Params(period=5e-5)
+    loops["_SampledFixedFrequency"] = _SampledFixedFrequency.Params(period=5e-5)
     p = p.replace(**{"units.vsc.ctrl.loops": loops})
     simulation = peslite.Simulation(p)
     assert not simulation.unit().ctrl.continuous
-    assert "_FixedFrequency" in simulation.unit().ctrl.graph.nodes
+    assert "_SampledFixedFrequency" in simulation.unit().ctrl.graph.nodes
 
     # The same graph capability selection applies to scalar converters.
     tree = read_tree(EXAMPLES / "buck-open-loop-example.pes")
@@ -232,7 +229,7 @@ def test_continuous_control_graph_automatically_solves_feedback_between_loops():
         )
     )
     object.__setattr__(configured, "base", unit.base)
-    controller = peslite.VSCController(configured)
+    controller = peslite.make_controller(configured)
 
     controller.set_outputs(0.0)
 
@@ -265,7 +262,7 @@ def test_terminal_loop_retune_preserves_the_configured_output_stage(gfl):
 
     params = gfl()
     cfg = params.unit("vsc")
-    controller = peslite.VSCController(cfg, pwm_method=pwm_method, limiter=limiter)
+    controller = peslite.make_controller(cfg, pwm_method=pwm_method, limiter=limiter)
     stage = controller.stage
     stage.n_updates, stage.n_saturated = 7, 2
     terminal = controller._terminal
@@ -338,7 +335,7 @@ def test_power_and_delay_are_functions_with_caller_owned_state():
 
 
 def test_enabled_sync_power_filter_requires_a_bandwidth():
-    with pytest.raises(ConfigError, match="enabled power filter needs a bandwidth"):
+    with pytest.raises(ConfigError, match="bandwidth: required when enable is 1"):
         peslite.load(
             EXAMPLES / "gfm-psc-example.pes",
             **{"units.vsc.ctrl.loops.PSC.power_filter.enable": 1},
@@ -354,7 +351,7 @@ def test_loop_registration_and_loop_owned_validation():
     with pytest.raises(ValueError):
         register_loop_type(LOOP_TYPES["psc"])
     params = peslite.load(EXAMPLES / "gfm-psc-example.pes")
-    with pytest.raises(ConfigError, match="loops.vi.x_v_pu must be positive"):
+    with pytest.raises(ConfigError, match="loops.vi.x_v_pu: must be > 0"):
         params.replace(**{"units.vsc.ctrl.loops.vi": {
             "type": "virtual_admittance", "x_v_pu": 0.0,
         }})
@@ -369,11 +366,26 @@ def test_loop_registration_and_loop_owned_validation():
             peslite.Simulation(matching.replace(**changes))
 
 
-def test_adc_sample_and_controller_measurement_have_distinct_scopes():
-    from peslite.components.adc import ADCSample
+def test_adc_sample_is_the_single_sampled_controller_boundary():
+    from peslite.assembly.adc import ADCSample
 
     assert peslite.ADCSample is ADCSample
-    assert Measurement.__module__ == "peslite.control.controller"
+
+
+def test_control_definitions_runtime_and_assembly_have_distinct_scopes():
+    from peslite.assembly.control import ControlGraph, control_profiles
+    from peslite.assembly.syntax import UnitTypeSpec
+    from peslite.control import DCVoltageControl, VSCController
+
+    assert DCVoltageControl.__module__ == "peslite.control.loops"
+    assert VSCController.__module__ == "peslite.control.controller"
+    assert ControlGraph.__module__ == "peslite.assembly.control"
+    assert not hasattr(UnitTypeSpec, "controller_factory")
+    assert {profile.name for profile in control_profiles("vsc")} >= {"gfl", "gfm"}
+    assert not {"dc", "current", "open_loop", "phase_shift", "resonant"} & {
+        profile.name for profile in control_profiles("vsc")
+    }
+    assert "dc" in {profile.name for profile in control_profiles("dc_converter")}
 
 
 @pytest.mark.parametrize("model", ["switching", "pwm_averaging", "averaging"])
@@ -392,7 +404,7 @@ def test_srf_pll_bandwidth_and_amplitude_normalisation_share_the_builtin_loop(
     pll = simulation.unit().ctrl.graph.nodes["SRFPLL"]
 
     assert pll.cfg.normalisation == "amplitude"
-    assert set(pll.state_names) == {"theta", "integral_pu", "u_g_pu"}
+    assert set(pll.get_state()) == {"theta", "integral_pu", "u_g_pu"}
     result = simulation.run(out_dir=tmp_path / model)
     assert np.isfinite(result.states["vsc.ctrl.SRFPLL.theta"]).all()
     assert not result.tripped
@@ -423,7 +435,7 @@ def test_control_graph_has_one_typed_boundary_for_inputs_and_outputs(gfl):
                  if name != "SRFPLL"}
         params = params.replace(**{"units.vsc.ctrl.loops": loops})
         cfg = params.unit("vsc")
-        controller = peslite.VSCController(cfg)
+        controller = peslite.make_controller(cfg)
         moved = params.replace(**{"units.vsc.ctrl.references.theta": 0.5,
                                   "units.vsc.ctrl.references.omega": 300.0})
         controller.retune(moved.unit("vsc"), ["ctrl.references.theta", "ctrl.references.omega"], 0.0)
@@ -431,8 +443,9 @@ def test_control_graph_has_one_typed_boundary_for_inputs_and_outputs(gfl):
             controller.input.u_g = cfg.base.v_phase_peak + 0j
             controller.set_outputs(0.0)
         else:
-            controller(0.0, Measurement(0.0, cfg.base.v_phase_peak + 0j, 0j,
-                                        cfg.dclink.vdc_ref, np.zeros(3)))
+            controller(0.0, _sample(
+                0.0, cfg.base.v_phase_peak + 0j, 0j, cfg.dclink.vdc_ref,
+            ))
         assert (controller.theta, controller.omega) == (0.5, 300.0)
         if controller.continuous:
             assert controller.command_theta == 0.5
@@ -449,7 +462,7 @@ def test_reference_changes_rewire_graph_outputs_and_frame(gfl, model):
     }
     params = params.replace(**{"units.vsc.ctrl.loops": loops})
     cfg = params.unit("vsc")
-    controller = peslite.VSCController(cfg)
+    controller = peslite.make_controller(cfg)
     moved = params.replace(**{
         "units.vsc.ctrl.references.theta": 0.5,
         "units.vsc.ctrl.references.omega": 300.0,
@@ -464,8 +477,8 @@ def test_reference_changes_rewire_graph_outputs_and_frame(gfl, model):
         controller.input.u_g = cfg.base.v_phase_peak + 0j
         controller.set_outputs(0.0)
     else:
-        controller(0.0, Measurement(
-            0.0, cfg.base.v_phase_peak + 0j, 0j, cfg.dclink.vdc_ref, np.zeros(3),
+        controller(0.0, _sample(
+            0.0, cfg.base.v_phase_peak + 0j, 0j, cfg.dclink.vdc_ref,
         ))
 
     assert (controller.theta, controller.omega) == (0.5, 300.0)
@@ -516,6 +529,114 @@ def test_integrator_binds_continuous_or_trapezoidal_sampled_semantics_at_constru
     assert continuous.derivative == pytest.approx(2.0)
 
 
+@pytest.mark.parametrize("sample_point,first,second", [
+    ("previous", 1.0, 1.2),
+    ("midpoint", 1.1, 1.4),
+    ("updated", 1.2, 1.6),
+])
+def test_integrator_sample_point_changes_only_the_returned_state(sample_point, first, second):
+    block = Integrator(0.1, initial=1.0, sample_point=sample_point)
+    assert block(2.0) == pytest.approx(first)
+    assert block(4.0) == pytest.approx(second)
+    assert block.value == pytest.approx(1.6)
+
+
+def test_integrator_limit_bounds_sampled_state_and_continuous_outward_derivative():
+    sampled = Integrator(0.1, limit=1.0, sample_point="updated")
+    assert sampled(20.0) == pytest.approx(1.0)
+    assert sampled.value == pytest.approx(1.0)
+
+    continuous = Integrator(None, initial=1.0j, limit=1.0)
+    assert continuous(1.0 + 3.0j) == pytest.approx(1.0j)
+    assert continuous.derivative == pytest.approx(1.0)
+    continuous.hold()
+    assert continuous.derivative == 0j
+
+
+def _consistent_input(signal, rng):
+    if signal.complex_value:
+        return complex(*rng.uniform(0.3, 1.0, 2))
+    if signal.unit == "rad/s":
+        return 2.0 * math.pi * 50.0 * rng.uniform(0.98, 1.02)
+    return float(rng.uniform(0.3, 1.0))
+
+
+@pytest.mark.parametrize("example,name,changes", [
+    ("gfl", "SRFPLL", {"kp_pu": None, "ki_pu": None, "bandwidth": 20.0,
+                        "normalisation": "amplitude"}),
+    ("gfl", "CurrentLoop", {}),
+    ("gfl", "DCVoltageControl", {}),
+    ("gfm-psc", "PSC", {"k_v": 0.5,
+                         "power_filter": {"enable": 1, "bandwidth": 5.0}}),
+    ("gfm-psc", "ActiveDamping", {}),
+    ("gfm-vsg", "VSG", {"power_filter": {"enable": 1, "bandwidth": 10.0}}),
+    ("gfm-dvoc", "DVOC", {"power_filter": {"enable": 1, "bandwidth": 10.0}}),
+    ("gfm-matching", "Matching", {"power_filter": {"enable": 1, "bandwidth": 10.0}}),
+    ("gfm-psc", "Droop", {"type": "droop", "m_p_pu": 15.7, "n_q_pu": 0.05,
+                            "power_filter": {"enable": 1, "bandwidth": 10.0}}),
+    ("gfm-psc", "VirtualAdmittance", {"type": "virtual_admittance", "x_v_pu": 0.1,
+                                       "r_v_pu": 0.01,
+                                       "current_limit": {"enable": 1, "limit_pu": 2.0}}),
+])
+def test_equation_blocks_match_sampled_state_steps_to_continuous_derivatives(
+        example, name, changes):
+    params = peslite.load(EXAMPLES / f"{example}-example.pes")
+    if name not in params.unit("vsc").ctrl.loops:
+        params = params.replace(**{f"units.vsc.ctrl.loops.{name}": changes})
+    else:
+        params = params.replace(**{
+            f"units.vsc.ctrl.loops.{name}.{key}": value for key, value in changes.items()
+        })
+    unit = params.unit("vsc")
+    period = 1e-7
+    cfg = replace(unit.ctrl.loops[name], period=period)
+    class_name = type(cfg).__qualname__.partition(".")[0]
+    loop_type = next(cls for cls in LOOP_TYPES.values() if cls.__name__ == class_name)
+    loops = [
+        loop_type(cfg, unit, SimpleNamespace(active=True, value=1.0, continuous=continuous))
+        for continuous in (False, True)
+    ]
+    rng = np.random.default_rng(7)
+    state = {
+        key: (complex(*rng.uniform(0.2, 0.6, 2)) if isinstance(value, complex)
+              else float(rng.uniform(0.6, 1.2)))
+        for key, value in loops[0].get_state().items()
+    }
+    inputs = {port: _consistent_input(signal, rng)
+              for port, signal in loop_type.inputs.items()}
+    for loop in loops:
+        loop.set_state(state)
+
+    _outputs, derivatives = loops[1].flow(0.0, inputs)
+    loops[0].sample(0.0, inputs)
+    stepped = loops[0].get_state()
+
+    assert list(derivatives) == list(state)
+    for key, derivative in derivatives.items():
+        assert (stepped[key] - state[key]) / period == pytest.approx(
+            derivative, rel=1e-4, abs=1e-6
+        ), key
+
+
+def test_continuous_sync_law_holds_its_own_states_before_startup():
+    params = peslite.load(EXAMPLES / "gfm-vsg-example.pes", **{
+        "units.vsc.bridge.model": "averaging",
+        "units.vsc.ctrl.loops.VSG.power_filter.enable": 1,
+        "units.vsc.ctrl.loops.VSG.power_filter.bandwidth": 10.0,
+    })
+    vsg = peslite.Simulation(params).unit().ctrl.graph.nodes["VSG"]
+    vsg.startup = SimpleNamespace(active=False, value=0.0)
+    vsg.set_state({"dw_pu": 0.01, "p_pu": 0.2})
+    _outputs, derivatives = vsg.flow(0.0, {
+        "v": 1.0 + 0j, "i": 0.5 + 0j, "u_dc": 1.0,
+        "p_ref": 0.5, "q_ref": 0.0, "v_ref": 1.0,
+    })
+
+    assert derivatives["theta"] == vsg.w0
+    assert derivatives["dw_pu"] == derivatives["v_mag_pu"] == 0.0
+    assert derivatives["p_pu"] != 0.0
+
+
 def test_filter_uses_descending_s_coefficients_and_tustin_for_sampled_control():
     # 10 / (s + 10): Tustin at T=0.1 gives y0=1/3 and y1=7/9 for a unit step.
     sampled = Filter((10.0,), (1.0, 10.0), 0.1)
@@ -549,8 +670,10 @@ def test_dc_voltage_control_owns_its_limit_in_both_execution_modes(gfl):
     sampled.command(True, 0.0)
     sampled.retune(gfl(**{"units.vsc.ctrl.loops.CurrentLoop.bandwidth": 250.0}).unit("vsc"),
                    ["ctrl.loops.CurrentLoop.bandwidth"], 0.0)
-    sampled(0.0, Measurement(0.0, sampled.p.base.v_phase_peak + 0j, 0j,
-                             0.6 * sampled.p.dclink.vdc_ref, np.zeros(3)))
+    sampled(0.0, _sample(
+        0.0, sampled.p.base.v_phase_peak + 0j, 0j,
+        0.6 * sampled.p.dclink.vdc_ref,
+    ))
     limit = sampled.graph._limits["CurrentLoop"][1]
     assert limit is sampled._terminal_limit and limit.pi is sampled.graph.nodes["CurrentLoop"].pi
     assert limit.limit == pytest.approx(0.6 * sampled._terminal_limit_scale)

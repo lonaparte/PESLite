@@ -1,4 +1,4 @@
-"""Built-in R-L load and switching events in a running network."""
+"""Passive RLC elements and switching events in a running network."""
 
 import numpy as np
 import pytest
@@ -6,7 +6,8 @@ import pytest
 import peslite
 from dataclasses import replace
 from conftest import EXAMPLES
-from peslite.assembly.params import ConfigError, from_dict
+from peslite.assembly.syntax import ConfigError, from_dict
+from peslite.components import Element
 
 
 def test_unit_dc_base_is_reused_but_replaced_parameters_get_a_fresh_base():
@@ -21,7 +22,7 @@ def test_unit_dc_base_is_reused_but_replaced_parameters_get_a_fresh_base():
     assert changed.dc_base.v == 2.0 * original.v
     assert changed.dc_base.i == original.i / 2.0
     assert unit.dc_base is original
-    from peslite.assembly.params import to_dict
+    from peslite.assembly.syntax import to_dict
     assert "dc_base" not in to_dict(unit, derived=True)
 
 
@@ -36,7 +37,7 @@ def _two_buses(case, events):
         "line": {"bus1": "pcc", "bus2": "b2", "x_pu": 0.05}
     }
     tree["elements"] = {
-        "load": {"type": "load", "bus": "b2", "r_pu": 1.0, "x_pu": 0.5}
+        "load": {"type": "series_rlc", "bus": "b2", "r_pu": 1.0, "x_pu": 0.5}
     }
     tree["events"] = events
     tree["simulation"]["output"] = {"period": 2.5e-5}
@@ -53,7 +54,7 @@ def test_branch_source_and_load_switch_during_a_run(case, tmp_path):
     result = peslite.Simulation(params).run(out_dir=tmp_path)
     t = result.states["t"]
     line = _current(result, "line.i")
-    load = _current(result, "load.branch.i")
+    load = _current(result, "load.i")
     grid = _current(result, "grid.branch.i")
     assert np.all(line[(t > 0.001 + 1e-9) & (t < 0.002 - 1e-9)] == 0.0)
     assert np.max(line[t > 0.0022]) > 0.0
@@ -63,24 +64,29 @@ def test_branch_source_and_load_switch_during_a_run(case, tmp_path):
     assert np.max(grid[t < 0.003]) > 0.0
 
 
-def test_every_network_component_uses_the_same_port_assembly(case):
+def test_every_system_element_uses_the_same_assembly_contract(case):
     params = _two_buses(case, {})
     system = peslite.System(params)
     line = system.branches["line"]
 
+    assert all(isinstance(element, Element) for element in (
+        *system.sources.values(), *system.units.values(),
+        *system.named_elements.values(), *system.branches.values(),
+    ))
+
     source = system.sources["grid"]
     assert source.port_bindings() == (
-        ("grid.source", source.emf.port),
+        ("grid.source", source.emf_port),
         ("grid.source", source.branch.port1),
         ("pcc", source.branch.port2),
     )
     unit = system.units["vsc"]
-    assert ("vsc.bus.dc", unit.dclink.port) in unit.port_bindings()
+    assert unit.dclink not in unit.subsystems().values()
     assert ("vsc.bus.dc", unit.bridge.dc_port) in unit.port_bindings()
     assert ("vsc.bus.power", unit.bridge.power_port) in unit.port_bindings()
     assert ("pcc", unit.branch_f.port2) in unit.port_bindings()
     assert system.named_elements["load"].port_bindings() == (
-        ("b2", system.named_elements["load"].branch.port1),
+        ("b2", system.named_elements["load"].port1),
     )
 
 
@@ -124,12 +130,11 @@ def test_empty_bus_without_capacitance_has_no_model_or_signal(case):
     assert "unused.u" not in system.signals(0.0)
 
 
-def test_bus_damping_resistance_requires_capacitance(case):
+def test_bus_damping_resistance_without_capacitance_is_inactive(case):
     tree = case()
     tree["buses"]["pcc"] = {"r_d": 1.0}
-
-    with pytest.raises(ConfigError, match=r"buses\.pcc\.r_d requires c"):
-        from_dict(tree)
+    system = peslite.System(from_dict(tree))
+    assert system.buses["pcc"].C is None
 
 
 def test_bus_capacitance_cannot_be_added_during_a_run(case):
@@ -201,7 +206,7 @@ def test_signal_collection_allows_the_same_producer_to_be_reused(case):
 def test_small_load_can_model_a_switched_fault(case, tmp_path):
     tree = case()
     tree["elements"] = {
-        "fault": {"type": "load", "bus": "pcc", "r_pu": 0.01, "x_pu": 0.01}
+        "fault": {"type": "series_rlc", "bus": "pcc", "r_pu": 0.01, "x_pu": 0.01}
     }
     tree["events"] = {
         "fault_on": {"type": "connect", "target": "fault", "t": 0.002}

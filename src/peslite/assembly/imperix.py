@@ -18,13 +18,12 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 
-from ..control.controller import VSCController
 from .cpp import (_CONTROL_MATH, _CPP_TYPES, _MOVING_WINDOW, _ControlGenerator, _Expression,
-                  _ModelGenerator, _ProtectionGenerator,
+                  _ProtectionGenerator,
                   _controller_implementation, _identifier, _literal, _number,
                   _parameter_generator, _prepare_export, _validate_native_control_graph)
 from .exporter import ExportResult, _exporter, _signal_names
-from .validate import _whole
+from .syntax import _whole
 
 
 def _elf(path, machine):
@@ -201,7 +200,7 @@ class _ImperixControlGenerator(_ProtectionGenerator, _ControlGenerator):
     export_target = "Imperix export"
 
     def __init__(self, name, unit, model, binding):
-        super().__init__(name, unit, model, "u")
+        super().__init__(name, unit, model)
         self.topology = unit.bridge.topology
         self.binding = binding
 
@@ -255,20 +254,24 @@ class _ImperixControlGenerator(_ProtectionGenerator, _ControlGenerator):
         off = self._controller_command_lines(False, 0.0)
         lines = self._sampled_measurement_lines()
         lines += self._sampled_loop_lines()
-        if isinstance(self.ctrl, VSCController):
-            output = SimpleNamespace(d_abc=tuple(
-                _Expression(self.source(self.graph.outputs[port]), "real")
+        if "meas.u_g" in self.graph.interface.inputs:
+            output = SimpleNamespace(commands={
+                port: _Expression(self.source(self.graph.outputs[port]), "real")
                 for port in ("d_a", "d_b", "d_c")
-            ))
+            })
             voltage = "std::abs(meas_u_g)"
             frequency = f"({self.source(self.graph.outputs['omega'])} - {_number(self.cfg.base.w0)}) / (2.0 * pi)"
             vdc_error = f"meas_u_dc - {self._reference('vdc_ref_pu', 1.0)}"
         else:
-            output = SimpleNamespace(**{port: _Expression(self.source(port), "real")
-                                        for port in self.graph.interface.outputs})
+            output = SimpleNamespace(commands={
+                port: _Expression(self.source(port), "real")
+                for port in self.graph.interface.outputs
+            })
             voltage = f"std::abs(meas_voltage) / {_number(self.cfg.dc_base.v)}"
-            frequency = "0.0"
-            dc_value = self.model.value(self.unit.dclink.output, "u_dc")
+            omega = self.graph.outputs.get("omega")
+            frequency = ("0.0" if omega is None else
+                         f"({self.source(omega)} - {_number(self.cfg.base.w0)}) / (2.0 * pi)")
+            dc_value = self.model.value(self.unit.dclink.output, "u")
             dc_channel = next((key for key, value in channels.items() if value.code == dc_value), None)
             if dc_channel is None and self.cfg.protection.dc_voltage.enable:
                 raise ValueError(f"{self.name}: DC-link protection has no mapped DC-link measurement")
@@ -347,7 +350,7 @@ def _timing_parameters(units, runtime):
     return {path for paths in dependencies.values() for path in paths}
 
 
-def _clock_bindings(units, config, timing):
+def _clock_bindings(units, config, timing, defaults):
     """Resolve automatic or explicit clock IDs into one hardware frequency table."""
     mode = config.get("clock_mode", "auto")
     if mode not in ("auto", "manual"):
@@ -360,7 +363,7 @@ def _clock_bindings(units, config, timing):
         for field, value in _unit_periods(unit.cfg).items():
             path = prefix + field
             assigned[path] = 0
-            if value is not None and field not in unit.cfg.derived_defaults:
+            if value is not None and prefix + field not in defaults:
                 required.add(path)
         carriers[prefix + "pwm.f_sw"] = unit.cfg.pwm.f_sw
     requested = config.get("clocks", {})
@@ -406,8 +409,10 @@ def _bindings(simulation, config, model, *, events=None):
         if unit.cfg.pwm.pattern_sync == "pulse":
             raise TypeError(f"{name}: the Imperix hardware PWM adapter does not implement "
                             "complete-pulse updates")
-        explicit_control_offset = (unit.cfg.ctrl.offset is not None
-                                   and "ctrl.offset" not in unit.cfg.derived_defaults)
+        explicit_control_offset = (
+            unit.cfg.ctrl.offset is not None
+            and f"units.{name}.ctrl.offset" not in simulation.p.derived_defaults
+        )
         if explicit_control_offset or unit.cfg.meas.offset is not None:
             raise ValueError(f"{name}: hardware timing comes from imperix.sampling_phase on the CLK0 "
                              "grid; configured clock offsets (ctrl.offset, meas.offset) have no "
@@ -422,7 +427,9 @@ def _bindings(simulation, config, model, *, events=None):
     phase = _positive(config.get("sampling_phase", 0.5), "sampling_phase", zero=True)
     if phase >= 1.0:
         raise ValueError("sampling_phase must be in [0, 1)")
-    clocks, assigned = _clock_bindings(units, config, timing)
+    clocks, assigned = _clock_bindings(
+        units, config, timing, simulation.p.derived_defaults,
+    )
     adc, pwm, normalized = {}, set(), {}
     for name, unit in units.items():
         cfg, binding = unit.cfg, bindings[name]
@@ -459,7 +466,8 @@ def _bindings(simulation, config, model, *, events=None):
                 f"{name}: complementary hardware PWM requires positive "
                 f"units.{name}.pwm.dead_time"
             )
-        if cfg.protection.overcurrent.enable and binding.get("hardware_overcurrent_configured") is not True:
+        if (cfg.protection.overcurrent.enable
+                and binding.get("hardware_overcurrent_configured") is not True):
             raise ValueError(f"{name}: enabled fast protection requires hardware_overcurrent_configured=true")
         default_ramp = next((event.ramp for event in (simulation.p.changes if events is None else events)
                              if event.values.get(f"units.{name}.connected") is True),
@@ -746,9 +754,6 @@ def _export_imperix(simulation, out_dir, name, variables, reusable, *,
     if missing := set(event_targets) - runtime.by_path.keys():
         raise ValueError("Imperix event target variables must remain tunable: "
                          + ", ".join(sorted(missing)))
-    model = model if model is not None else _ModelGenerator(
-        prepared, runtime, zoh_initial=generator.zoh_initial
-    )
     bindings, adc, clocks, timing, phase, assigned = _bindings(
         prepared, config, model, events=simulation.p.changes)
     period = timing["interrupt_period"]

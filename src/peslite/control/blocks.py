@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 from ..solver.model import ConfigError, _real
 
 __all__ = ["A120", "abc2complex", "complex2abc", "phases", "complex_power",
-           "unit_delay", "clamp", "smoothstep", "peak_abs",
+           "unit_delay", "smoothstep", "peak_abs",
            "Integrator", "PI", "OutputLimit", "Filter", "HoldTimer", "MovingWindow"]
 
 
@@ -58,10 +58,6 @@ def unit_delay(value, previous):
 
 # ------------------------------------------------------------------ scalar helpers
 
-def clamp(x: float, lo: float, hi: float) -> float:
-    return lo if x < lo else hi if x > hi else x
-
-
 def smoothstep(x: float) -> float:
     """Smooth ramp from 0 to 1 on [0, 1], constant outside."""
     x = min(1.0, max(0.0, x))
@@ -83,31 +79,65 @@ def peak_abs(values) -> float:
 
 # ------------------------------------------------------------------ dynamic control blocks
 
+def _bounded(value, limit):
+    """Project a real or complex value onto a magnitude bound."""
+    magnitude = abs(value)
+    return value * (limit / magnitude) if magnitude > limit else value
+
+
+_SAMPLE_POINTS = {"previous": 0.0, "midpoint": 0.5, "updated": 1.0}
+
+
 class Integrator:
     """Integrator with one user-facing call and construction-time execution binding.
 
     ``period=None`` selects the continuous implementation: calling the block returns its present
     state and records the supplied derivative for the ODE solver.  A positive ``period`` selects
-    the sampled implementation, discretised by the trapezoidal rule.  Mode selection therefore
-    adds no branch to the block's hot path.
+    the sampled implementation. ``sample_point`` selects whether a sampled call returns the state
+    before, halfway through or after ``value += period * derivative``. An optional magnitude
+    ``limit`` bounds real and complex states. Execution mode, sample point and limiting are bound
+    at construction, so their selection adds no branch to the hot path.
     """
 
-    def __new__(cls, period: float | None, initial=0.0):
+    def __new__(cls, period: float | None, initial=0.0, *,
+                sample_point: str = "midpoint", limit: float | None = None):
         if cls is Integrator:
-            impl = _ContinuousIntegrator if period is None else _SampledIntegrator
+            if sample_point not in _SAMPLE_POINTS:
+                raise ValueError(
+                    "integrator sample_point must be previous, midpoint or updated, "
+                    f"got {sample_point!r}"
+                )
+            if period is None:
+                impl = _ContinuousIntegrator if limit is None else _LimitedContinuousIntegrator
+            else:
+                impl = _SampledIntegrator if limit is None else _LimitedSampledIntegrator
             return object.__new__(impl)
         return object.__new__(cls)
 
-    def __init__(self, period: float | None, initial=0.0) -> None:
+    def __init__(self, period: float | None, initial=0.0, *,
+                 sample_point: str = "midpoint", limit: float | None = None) -> None:
         if period is not None and (not math.isfinite(period) or period <= 0.0):
             raise ValueError(f"integrator period must be finite and positive, got {period}")
+        if limit is not None and (not math.isfinite(limit) or limit <= 0.0):
+            raise ValueError(f"integrator limit must be finite and positive, got {limit}")
         self.T = None if period is None else _real(period)
+        self.limit = None if limit is None else _real(limit)
+        self.output_fraction = _SAMPLE_POINTS[sample_point]
         self.initial = initial
         self.value = initial
         self.derivative = initial * 0
 
     def __call__(self, derivative):
         raise NotImplementedError
+
+    @property
+    def state(self):
+        """Return the present state without advancing it."""
+        return self.value
+
+    def hold(self) -> None:
+        """Keep the state unchanged during the current continuous evaluation."""
+        self.derivative = self.initial * 0
 
     def reset(self) -> None:
         self.value = self.initial
@@ -126,21 +156,50 @@ class Integrator:
     def state_bindings(self):
         return {"": (self, "value")}
 
+    def derivative_bindings(self):
+        return {"": (self, "derivative", None)}
+
 
 class _SampledIntegrator(Integrator):
-    """Tustin realisation of ``1/s`` with one stored state."""
+    """One sampled state recurrence with a construction-selected output point."""
 
     def __call__(self, derivative):
-        half_step = 0.5 * self.T * derivative
-        output = self.value + half_step
-        self.value = output + half_step
-        return output
+        previous = self.value
+        self.value = previous + self.T * derivative
+        return previous + self.output_fraction * (self.value - previous)
+
+
+class _LimitedSampledIntegrator(_SampledIntegrator):
+    @property
+    def state(self):
+        return _bounded(self.value, self.limit)
+
+    def __call__(self, derivative):
+        previous = self.value
+        self.value = _bounded(previous + self.T * derivative, self.limit)
+        return previous + self.output_fraction * (self.value - previous)
 
 
 class _ContinuousIntegrator(Integrator):
     def __call__(self, derivative):
         self.derivative = derivative
         return self.value
+
+
+class _LimitedContinuousIntegrator(Integrator):
+    @property
+    def state(self):
+        return _bounded(self.value, self.limit)
+
+    def __call__(self, derivative):
+        output = self.state
+        if abs(self.value) >= self.limit:
+            radial = (derivative * output.conjugate()).real
+            if radial > 0.0:
+                derivative -= radial / (self.limit * self.limit) * output
+        self.derivative = derivative
+        return output
+
 
 class PI:
     """PI law with sampled and continuous implementations behind one call.
@@ -171,6 +230,10 @@ class PI:
     def __call__(self, r, fb, ff=0.0):
         raise NotImplementedError
 
+    def hold(self) -> None:
+        """Keep the integral unchanged during the current continuous evaluation."""
+        self.derivative = self.initial * 0
+
     def reset(self) -> None:
         self.integral = self.initial
         self.derivative = self.initial * 0
@@ -187,6 +250,9 @@ class PI:
 
     def state_bindings(self):
         return {"": (self, "integral")}
+
+    def derivative_bindings(self):
+        return {"": (self, "derivative", None)}
 
 
 class _SampledPI(PI):
@@ -281,7 +347,7 @@ class Filter:
         if cls is Filter:
             order = _filter_order(den)
             if period is None:
-                impl = (_ContinuousGain if order == 0 else
+                impl = (_SampledGain if order == 0 else
                         _ContinuousFilter1 if order == 1 else _ContinuousFilterN)
             else:
                 impl = (_SampledGain if order == 0 else
@@ -407,6 +473,17 @@ class Filter:
         # binding individual array entries into the packed ODE state.
         return None
 
+    def derivative_bindings(self):
+        if self.order == 0:
+            return {}
+        if self.order == 1:
+            return {"": (self, "derivative", 0)}
+        return {str(index): (self, "derivative", index) for index in range(self.order)}
+
+    def hold(self) -> None:
+        """Keep every filter state unchanged during the current continuous evaluation."""
+        self.derivative = tuple(value * 0 for value in self._initial) if self.order else ()
+
     def reset(self) -> None:
         if self.order == 1:
             self.x0 = self._initial[0]
@@ -418,10 +495,6 @@ class Filter:
 class _SampledGain(Filter):
     def __call__(self, value):
         return self.gain * value
-
-
-class _ContinuousGain(_SampledGain):
-    pass
 
 
 class _SampledFilter1(Filter):

@@ -18,7 +18,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .assembly.params import Params, _load_case, _unit_items, dumps, to_dict
+from .assembly.syntax import Params, _load_case, _unit_items, dumps, to_dict
 from .solver.model import ConfigError
 from .solver.simulation import Simulation, SimulationResult, json_value, validate_model
 
@@ -196,6 +196,56 @@ def _run_outcome(config: Path, out: Path, result: SimulationResult) -> _CommandO
     ))
 
 
+def _result_history(output: Path) -> list[dict[str, Any]]:
+    """Describe simulation results immediately below the current output directory."""
+    records = []
+    if not output.is_dir():
+        return records
+    for directory in sorted(path for path in output.iterdir() if path.is_dir()):
+        summary_path = directory / "summary.json"
+        if not summary_path.is_file():
+            continue
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            if not isinstance(summary, dict):
+                raise ValueError("the summary root is not an object")
+            status = summary.get("status")
+            t_stop = summary.get("t_stop")
+            wall_time = summary.get("wall_time")
+            error = None
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+            status, t_stop, wall_time, error = "invalid", None, None, str(exc)
+        records.append({
+            "name": directory.name,
+            "directory": _absolute(directory),
+            "summary": _absolute(summary_path),
+            "status": status,
+            "t_stop": t_stop,
+            "wall_time": wall_time,
+            "error": error,
+        })
+    return records
+
+
+def _ls_main(argv=None) -> int | _CommandOutcome:
+    """List simulation results in the current working directory."""
+    ap = _command_parser(prog="peslite ls", description=_ls_main.__doc__)
+    ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
+    args = ap.parse_args(argv)
+    records = _result_history(_RESULTS)
+    if args.json:
+        return _CommandOutcome(0, _payload(
+            "ls", output={"directory": _absolute(_RESULTS), "summary": None, "files": []},
+            results=records,
+        ))
+    if records:
+        for record in records:
+            print(f"{record['name']}  {record['status'] or 'unknown'}  {record['directory']}")
+    else:
+        print(f"No simulation results in {_RESULTS}.")
+    return 0
+
+
 _BRIDGE_PRESETS = {"switching": ("fixed", "RK4"), "pwm_averaging": ("fixed", "RK4"),
                    "averaging": ("adaptive", "DP45")}
 
@@ -289,7 +339,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     """Run a simulation file and save its states, summary and configured signals."""
     ap = _command_parser(
         prog=prog, description=_run_main.__doc__,
-        epilog="commands: run, create, validate, inspect, export, debug; a simulation file without a command implies run",
+        epilog="commands: run, ls, create, validate, inspect, export, debug; a simulation file without a command implies run",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_configuration_arguments(ap, optional=True)
@@ -367,7 +417,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     if args.plot:
         try:
             from .assembly.addons import import_addon
-            _plot_result = import_addon("plotting", "function").plot_result
+            import_addon("plotting", "function").plot_result  # validate before simulation
         except (ImportError, RuntimeError) as exc:
             ap.error(f"--plot: {exc}")
     sim = _assemble_command(p, config, args.json, interface_text)
@@ -683,11 +733,79 @@ def _export_main(argv=None) -> int | _CommandOutcome:
     return run_code
 
 
+def _debug_run_result(config: Path, run_dir: Path, report: Mapping[str, Any],
+                      json_output: bool) -> int | _CommandOutcome:
+    """Return the common CLI result for ordinary debug runs and derived recordings."""
+    status = report["status"]
+    error = report.get("error")
+    report_path = _absolute(run_dir / "report.json")
+    code = (0 if status == "passed" else 6 if status == "failed" else
+            2 if error and error["stage"] in {"configuration", "assembly"} else 4)
+    if not json_output:
+        print(f"Debug {status}: {run_dir}")
+        return code
+    failure = None
+    if error:
+        failure = {
+            "code": f"debug_{error['stage']}_error", "message": error["message"],
+            "path": report_path,
+        }
+    elif status == "failed":
+        failure = {"code": "debug_checks_failed",
+                   "message": "one or more debug checks failed", "path": report_path}
+    elif status == "stopped":
+        failure = {"code": "debug_stopped",
+                   "message": report["simulation"].get("stop_reason"), "path": report_path}
+    return _CommandOutcome(code, _payload(
+        "debug", config=config, status="ok" if code == 0 else "error", code=code,
+        output={"directory": _absolute(run_dir), "summary": report_path,
+                "files": [_absolute(path) for path in sorted(run_dir.iterdir())
+                          if path.is_file()]},
+        simulation=report["simulation"] or None,
+        diagnostics=report["diagnostics"], error=failure,
+        debug={"status": status, "checks": report["checks"],
+               "record": report.get("record") or None},
+    ))
+
+
+def _validate_debug_limits(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0.0):
+        parser.error("--timeout must be finite and positive")
+    if args.max_rhs is not None and args.max_rhs <= 0:
+        parser.error("--max-rhs must be positive")
+
+
+def _stage_limits(parser: argparse.ArgumentParser, written: list[str], *, option: str,
+                  default: float, valid: Callable[[float], bool]
+                  ) -> tuple[float, dict[str, float]]:
+    """Parse repeatable ``NUMBER`` and ``STAGE=NUMBER`` loop criteria."""
+    common, stages = default, {}
+    common_given = False
+    for item in written:
+        selector, separator, value_text = item.partition("=")
+        try:
+            value = float(value_text if separator else selector)
+        except ValueError:
+            parser.error(f"{option} requires NUMBER or STAGE=NUMBER")
+        if not math.isfinite(value) or not valid(value):
+            parser.error(f"{option} value is outside its valid range")
+        if separator:
+            if not selector:
+                parser.error(f"{option} stage name must not be empty")
+            stages[selector] = value
+        elif common_given:
+            parser.error(f"{option} accepts only one unqualified value")
+        else:
+            common, common_given = value, True
+    return common, stages
+
+
 def _debug_main(argv=None) -> int | _CommandOutcome:
     """Run a file-backed control-graph debug overlay and write structured evidence."""
     try:
         from .addons.functions.debug import (
-            DebugPlan, debug_history, debug_root, execute_debug, parse_operation, read_debug_plan,
+            DebugPlan, debug_history, debug_loops, debug_root, execute_debug, parse_operation,
+            read_debug_plan, remove_debug_history, zoom_plan,
         )
     except ModuleNotFoundError as exc:
         if exc.name == "peslite.addons.functions.debug":
@@ -695,17 +813,154 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
         raise
 
     values = list(argv or ())
-    listing = bool(values and values[0] == "ls")
-    if listing:
-        values.pop(0)
-        ap = _command_parser(prog="peslite debug ls", description="List debug runs for a case.")
+    history_command = values.pop(0) if values and values[0] in {"ls", "rm", "zoom", "loops"} else None
+    if history_command == "loops":
+        ap = _command_parser(
+            prog="peslite debug loops",
+            description="Test declared control-loop channels from the inside out.",
+        )
+        _add_configuration_arguments(ap)
+        ap.add_argument("run", metavar="RUN_ID", help="run ID printed by debug ls")
+        ap.add_argument("--unit", action="append", default=[], help="unit to test; repeatable")
+        ap.add_argument("--stage", action="append", default=[],
+                        help="full stage name to test; repeatable")
+        ap.add_argument("--at", type=float, metavar="SECONDS",
+                        help="validate and use this operating instant instead of the run end")
+        ap.add_argument("--period", type=float, metavar="SECONDS",
+                        help="period used to validate the operating point")
+        ap.add_argument("--step", type=float, default=0.1,
+                        help="reference step fraction, or absolute value at zero; radians for phase")
+        ap.add_argument("--periods", type=int, default=40,
+                        help="control periods before and after each step")
+        ap.add_argument("--overshoot", action="append", default=[], metavar="[STAGE=]PERCENT")
+        ap.add_argument("--settling-band", action="append", default=[],
+                        metavar="[STAGE=]FRACTION")
+        ap.add_argument("--skip-events", action="store_true",
+                        help="omit case events after the operating point")
+        ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
+        ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
+        ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
+        args = _parse_command_args(ap, values)
+        _validate_debug_limits(ap, args)
+        overshoot, stage_overshoot = _stage_limits(
+            ap, args.overshoot, option="--overshoot", default=25.0,
+            valid=lambda value: value >= 0.0,
+        )
+        settling_band, stage_settling_band = _stage_limits(
+            ap, args.settling_band, option="--settling-band", default=0.02,
+            valid=lambda value: 0.0 < value < 1.0,
+        )
+        try:
+            config, p, _model, interface_text = _load_command_params(args, {
+                "simulation.progress.enable": False,
+            })
+            source = debug_root(config, _RESULTS) / args.run
+            if source.is_symlink() or not source.is_dir():
+                raise ConfigError(f"unknown debug run ID: {args.run!r}")
+            directory, report = debug_loops(
+                config, p, interface_text, source, units=tuple(args.unit),
+                stage_names=tuple(args.stage), at=args.at, period=args.period,
+                step=args.step, periods=args.periods, overshoot=overshoot,
+                settling_band=settling_band, stage_overshoot=stage_overshoot,
+                stage_settling_band=stage_settling_band, skip_events=args.skip_events,
+                timeout=args.timeout, max_rhs=args.max_rhs,
+            )
+        except FileNotFoundError as exc:
+            ap.error(str(exc))
+        except (ConfigError, OSError, json.JSONDecodeError) as exc:
+            if args.json:
+                raise _CommandFailure(2, "configuration_error", str(exc)) from None
+            raise
+        code = 0 if report["verdict"] == "pass" else 6
+        if args.json:
+            return _CommandOutcome(code, _payload(
+                "debug", config=config, status="ok" if code == 0 else "error", code=code,
+                output={"directory": _absolute(directory),
+                        "summary": _absolute(directory / "loops.json"),
+                        "files": [_absolute(directory / "loops.json")]},
+                debug={"loops": report},
+                error=None if code == 0 else {
+                    "code": "debug_loops_failed", "message": str(report.get("problem")),
+                    "path": _absolute(directory / "loops.json"),
+                },
+            ))
+        for stage in report["stages"]:
+            details = "; ".join(stage["reasons"]) if stage["reasons"] else "passed"
+            print(f"{stage['name']}: {stage['verdict']} ({details})")
+        print(f"Loop tests {report['verdict']}: {directory}")
+        return code
+    if history_command == "zoom":
+        ap = _command_parser(
+            prog="peslite debug zoom",
+            description="Rerun a bounded accepted-step recording around one saved finding.",
+        )
+        _add_configuration_arguments(ap)
+        ap.add_argument("run", metavar="RUN_ID", help="run ID printed by debug ls")
+        ap.add_argument("--finding", help="finding ID; defaults to the run assessment primary")
+        ap.add_argument("--before", type=float, metavar="SECONDS")
+        ap.add_argument("--after", type=float, metavar="SECONDS")
+        ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
+        ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
+        ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
+        args = _parse_command_args(ap, values)
+        _validate_debug_limits(ap, args)
+        try:
+            config, p, _model, interface_text = _load_command_params(args, {
+                "simulation.progress.enable": False,
+            })
+            source = debug_root(config, _RESULTS) / args.run
+            if source.is_symlink() or not source.is_dir():
+                raise ConfigError(f"unknown debug run ID: {args.run!r}")
+            plan = zoom_plan(source, p, finding=args.finding,
+                             before=args.before, after=args.after)
+            run_dir, report = execute_debug(
+                config, p, interface_text, plan, plan_directory=source,
+                output=_RESULTS, timeout=args.timeout, max_rhs=args.max_rhs,
+            )
+        except FileNotFoundError as exc:
+            ap.error(str(exc))
+        except ConfigError as exc:
+            if args.json:
+                raise _CommandFailure(2, "configuration_error", str(exc)) from None
+            raise
+        return _debug_run_result(config, run_dir, report, args.json)
+    if history_command is not None:
+        ap = _command_parser(prog=f"peslite debug {history_command}",
+                             description=f"{'List' if history_command == 'ls' else 'Remove'} "
+                                         "debug runs for a case in the current output directory.")
         ap.add_argument("config", help="simulation file path or bundled example name")
+        if history_command == "rm":
+            ap.add_argument("runs", nargs="*", metavar="RUN_ID", help="run ID printed by debug ls")
+            ap.add_argument("--all", action="store_true", help="remove every run for this case")
         ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
         args = ap.parse_args(values)
+        if history_command == "rm" and not args.all and not args.runs:
+            ap.error("name at least one RUN or use --all")
+        if history_command == "rm" and args.all and args.runs:
+            ap.error("RUN and --all cannot be combined")
         try:
             config = _config_path(args.config)
         except FileNotFoundError as exc:
             ap.error(str(exc))
+        if history_command == "rm":
+            try:
+                removed = remove_debug_history(
+                    config, tuple(args.runs), output=_RESULTS, all_runs=args.all,
+                )
+            except ConfigError as exc:
+                if args.json:
+                    raise _CommandFailure(
+                        2, "configuration_error", str(exc), config=config,
+                    ) from None
+                raise
+            records = [{"id": path.name, "directory": _absolute(path)} for path in removed]
+            if args.json:
+                return _CommandOutcome(0, _payload("debug", config=config, removed=records))
+            if records:
+                print("\n".join(f"Removed {item['id']}  {item['directory']}" for item in records))
+            else:
+                print(f"No debug runs for {config.stem}.")
+            return 0
         runs = debug_history(config, _RESULTS)
         records = [{"id": path.name, "directory": _absolute(path),
                     "plan": _absolute(path / "debug.pesdbg"),
@@ -722,10 +977,10 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
     ap = _command_parser(prog="peslite debug", description=_debug_main.__doc__)
     _add_configuration_arguments(ap)
     ap.add_argument("operations", nargs="*", metavar="OPERATION",
-                    help="quoted +/− connection or ~ parameter operation")
+                    help="quoted +/− connection or PATH=VALUE parameter operation")
     origin = ap.add_mutually_exclusive_group()
     origin.add_argument("--plan", metavar="FILE", help="read this .pesdbg plan")
-    origin.add_argument("--from", dest="from_run", metavar="RUN",
+    origin.add_argument("--from", dest="from_run", metavar="RUN_ID",
                         help="inherit one run ID or .pesdbg path")
     origin.add_argument("--fresh", action="store_true", help="do not inherit the latest run")
     ap.add_argument("--state-policy", choices=("continue", "freeze", "tracking"),
@@ -738,10 +993,7 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
     ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
     ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
     args = _parse_command_args(ap, values)
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0.0):
-        ap.error("--timeout must be finite and positive")
-    if args.max_rhs is not None and args.max_rhs <= 0:
-        ap.error("--max-rhs must be positive")
+    _validate_debug_limits(ap, args)
     try:
         config, p, _model, interface_text = _load_command_params(args, {
             "simulation.progress.enable": False,
@@ -801,19 +1053,7 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
         if args.json:
             raise _CommandFailure(4, "debug_error", str(exc), config=config) from None
         raise
-    status = report["status"]
-    code = 0 if status == "passed" else 6 if status == "failed" else 4
-    if args.json:
-        return _CommandOutcome(code, _payload(
-            "debug", config=config, status="ok" if code == 0 else "error", code=code,
-            output={"directory": _absolute(run_dir),
-                    "summary": _absolute(run_dir / "report.json"),
-                    "files": [_absolute(run_dir / "debug.pesdbg"),
-                              _absolute(run_dir / "report.json")]},
-            debug={"status": status, "checks": report["checks"]},
-        ))
-    print(f"Debug {status}: {run_dir}")
-    return code
+    return _debug_run_result(config, run_dir, report, args.json)
 
 
 def _warning_diagnostics(caught) -> list[dict[str, str]]:
@@ -867,14 +1107,16 @@ def _json_command(command: str, invoke: Callable[[], int | _CommandOutcome]) -> 
 
 
 def main(argv=None) -> int:
-    """Create, run, validate, inspect, export or debug a PESLite simulation."""
+    """Create, run, list, validate, inspect, export or debug a PESLite simulation."""
     values = list(sys.argv[1:] if argv is None else argv)
-    commands = {"run", "create", "validate", "inspect", "export", "debug"}
+    commands = {"run", "ls", "create", "validate", "inspect", "export", "debug"}
     explicit_command = bool(values and values[0] in commands)
     command = values.pop(0) if explicit_command else "run"
     json_output = "--json" in values
     if command == "run":
         invoke = lambda: _run_main(values, prog="peslite run" if explicit_command else "peslite")
+    elif command == "ls":
+        invoke = lambda: _ls_main(values)
     elif command == "validate":
         invoke = lambda: _validate_main(values)
     elif command == "inspect":

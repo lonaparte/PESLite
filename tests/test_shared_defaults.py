@@ -9,10 +9,11 @@ import numpy as np
 from peslite.addons.functions.online_analysis import small_signal, small_signal_report
 from peslite.solver.commutation import Commutation
 from peslite.assembly.cpp import _CppGenerator
-from peslite.assembly.params import OutputParams, PWMParams, SolverParams
+from peslite.assembly.syntax import OutputParams, SolverParams
+from peslite.components.pwm import PWM
 from peslite.components.pwm import (CarrierComparison, PhaseShiftModulator,
                                     SynchronousCarrier, carrier)
-from peslite.control.controller import ControlGraph
+from peslite.assembly.control import ControlGraph
 from peslite.defaults import (
     DEFAULT_ALGEBRAIC_ATOL,
     DEFAULT_ALGEBRAIC_MAX_ITERATIONS,
@@ -36,14 +37,12 @@ from peslite.defaults import (
     DEFAULT_STABILITY_PERIODIC_TOLERANCE,
 )
 from peslite.solver.energy import ph_report
-from peslite.solver.implicit import ImplicitSolver
 from peslite.solver.integrators import (AdaptiveSolver, AutoSolver, DormandPrince45,
-                                        FixedStepSolver, integrator)
-from peslite.solver.linearization import linearize_loop
+                                        FixedStepSolver, ImplicitSolver, integrator)
+from peslite.solver.linearization import linearize_loop, split_error_bound
 from peslite.solver.model import Model, _AlgebraicLoop
 from peslite.solver.multirate import MultirateSolver
 from peslite.solver.simulation import Recorder, _CSVTable
-from peslite.solver.splitbound import split_error_bound
 
 
 def _defaults(callable_):
@@ -123,7 +122,7 @@ def test_shared_execution_defaults_are_selected_by_their_owners():
 
 
 def test_shared_pwm_and_linearization_defaults_are_explicit_parameters():
-    pwm = {item.name: item.default for item in fields(PWMParams)}
+    pwm = {item.name: item.default for item in fields(PWM.Params)}
 
     assert pwm["carrier_phase"] == DEFAULT_PWM_CARRIER_PHASE
     assert pwm["alignment"] == DEFAULT_PWM_ALIGNMENT

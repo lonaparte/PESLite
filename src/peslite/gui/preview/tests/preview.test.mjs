@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildTimeline, createPESPreview, parsePES, layoutView, normalizeLayout,
-  routeEdge, pathData, chooseSides, niceTicks, segmentAt,
+  routeEdge, pathData, chooseSides, niceTicks, segmentAt, nodeInfo, edgeInfo,
+  INFO_PARAMETER_LINES,
 } from '../test-output/index.js';
 
 const SAMPLE = `# Standalone PES preview syntax
@@ -203,6 +204,7 @@ class FakeElement {
     if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this);
   }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  removeAttribute(name) { this.attributes.delete(name); }
   getAttribute(name) { return this.attributes.get(name) || null; }
   addEventListener(name, handler) {
     this.listeners.set(name, [...(this.listeners.get(name) || []), handler]);
@@ -372,6 +374,100 @@ test('reports node and edge selections through the shared renderer API', () => {
     findAll(host, node => node.getAttribute('aria-label')?.startsWith('Select connection '))[0].click();
     assert.deepEqual(nodes, [['A', 'circuit']]);
     assert.deepEqual(edges, [[preview.getModel().views[0].edges[0].id, 'circuit']]);
+    preview.destroy();
+  } finally { globalThis.document = old; }
+});
+
+function rows(info) { return Object.fromEntries(info.rows.map(row => [row.label, row.value])); }
+
+test('describes blocks and connections from parser-owned metadata', () => {
+  const model = parsePES(SAMPLE), [circuit, controller] = model.views;
+  const vsc = nodeInfo(model, circuit, circuit.nodes.find(node => node.id === 'VSC'), 0);
+  assert.equal(rows(vsc).Type, 'vsc');
+  assert.equal(rows(vsc).Controller, 'gfl');
+  assert.match(rows(vsc).Loops, /PLL \(SRFPLL\)/);
+  assert.equal(rows(vsc).Status, 'disconnected at t = 0 s');
+  assert.deepEqual(vsc.parameters, ['ac_filter:', '  l_f_pu: 0.2']);
+
+  const pll = nodeInfo(model, controller, controller.nodes.find(node => node.id === 'PLL'), 0.3);
+  assert.equal(rows(pll).Type, 'SRFPLL');
+  assert.deepEqual(pll.parameters, ['kp_pu: 20', 'ki_pu: 1200']);
+  const edge = edgeInfo(model, controller, controller.edges[0], 0.3);
+  assert.equal(edge.title, 'PLL.theta → Current.theta');
+  assert.equal(rows(edge).Status, 'active');
+});
+
+test('resolves parameter-domain definitions without a component-domain table', () => {
+  const examples = fileURLToPath(new URL('../../../../../examples/', import.meta.url));
+  const source = readFileSync(join(examples, 'gfl-example.pes'), 'utf8');
+  const model = parsePES(source);
+  const vsc = model.views[0].nodes.find(node => node.id === 'vsc');
+  assert.equal(vsc.definition.path, 'units.vsc');
+  assert.equal(vsc.type, 'vsc');
+  assert.equal(vsc.controllerType, 'gfl');
+  assert.equal(nodeInfo(model, model.views[0], vsc, 0).parameters.length, INFO_PARAMETER_LINES);
+
+  const expanded = parsePES(source.replace('grid -- pcc -- vsc\n',
+    'grid -- pcc -- vsc\n\n@vsc\nSRFPLL.frame -> CurrentLoop.frame\n' +
+    'CurrentLoop -> ThreePhaseModulation\n'));
+  const view = expanded.views.find(item => item.name === 'vsc');
+  const current = view.nodes.find(node => node.id === 'CurrentLoop');
+  const modulation = view.nodes.find(node => node.id === 'ThreePhaseModulation');
+  assert.equal(current.definition.path, 'units.vsc.ctrl.loops.CurrentLoop');
+  assert.deepEqual(current.definition.parameters, ['bandwidth: 200.0']);
+  assert.deepEqual(modulation.definition.parameters, []);
+});
+
+function documentWithKeys() {
+  const listeners = new Map();
+  return {
+    listeners,
+    createElement: tag => new FakeElement(tag),
+    createElementNS: (_namespace, tag) => new FakeElement(tag),
+    addEventListener(name, handler) { listeners.set(name, [...(listeners.get(name) || []), handler]); },
+    removeEventListener(name, handler) {
+      listeners.set(name, (listeners.get(name) || []).filter(item => item !== handler));
+    },
+    key(name, event) { for (const handler of listeners.get(name) || []) handler(event); },
+  };
+}
+
+test('shows details only while Ctrl is held over a block', () => {
+  const old = globalThis.document;
+  const fake = documentWithKeys();
+  globalThis.document = fake;
+  try {
+    const host = new FakeElement('div'), preview = createPESPreview(host);
+    preview.update(SAMPLE); preview.navigate('VSC');
+    const card = () => findAll(host, node => node.className === 'pp-info')[0];
+    const pll = findAll(host, node => node.getAttribute('aria-label') === 'PLL (SRFPLL)')[0];
+    pll.fire('pointerenter', { clientX: 120, clientY: 80 });
+    assert.equal(card().hidden, true);
+    fake.key('keydown', { ctrlKey: true, metaKey: false });
+    assert.equal(card().hidden, false);
+    assert.equal(card().children[0].textContent, 'PLL');
+    fake.key('keyup', { ctrlKey: false, metaKey: false });
+    assert.equal(card().hidden, true);
+    preview.destroy();
+    assert.equal(fake.listeners.get('keydown').length, 0);
+    assert.equal(fake.listeners.get('keyup').length, 0);
+  } finally { globalThis.document = old; }
+});
+
+test('activates a pressed block on release under SVG pointer capture', () => {
+  const old = globalThis.document;
+  globalThis.document = documentWithKeys();
+  try {
+    const host = new FakeElement('div'), selected = [];
+    const preview = createPESPreview(host, { onNodeSelect: node => selected.push(node.id) });
+    preview.update(SAMPLE);
+    const picture = findAll(host, node => node.tagName === 'svg')[0];
+    const vsc = findAll(host, node => node.getAttribute('aria-label') === 'VSC (vsc)')[0];
+    vsc.fire('pointerdown', { clientX: 100, clientY: 100 });
+    picture.fire('pointerup', { clientX: 100, clientY: 100 });
+    assert.deepEqual(selected, ['VSC']);
+    vsc.click();
+    assert.deepEqual(selected, ['VSC']);
     preview.destroy();
   } finally { globalThis.document = old; }
 });

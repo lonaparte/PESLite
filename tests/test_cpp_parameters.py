@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import peslite
-from peslite.assembly.params import _written_out
+from peslite.assembly.syntax import _written_out
 from conftest import EXAMPLES
 from test_cpp_export import _compiler
 
@@ -19,7 +19,7 @@ pytestmark = pytest.mark.long
 
 def _case(name, mode):
     p = peslite.load(EXAMPLES / f"{name}-example.pes")
-    from peslite.assembly.params import _unit_items
+    from peslite.assembly.syntax import _unit_items
 
     values = {f"units.{unit}.bridge.model": mode for unit, _ in _unit_items(p.units)}
     values.update({
@@ -461,7 +461,7 @@ def test_vsc_measurement_bases_remain_adjustable_after_export(tmp_path):
 def test_runtime_reuses_parameter_validation_instead_of_a_cpp_device_whitelist(tmp_path):
     p = _case("buck", "pwm_averaging")
     binary = _compile(p, tmp_path / "model")
-    for path, value in (("elements.load.r", 0), ("buses.output.c", -1),
+    for path, value in (("elements.load.r", -1), ("buses.output.c", -1),
                         ("units.converter.filter.l_f", 0), ("simulation.solver.dt", 0),
                         ("units.converter.ctrl.loops.DCVoltageControl.minimum", 100)):
         with pytest.raises(ValueError):
@@ -540,7 +540,7 @@ def test_adc_offset_uses_the_shared_structural_guard(initial, changed, tmp_path)
     ("gfl", "pwm_averaging", "common"),
 ])
 def test_finite_bridge_parameters_use_the_shared_native_equations(name, mode, selection, tmp_path):
-    from peslite.assembly.params import _unit_items
+    from peslite.assembly.syntax import _unit_items
 
     p = _case(name, mode)
     names = tuple(unit for unit, _ in _unit_items(p.units))
@@ -671,7 +671,7 @@ def test_retained_clock_and_supply_reinitialize_the_adc_window_before_first_samp
 
 
 def test_retained_rms_periods_preserve_fixed_history_dimensions(tmp_path):
-    from peslite.assembly.params import from_dict
+    from peslite.assembly.syntax import from_dict
     from test_measurement_network import load_case
 
     tree = load_case()
@@ -706,7 +706,7 @@ def test_unrecorded_factory_mutation_cannot_be_silently_discarded(tmp_path):
     def make_system(params):
         system = peslite.System(params)
         branch = system.units["converter"].branch_f
-        branch.retune(1.8 * branch.L, branch.R)
+        branch.set_parameters(l=1.8 * branch.L, r=branch.R)
         return system
 
     simulation = peslite.Simulation(_case("buck", "pwm_averaging"), parts={"system": make_system})
@@ -721,7 +721,11 @@ def test_controller_factory_shares_parameterized_construction(tmp_path):
         pass
 
     p = _case("gfl", "pwm_averaging")
-    simulation = peslite.Simulation(p, parts={"vsc.ctrl": InheritedController})
+    simulation = peslite.Simulation(p, parts={
+        "vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=InheritedController,
+        ),
+    })
     binary = _compile(simulation, tmp_path / "model")
     _compare_run(p, binary, {"units.vsc.ctrl.loops.CurrentLoop.bandwidth": 250.0},
                  tmp_path / "run")

@@ -9,8 +9,10 @@ import pytest
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.params import ConfigError, from_dict, read_tree
-from peslite.components import ADC, MeasurementPorts
+from peslite.assembly.syntax import ConfigError, from_dict, read_tree
+from peslite.assembly import ADC, MeasurementPorts
+from peslite.assembly.adc import PortMeasurement
+from peslite.solver.energy import Port
 
 
 def load_case(model="pwm_averaging", link="ss", rms=True):
@@ -21,7 +23,7 @@ def load_case(model="pwm_averaging", link="ss", rms=True):
         unit["bridge"] = {"model": model}
         unit["meas"] = {"rms": {"current": window}} if rms else {}
     tree["elements"] = {
-        "load": {"type": "resistor", "bus": "charger.secondary.power", "r": 2.0, "series": True},
+        "load": {"type": "resistor", "bus": "charger.secondary.power", "r": 2.0},
     }
     tree["events"] = {}
     tree["simulation"].update(t_end=30e-6)
@@ -30,49 +32,26 @@ def load_case(model="pwm_averaging", link="ss", rms=True):
     return tree
 
 
-@pytest.mark.parametrize("link", ["ss", "lcc"])
-def test_series_resistor_matches_physical_series_loss_without_adding_states(link):
-    explicit = load_case(link=link, rms=False)
-    lumped = copy.deepcopy(explicit)
-    lumped.pop("elements")
-    resistance = "secondary_resistance" if link == "ss" else "secondary_compensation_resistance"
-    lumped["units"]["charger"]["link"][resistance] += 2.0
-    a, b = (peslite.Simulation(from_dict(tree)) for tree in (explicit, lumped))
-    assert a.system.model.state_labels() == b.system.model.state_labels()
-    assert not a.energy_problems
-    # Compare the actual physical differential equations, including nonzero stored energy.
-    y = np.linspace(0.01, 0.1, len(a.system.model.get_initial_values()))
-    np.testing.assert_allclose(a.system.model.rhs(0.0, y), b.system.model.rhs(0.0, y),
-                               rtol=1e-12, atol=1e-8)
-    a.run(out_dir=None)
-    load = a.system.named_elements["load"]
-    assert load.resistor.output.power == pytest.approx(2.0 * load.resistor.output.i ** 2)
+def test_port_measurement_starts_from_the_bound_port_values():
+    port = Port(name="measured", voltage=12.0, current=-3.0, scale=2.0)
+    measurement = PortMeasurement(port)
+
+    assert measurement.input.voltage == measurement.output.voltage == 12.0
+    assert measurement.input.current == measurement.output.current == -3.0
+    measurement.set_outputs(0.0)
+    assert measurement.output.power == 72.0
 
 
 @pytest.mark.parametrize("endpoint", ["charger", "charger.primary", "charger.primary.dc"])
 def test_shunt_load_resolves_unit_default_and_named_ports(endpoint):
     tree = load_case(rms=False)
-    tree["elements"]["load"].update(bus=endpoint, series=False)
+    tree["elements"]["load"]["bus"] = endpoint
     sim = peslite.Simulation(from_dict(tree))
     sim.system.model.sync(0.0, sim.system.model.get_initial_values())
     load = sim.system.named_elements["load"]
     primary = sim.units["charger.primary"]
-    assert load.resistor.port1.voltage == primary.dclink.output.u_dc
-    assert load.resistor.output.i == pytest.approx(primary.dclink.output.u_dc / 2.0)
-
-
-def test_series_elements_share_the_same_generic_insertion_path_in_declaration_order():
-    tree = load_case(rms=False)
-    tree["elements"]["extra"] = {
-        "type": "resistor", "bus": "charger.secondary.power", "r": 3.0, "series": True,
-    }
-    sim = peslite.Simulation(from_dict(tree))
-    sim.run(out_dir=None)
-    first = sim.system.named_elements["load"].resistor
-    second = sim.system.named_elements["extra"].resistor
-    np.testing.assert_allclose(first.output.i, second.output.i)
-    assert second.port1.voltage == first.output.u
-    assert second.output.power == pytest.approx(first.output.power * 1.5)
+    assert load.model.port1.voltage == primary.dclink.output.u
+    assert load.model.output.i == pytest.approx(primary.dclink.output.u / 2.0)
 
 
 @pytest.mark.parametrize("model", ["switching", "pwm_averaging", "averaging"])
@@ -88,11 +67,11 @@ def test_load_power_drives_the_existing_graph_and_load_step_keeps_state(model):
     before = sim.system.model.get_initial_values().copy()
     sim.system.apply(p.changes[0])
     np.testing.assert_array_equal(before, sim.system.model.get_initial_values())
-    assert sim.system.named_elements["load"].resistor.resistance == 3.0
+    assert sim.system.named_elements["load"].model.R == 3.0
     sim = peslite.Simulation(p)
     result = sim.run(out_dir=None)
     unit = sim.units["charger.secondary"]
-    load = sim.system.named_elements["load"].resistor
+    load = sim.system.named_elements["load"].model
     assert unit.ports.value("power") == load.output.power
     assert type(unit.ctrl).__name__ == "GraphController"
     assert result.summary["ph_verdict"] == "port-hamiltonian"
@@ -142,7 +121,7 @@ def test_rms_integrates_square_before_sampling_and_preserves_window_state():
 
 def test_rms_value_is_cached_until_the_window_changes_or_state_is_restored(monkeypatch):
     sqrt = Mock(wraps=math.sqrt)
-    monkeypatch.setattr("peslite.components.adc.math.sqrt", sqrt)
+    monkeypatch.setattr("peslite.assembly.adc.math.sqrt", sqrt)
     adc = ADC(MeasurementPorts({"current": lambda: 2.0}), 1.0, 1.0,
               rms={"current": 2.0})
     window = adc.rms["current"]
@@ -235,9 +214,9 @@ def test_continuous_rms_seeds_actual_initial_outputs_not_structure_probe_values(
     sim.run(out_dir=None)
     for unit in sim.units.values():
         if rms:
-            assert initial[id(unit.adc)]["current"] == pytest.approx(0.0, abs=1e-12)
-        # The first protection check at t0 reads the same refreshed outputs, with or without an ADC.
-            assert protected[id(unit.protection)] == pytest.approx((0.0,), abs=1e-12)
+            current = initial[id(unit.adc)]["current"]
+            # The first protection check reads the same refreshed physical current as the ADC.
+            assert protected[id(unit.protection)] == pytest.approx((current,), abs=1e-12)
 
 
 @pytest.mark.parametrize("side", ["primary", "secondary"])
@@ -267,15 +246,11 @@ def test_unused_rms_has_no_window_allocation_and_invalid_sources_fail_at_assembl
         peslite.Simulation(from_dict(tree))
 
 
-def test_instantaneous_measurement_has_no_duplicate_raw_conversion(monkeypatch):
-    import peslite.assembly.unit as unit_module
-
+def test_instantaneous_measurement_reuses_the_adc_sample_boundary():
     sim = peslite.Simulation(from_dict(load_case()))
     sim.system.model.sync(0.0, sim.system.model.get_initial_values())
-    constructor = Mock(wraps=unit_module.ConverterMeasurement)
-    monkeypatch.setattr(unit_module, "ConverterMeasurement", constructor)
     sample = sim.units["charger.primary"]._instantaneous_measurement(0.0)
-    assert constructor.call_count == 1
+    assert isinstance(sample, peslite.ADCSample)
     assert sample.samples == ()
 
 
@@ -306,9 +281,10 @@ def test_rms_protection_can_be_enabled_by_an_existing_set_event_without_new_stat
     assert sim.units["charger.primary"].protection.trip.t == pytest.approx(16e-6)
 
 
-def test_measurement_windows_and_series_connections_cannot_be_retuned_as_values():
+def test_measurement_windows_and_connections_cannot_be_retuned_as_values():
     tree = load_case()
-    tree["events"] = {"bad": {"type": "set", "t": 10e-6, "set": {"elements.load.series": False}}}
+    tree["events"] = {"bad": {"type": "set", "t": 10e-6,
+                               "set": {"elements.load.bus": "charger.primary.power"}}}
     with pytest.raises(ConfigError, match="cannot change during a run"):
         from_dict(tree)
     tree["events"] = {}

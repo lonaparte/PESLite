@@ -127,11 +127,17 @@ def test_electrothermal_element_uses_existing_source_not_an_electrical_netlist()
     assert element.connections() == {(element.model, "heat_W"): "load.power"}
     assert math.isfinite(element.model.output.case_K)
     with pytest.raises(ValueError, match="heat, current or switching source"):
-        ElectroThermal.Params(c_j_J_K=1, r_jc_K_W=1, c_c_J_K=1, r_ca_K_W=1)
+        ElectroThermal(
+            "thermal", ElectroThermal.Params(
+                c_j_J_K=1, r_jc_K_W=1, c_c_J_K=1, r_ca_K_W=1,
+            ), {}, None,
+        )
     with pytest.raises(ValueError, match="overlap"):
-        ElectroThermal.Params(
-            c_j_J_K=1, r_jc_K_W=1, c_c_J_K=1, r_ca_K_W=1,
-            heat_source="load.power", conduction_voltage_V=1,
+        ElectroThermal(
+            "thermal", ElectroThermal.Params(
+                c_j_J_K=1, r_jc_K_W=1, c_c_J_K=1, r_ca_K_W=1,
+                heat_source="load.power", conduction_voltage_V=1,
+            ), {}, None,
         )
 
 
@@ -284,7 +290,7 @@ def test_averaged_bridge_warns_instead_of_inventing_switching_edges(tmp_path):
 
 def test_natural_diode_commutations_apply_online_recovery_heat(tmp_path):
     import peslite
-    from peslite.assembly.params import from_dict
+    from peslite.assembly.syntax import from_dict
     from test_wpt_rectifier import SS, _tree
 
     tree = _tree(SS, 200.0, 30.0e-6, dt=20.0e-9)

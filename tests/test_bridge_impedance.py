@@ -89,7 +89,7 @@ def test_diode_leg_blocks_device_current_without_clamping_its_capacitor_port_cur
     bridge.power_port.current = 2.0
     y = model.get_initial_values()
     model.sync(0.0, y)
-    assert not bridge.diode_blocks_reverse_current()
+    assert not bridge.averaged_natural_conduction
     assert bridge.output.i_device == pytest.approx(0.0, abs=1e-15)
     assert model.rhs(0.0, y)[0] == pytest.approx(2.0 / 1e-4)
 
@@ -163,11 +163,12 @@ def test_averaged_state_fractions_match_the_existing_exact_carrier(width):
 @pytest.mark.parametrize("mode", ["switching", "pwm_averaging", "averaging"])
 @pytest.mark.parametrize("resistance", [1.0, 75.0])
 def test_three_phase_device_equations_solve_the_dc_network_directly(mode, resistance):
-    from peslite.assembly.circuit import compile_network, lower
-    from peslite.components.converter import DCLink, DCVoltageSource
+    from peslite.assembly.elements import compile_network, lower
+    from peslite.components.dclink import DCLink
+    from peslite.components.source import DCVoltageSource
 
     bridge, _ = _model(ThreePhaseBridge(), mode)
-    link = DCLink(None, DCVoltageSource(48.0, resistance))
+    link = DCLink(48.0, source=DCVoltageSource(48.0, R=resistance))
     subsystems = {"bridge": bridge, "link": link}
     declarations = {id(value): compile_network(value) for value in subsystems.values()}
     subsystems, connections, zoh, _circuit = lower(
@@ -184,7 +185,7 @@ def test_three_phase_device_equations_solve_the_dc_network_directly(mode, resist
     model = Model(subsystems, connections, zoh)
     model.sync(0.0, model.get_initial_values())
     expected = 48.0 / (1.0 + resistance * (2.0 / 3.0) / bridge.device_diode_resistance)
-    assert link.output.u_dc == pytest.approx(expected, rel=1e-8)
+    assert link.output.u == pytest.approx(expected, rel=1e-8)
     assert not model.algebraic_loops
 
 

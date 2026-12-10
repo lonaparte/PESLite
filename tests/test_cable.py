@@ -1,13 +1,18 @@
 """Core cable models, history, events and bridge-mode integration."""
 
+import math
+from types import SimpleNamespace
+
 import numpy as np
 import peslite
 import pytest
 
-from peslite.assembly.params import from_dict, runtime_changeable
-from peslite.components.cable import BergeronCableModel, Cable, LumpedCableModel
+from peslite.assembly.syntax import from_dict, runtime_changeable
+from peslite.components.cable import CableModel
+from peslite.components.cable import BergeronCableModel, LumpedCableModel
+from peslite.assembly.elements import ELEMENT_TYPES
 from peslite.solver import ConfigError
-from peslite.solver.history import DelayHistory
+from peslite.solver.signals import DelayHistory
 
 
 def test_cable_model_has_two_inward_ports_and_closes_its_power_balance():
@@ -18,7 +23,7 @@ def test_cable_model_has_two_inward_ports_and_closes_its_power_balance():
         g_per_km=2.0e-7,
         c_per_km=0.3e-6,
         sections=2,
-        voltage0=0j,
+        base=SimpleNamespace(v_phase_peak=0j),
     )
     cable.port1.voltage = 8000.0 + 200.0j
     cable.port2.voltage = 7600.0 - 100.0j
@@ -62,14 +67,38 @@ def test_delay_history_interpolates_committed_values_and_restores_checkpoints():
     assert history.values == [0.0, 1.0]
 
 
+def test_delay_history_uses_only_the_committed_interpolation_bracket():
+    history = DelayHistory(1.0, -1.0)
+    history.accept(0.0, 0.0)
+    history.accept(0.5, 1.0)
+
+    assert history(-0.1) == -1.0
+    assert history(0.0) == 0.0
+    assert history(0.5) == 1.0
+    assert history(0.9) == 1.0
+    assert history.derivative(0.0) == 0.0
+    assert history.derivative(0.5) == pytest.approx(2.0)
+    assert history.derivative(0.6) == 0.0
+    assert history.derivative(math.nan) == 0.0
+
+
 def test_cable_defaults_to_bergeron_and_rejects_unsupported_shunt_loss():
     values = {
         "bus1": "left", "bus2": "right", "length_km": 5.0,
         "r_per_km": 0.05, "l_per_km": 0.4e-3, "c_per_km": 0.2e-6,
     }
-    assert Cable.Params(**values).model == "bergeron"
+    assert CableModel.Params(**values).model == "bergeron"
     with pytest.raises(ConfigError, match="requires g_per_km=0"):
-        Cable.Params(**values, g_per_km=1.0e-8)
+        ELEMENT_TYPES["cable"](
+            "line", CableModel.Params(**values, g_per_km=1.0e-8),
+            {
+                "left": SimpleNamespace(phases=3),
+                "right": SimpleNamespace(phases=3),
+            },
+            SimpleNamespace(base=SimpleNamespace(v_phase_peak=1.0)),
+        )
+    with pytest.raises(ConfigError, match="cable.model: unknown model 'unknown'"):
+        ELEMENT_TYPES["cable"].model(CableModel.Params(**values, model="unknown"))
 
 
 @pytest.mark.parametrize("model", ["switching", "pwm_averaging", "averaging"])
@@ -90,6 +119,7 @@ def test_custom_cable_gfl_case_runs_in_every_bridge_mode(examples, tmp_path, mod
     simulation = peslite.Simulation(params)
     result = simulation.run(out_dir=tmp_path / model)
 
+    assert not runtime_changeable("elements.cable1.model", params)
     assert not runtime_changeable("elements.cable1.sections", params)
     assert simulation.ph_report.verdict == "port-hamiltonian"
     assert not result.tripped

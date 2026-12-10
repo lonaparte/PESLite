@@ -7,11 +7,12 @@ import pytest
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.circuit import Circuit
-from peslite.assembly.params import ConfigError, from_dict, to_dict
+from peslite.assembly.elements import Circuit
+from peslite.assembly.system import ConverterRuntime
+from peslite.assembly.syntax import ConfigError, from_dict, to_dict
 from peslite.components import HalfBridge, HalfBridgeDiodeConduction, PWMAveragingModel
 from peslite.solver.commutation import Commutation
-from peslite.control import (BridgeControlOutput, DCVoltageControl, GraphController,
+from peslite.control import (ControlOutput, DCVoltageControl, GraphController,
                              InductorCurrentControl, Startup)
 from peslite.solver.netlist import CurrentState, Dissipation, Inductor, VoltageSource
 
@@ -123,7 +124,7 @@ def test_scalar_power_uses_the_external_port_not_control_feedback(
     # Keep the regulation feedback deliberately different from the measured power port.
     unit.branch_f.output.i = current
     unit.bus.output.u = voltage
-    unit.dclink.output.u_dc = 48.0 if case == "boost" else 24.0
+    unit.dclink.output.u = 48.0 if case == "boost" else 24.0
     assert unit.ports.value("power") == pytest.approx(expected)
     if case != "buck":
         control_voltage = unit._port_value(unit._control_voltage_port)
@@ -171,11 +172,14 @@ class _FixedDutyController:
     def command(self, run, ramp=0.0):
         self.startup.command(run, ramp)
 
+    def control_inputs(self, _values):
+        return {}
+
     def __call__(self, _t, _measurement):
         if self.startup.in_progress:
             self.startup.advance()
-        return BridgeControlOutput(
-            duty=self.duty,
+        return ControlOutput(
+            commands={"duty": self.duty},
             gates=self.startup.active,
             startup_complete=self.startup.complete,
         )
@@ -223,7 +227,7 @@ def test_dc_converter_is_an_open_unit_connected_through_the_common_terminal_api(
 
     assert isinstance(unit.bridge.topology, peslite.HalfBridge)
     assert unit.bus is simulation.system.buses["output"]
-    assert ("converter.bus.dc", unit.dclink.port) in unit.port_bindings()
+    assert unit.dclink not in unit.subsystems().values()
     assert ("converter.bus.dc", unit.bridge.dc_port) in unit.port_bindings()
     assert ("converter.bus.power", unit.bridge.power_port) in unit.port_bindings()
     assert ("output", unit.branch_f.port2) in unit.port_bindings()
@@ -232,6 +236,22 @@ def test_dc_converter_is_an_open_unit_connected_through_the_common_terminal_api(
     assert not hasattr(unit, "plant")
     assert isinstance(unit.ctrl.graph.nodes["DCVoltageControl"], DCVoltageControl)
     assert isinstance(unit.ctrl.graph.nodes["InductorCurrentControl"], InductorCurrentControl)
+
+
+def test_unfiltered_dc_protection_uses_the_assembled_port_output_plan():
+    tree = to_dict(_case(model="switching", t_end=0.0001))
+    tree["units"]["converter"].pop("filter")
+    tree["units"]["converter"].pop("bus")
+    system = peslite.System(from_dict(tree))
+    unit = system.units["converter"]
+
+    assert unit.branch_f is None
+    assert system.protection_outputs == (
+        system.circuits[0].port_output_dependency(unit.bridge.power_port, "current"),
+    )
+    evaluator = system.model.output_evaluator(system.protection_outputs)
+    evaluator(0.0, system.model.get_initial_values())
+    assert np.isfinite(unit.bridge.power_port.current)
 
 
 def test_dc_converter_si_model_is_independent_of_the_optional_ac_base(tmp_path):
@@ -294,8 +314,8 @@ def test_half_bridge_device_placement_controls_unilateral_current():
     diode_unit = peslite.Simulation(_case(lower_controlled=False)).unit()
     controlled_unit = peslite.Simulation(_case(lower_controlled=True)).unit()
 
-    assert diode_unit.branch_f.unilateral
-    assert not controlled_unit.branch_f.unilateral
+    assert diode_unit.conduction is not None
+    assert controlled_unit.conduction is None
     assert not diode_unit.bridge.topology.lower_controlled
     assert controlled_unit.bridge.topology.lower_controlled
 
@@ -427,9 +447,9 @@ def test_averaged_bridge_currents_follow_the_connected_converter_state(model, tm
     assert unit.bridge.output.i_dc == pytest.approx(
         unit.bridge.input.upper_current_ratio * unit.branch_f.output.i
     )
-    assert unit.dclink.output.i_src == pytest.approx(unit.bridge.output.i_dc)
+    assert -unit.dclink.port.current == pytest.approx(unit.bridge.output.i_dc)
     assert unit.bridge.output.u_c * unit.branch_f.output.i == pytest.approx(
-        unit.dclink.output.u_dc * unit.bridge.output.i_dc
+        unit.dclink.output.u * unit.bridge.output.i_dc
     )
 
 
@@ -448,7 +468,7 @@ def test_reverse_averaged_bridge_is_a_lossless_two_port(
     simulation.run(out_dir=tmp_path / f"{model}-{circuit_model}")
     unit = simulation.unit()
     assert abs(unit.bridge.output.u_c * unit.branch_f.output.i) == pytest.approx(
-        abs(unit.dclink.output.u_dc * unit.bridge.output.i_dc)
+        abs(unit.dclink.output.u * unit.bridge.output.i_dc)
     )
     assert sum(port.power() for port in unit.bridge.ports) == pytest.approx(0.0, abs=1e-12)
 
@@ -574,8 +594,12 @@ def test_control_feedforward_depends_on_bridge_structure_not_an_application_name
     half = peslite.Simulation(_case()).unit().ctrl
     full = peslite.Simulation(_case(bridge_type="full_bridge", lower_controlled=True)).unit().ctrl
 
-    assert half.control_inputs(1.0, 12.0, 48.0)["meas.duty_feedforward"] == pytest.approx(0.25)
-    assert full.control_inputs(1.0, 12.0, 48.0)["meas.duty_feedforward"] == pytest.approx(0.625)
+    assert half.control_inputs({"current": 1.0, "voltage": 12.0, "vin": 48.0})[
+        "meas.duty_feedforward"
+    ] == pytest.approx(0.25)
+    assert full.control_inputs({"current": 1.0, "voltage": 12.0, "vin": 48.0})[
+        "meas.duty_feedforward"
+    ] == pytest.approx(0.625)
 
 
 def test_explicit_half_bridge_orientation_sets_the_named_bus_and_boost_feedforward():
@@ -585,7 +609,9 @@ def test_explicit_half_bridge_orientation_sets_the_named_bus_and_boost_feedforwa
     assert unit.bridge.topology.reverse_port
     assert ("converter.bus.power", unit.branch_f.port2) in unit.port_bindings()
     assert ("input", unit.branch_f.port1) in unit.port_bindings()
-    assert unit.ctrl.control_inputs(2.0, 48.0, 24.0)["meas.duty_feedforward"] == pytest.approx(0.5)
+    assert unit.ctrl.control_inputs({"current": 2.0, "voltage": 48.0, "vin": 24.0})[
+        "meas.duty_feedforward"
+    ] == pytest.approx(0.5)
 
 
 def test_averaged_boost_enters_dcm_from_its_operating_point():
@@ -732,7 +758,8 @@ def test_converter_families_share_one_unit_lifecycle_implementation():
         "connect", "start", "states_loaded", "begin", "sense", "actuate", "_set_gates",
     }
 
-    assert lifecycle <= set(peslite.Unit.__dict__)
+    assert lifecycle.isdisjoint(peslite.Unit.__dict__)
+    assert lifecycle <= set(ConverterRuntime.__dict__)
     assert lifecycle.isdisjoint(peslite.VSC.__dict__)
     assert lifecycle.isdisjoint(peslite.DCConverter.__dict__)
 
@@ -779,7 +806,7 @@ def test_dc_converter_uses_the_common_adc_and_protection_runtime(tmp_path):
 
 
 def test_dc_converter_rejects_protection_without_a_physical_signal():
-    with pytest.raises(ConfigError, match="does not provide the required signal"):
+    with pytest.raises(ConfigError, match="control graph does not provide omega"):
         _case().replace(**{
             "units.converter.protection.frequency.enable": 1,
             "units.converter.protection.frequency.limit": 1.0,

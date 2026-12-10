@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import field
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Protocol, Sequence
 
 import numpy as np
 
-from ...components.network import Element, register_component_type
+from ...assembly.elements import Element
 from ...solver import Bag, ConfigError
 from .thermal import _finite, _record
 
@@ -344,31 +344,12 @@ def load_thermalport(file: str | Path) -> ThermalPortModel:
     return ThermalPortModel(_load(file))
 
 
-@register_component_type
 class ThermalPort(Element):
     """Connect an external thermal law to configured heat sources."""
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         sources: dict[str, str] = field(metadata={"structural": True})
         file: str = field(metadata={"asset": True, "runtime": False})
-        type: str = "thermalport"
-
-        def __post_init__(self) -> None:
-            if (
-                not isinstance(self.sources, Mapping)
-                or not self.sources
-                or any(
-                    not isinstance(name, str)
-                    or not name.isidentifier()
-                    or not isinstance(path, str)
-                    or not path
-                    for name, path in self.sources.items()
-                )
-            ):
-                raise ConfigError("sources must map identifiers to physical output paths")
-            if not isinstance(self.file, str) or not self.file:
-                raise ConfigError("file must be a nonempty path")
 
     type = "thermalport"
 
@@ -381,6 +362,11 @@ class ThermalPort(Element):
         *,
         law: ThermalLaw | None = None,
     ) -> None:
+        if (not isinstance(cfg.sources, Mapping) or not cfg.sources
+                or any(not isinstance(source_name, str) or not source_name.isidentifier()
+                       or not isinstance(path, str) or not path
+                       for source_name, path in cfg.sources.items())):
+            raise ConfigError("sources must map identifiers to physical output paths")
         self.name, self.cfg = name, cfg
         self.model = ThermalPortModel(_load(cfg.file) if law is None else law)
         if set(cfg.sources) != set(self.model.heat_names):
@@ -389,18 +375,11 @@ class ThermalPort(Element):
                 f"file inputs {self.model.heat_names!r}"
             )
 
-    def subsystems(self) -> dict[str, ThermalPortModel]:
-        return {self.name: self.model}
-
     def connections(self) -> dict:
         return {
             (self.model, field): self.cfg.sources[name]
             for name, field in zip(self.model.heat_names, self.model.heat_fields)
         }
-
-    @staticmethod
-    def port_bindings() -> tuple:
-        return ()
 
     def signals(self) -> dict[str, float]:
         return {

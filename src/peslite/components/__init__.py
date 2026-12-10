@@ -1,35 +1,37 @@
 """Power-circuit components and converter hardware.
 
-``network`` defines the common declaration and connection interface; ``passive``, ``source`` and
-``converter`` provide physical implementations. Sampled bridges use ``adc`` and ``pwm`` through
-the same assembled model.
+``assembly.elements`` defines the common declaration and connection interface; ``passive``,
+``source``, ``bridge`` and ``unit`` provide physical implementations. Sampled bridges use
+``pwm`` through the same assembled model; assembly owns ADC measurement binding.
 """
 
 from ..solver import Bag, ConfigError, Empty, Port, StoragePort
-from .network import GROUND, register_component_type, resolve_endpoints
-from .passive import Bus, Capacitor, Load, Resistor, RCNode, RLBranch
-from .source import ACVoltageSource, VoltageSource
-from .converter import (AveragingModel, PWMAveragingModel, SwitchingModel,
-                        ThreePhaseBridge,
-                        DCCapacitor, DCCurrentSource, DCLink,
-                        DCVoltageSource, FullBridge, HalfBridge,
-                        HalfBridgeDiodeConduction,
-                        make_bridge, make_dclink)
-from .adc import ADC, ADCSample, MeasurementPorts
+from ..assembly.elements import Element, GROUND, resolve_endpoints
+from .passive import Bus, Capacitor, ParallelRLC, Passive, Resistor, RLBranch, SeriesRLC
+from .source import (ACCurrentSource, ACVoltageSource, CurrentSource,
+                     DCCurrentSource, DCVoltageSource, VoltageSource)
+from .bridge import (AveragingModel, BridgeModel, FullBridge, HalfBridge,
+                     HalfBridgeDiodeConduction, PWMAveragingModel,
+                     SwitchingModel, ThreePhaseBridge, make_bridge)
+from .dclink import DCLink, make_dclink
 from .pwm import (ZOH, CarrierComparison, PWM, PhaseShiftModulator, SwitchingSequence,
                   SynchronousCarrier, make_modulator)
-from .onnx import ONNXModel, ONNXStateParams
-from .cable import BergeronCableModel, Cable, LumpedCableModel
+from .unit import Unit
+from .converter import Converter
+from .onnx import ONNXModel
+from .cable import BergeronCableModel, CableModel, LumpedCableModel
 
-__all__ = ["Port", "ACVoltageSource", "Bus", "RLBranch", "RCNode", "Capacitor",
+__all__ = ["Port", "Element", "Passive", "VoltageSource",
+           "ACVoltageSource", "DCVoltageSource",
+           "CurrentSource", "ACCurrentSource", "DCCurrentSource",
+           "Bus", "SeriesRLC", "ParallelRLC",
+           "RLBranch", "Capacitor", "Resistor",
            "Bag", "Empty", "ConfigError", "StoragePort",
-           "register_component_type", "resolve_endpoints", "GROUND",
-           "Load", "Resistor", "VoltageSource",
-           "ThreePhaseBridge", "SwitchingModel",
+           "resolve_endpoints", "GROUND",
+           "ThreePhaseBridge", "BridgeModel", "SwitchingModel",
            "PWMAveragingModel", "make_bridge", "DCLink",
-           "DCCapacitor", "DCCurrentSource", "DCVoltageSource",
-           "make_dclink", "ADC", "ADCSample",
-           "MeasurementPorts", "AveragingModel", "HalfBridge",
+           "make_dclink", "AveragingModel", "HalfBridge",
            "FullBridge", "HalfBridgeDiodeConduction", "PWM", "SwitchingSequence",
            "CarrierComparison", "SynchronousCarrier", "ZOH", "PhaseShiftModulator", "make_modulator",
-           "ONNXModel", "ONNXStateParams", "BergeronCableModel", "Cable", "LumpedCableModel"]
+           "ONNXModel", "CableModel", "BergeronCableModel", "LumpedCableModel",
+           "Unit", "Converter"]

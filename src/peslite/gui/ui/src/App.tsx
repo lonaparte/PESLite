@@ -4,28 +4,24 @@ import type {
   GraphEdge, GraphNode, PESModel, PreviewLayout, SourceLocation,
 } from '../../preview/types.js';
 import { closePreviewSession, request, subscribe, inVSCode } from './transport';
-import type { Operation } from './transport';
 import type {
-  CsvResponse, DebugOperation, DebugPreview, Field, PreviewResponse, RunStatus,
-  SourceEdit, TextFile, TreeEntry,
+  CsvResponse, DebugOperation, DebugPreview, DebugReport, PreviewResponse, RunStatus, TextFile,
+  TreeEntry,
 } from './transport';
-import { SourceEditor } from './SourceEditor';
 import { Waveform } from './Waveform';
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
-function utf16Offset(text: string, pythonIndex: number): number {
-  return Array.from(text).slice(0, pythonIndex).join('').length;
+function optionalNumber(value: string): number | undefined {
+  return value.trim() ? Number(value) : undefined;
 }
-function parseScalar(input: string): unknown {
-  if (input.trim() === 'true') return true;
-  if (input.trim() === 'false') return false;
-  if (input.trim() === 'null') return null;
-  if (input.trim() && Number.isFinite(Number(input))) return Number(input);
-  try { return JSON.parse(input) as unknown; } catch { return input; }
+function debugReport(document: unknown): DebugReport | null {
+  if (typeof document !== 'object' || document === null) return null;
+  const candidate = document as Partial<DebugReport>;
+  if (candidate.schema !== 'peslite.debug/v1' || !Array.isArray(candidate.findings)) return null;
+  return document as DebugReport;
 }
-
 function FileTree({ directory, current, onOpen, stamp }: {
   directory: string; current: string; onOpen: (path: string) => void; stamp: number;
 }) {
@@ -97,7 +93,7 @@ function GraphPane({ text, path, response, operations, layout, onLayout, onSelec
 }
 
 function debugModel(model: PESModel, operations: DebugOperation[]): PESModel {
-  const views = model.views.map(view => ({ ...view, nodes: [...view.nodes],
+  const views = model.views.map(view => ({ ...view, nodes: view.nodes.map(node => ({ ...node })),
     edges: view.edges.map(edge => ({ ...edge })) }));
   const controlViews = views.filter(view => view.name !== 'circuit');
   const endpoint = (written: string, preferred?: string) => {
@@ -110,10 +106,31 @@ function debugModel(model: PESModel, operations: DebugOperation[]): PESModel {
     const [node, ...port] = local.split('.');
     return { view, node, port: port.join('.') || undefined };
   };
+  const setting = (operation: DebugOperation) => {
+    if (operation.scope) {
+      const view = controlViews.find(item => item.name === operation.scope);
+      const local = operation.path.startsWith(operation.scope + '.') ?
+        operation.path.slice(operation.scope.length + 1) : operation.path;
+      const [name, ...field] = local.split('.');
+      const node = view?.nodes.find(item => item.id === name);
+      if (node) return { node, field: field.join('.') };
+    }
+    const matches = views.flatMap(view => view.nodes)
+      .filter(node => node.definition?.path &&
+        (operation.path === node.definition.path || operation.path.startsWith(node.definition.path + '.')))
+      .sort((a, b) => b.definition!.path!.length - a.definition!.path!.length);
+    const node = matches[0], path = node?.definition?.path;
+    return node && path ? { node, field: operation.path.slice(path.length + 1) } : null;
+  };
   operations.forEach((operation, index) => {
-    if (operation.kind === 'set') return;
-    const target = endpoint(operation.target);
-    const source = endpoint(operation.source, target?.view.name);
+    if (operation.kind === 'set') {
+      const target = setting(operation);
+      if (target?.field) target.node.notes = [...(target.node.notes || []),
+        `${target.field} = ${JSON.stringify(operation.value)}`];
+      return;
+    }
+    const target = endpoint(operation.target, operation.scope);
+    const source = endpoint(operation.source, target?.view.name ?? operation.scope);
     if (!source || !target || source.view !== target.view) return;
     const view = target.view;
     if (operation.kind === 'disconnect') {
@@ -123,9 +140,9 @@ function debugModel(model: PESModel, operations: DebugOperation[]): PESModel {
       return;
     }
     if (!view.nodes.some(node => node.id === source.node)) {
-      view.nodes.push({ id: source.node, name: source.node, type: 'Debug source', firstLine: 1,
+      view.nodes.push({ id: source.node, name: source.node, type: 'Debug source', firstLine: 0,
         source: { start: { line: 1, column: 1 }, end: { line: 1, column: 1 } },
-        ports: source.port ? [source.port] : [] });
+        ports: source.port ? [source.port] : [], notes: ['test signal of the debug plan'] });
     }
     view.edges.push({ id: `debug:${index}`, from: source.node, to: target.node,
       fromPort: source.port, toPort: target.port, directed: true, debug: 'connect', line: 1,
@@ -144,49 +161,55 @@ export function App() {
   const [comparison, setComparison] = useState<{ path: string; data: CsvResponse } | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [summary, setSummary] = useState<{ summary: unknown; simulationFile: string | null } | null>(null);
+  const [jsonDocument, setJsonDocument] = useState<unknown>(null);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [debugPreview, setDebugPreview] = useState<DebugPreview | null>(null);
   const [layout, setLayout] = useState<PreviewLayout>(emptyLayout());
   const [selected, setSelected] = useState<Selection | null>(null);
-  const [fields, setFields] = useState<Record<string, string>>({});
-  const [jumpLine, setJumpLine] = useState<number | null>(null);
-  const [tab, setTab] = useState<'split' | 'source' | 'diagram'>('split');
   const [error, setError] = useState('');
   const [stamp, setStamp] = useState(0);
   const [run, setRun] = useState<RunStatus | null>(null);
   const [stride, setStride] = useState(1);
   const [showOutput, setShowOutput] = useState(false);
-  const [dirty, setDirty] = useState(false);
   const [trustAddons, setTrustAddons] = useState(false);
+  const [skipDebugEvents, setSkipDebugEvents] = useState(false);
+  const [loopOptions, setLoopOptions] = useState({
+    stage: '', at: '', period: '', step: '', periods: '', overshoot: '', settlingBand: '',
+  });
   const activePath = useRef(path);
   activePath.current = path;
-  const currentText = useRef(text);
-  currentText.current = text;
   const kind = path.toLowerCase().endsWith('.csv') ? 'csv'
     : path.toLowerCase().endsWith('summary.json') ? 'summary'
+    : path.toLowerCase().endsWith('.json') ? 'json'
     : path.toLowerCase().endsWith('.pes') ? 'pes'
     : path.toLowerCase().endsWith('.pesdbg') ? 'debug' : 'text';
   const isPes = !!path && kind === 'pes';
   const isDebug = !!path && kind === 'debug';
+  const report = debugReport(jsonDocument);
 
   const open = useCallback(async (name: string) => {
     try {
       setError('');
       const selectedPath = name || (await request<{ path: string }>('workspace.active')).path;
       if (!selectedPath) return;
-      setPath(selectedPath); setSelected(null); setFields({}); setPreview(null);
+      setPath(selectedPath); setSelected(null); setPreview(null);
       setDebugPreview(null);
       setShowOutput(false); setComparison(null);
       if (selectedPath.endsWith('.csv')) {
         setCsv(await request<CsvResponse>('csv.read', {
           path: selectedPath, offset: 0, stride: 1, limit: 1200,
         }));
-        setStride(1); setSummary(null); setFile(null); setText(''); setDirty(false);
+        setStride(1); setSummary(null); setJsonDocument(null); setFile(null); setText('');
         setLayout(emptyLayout());
       } else if (selectedPath.endsWith('summary.json')) {
         setSummary(await request<{ summary: unknown; simulationFile: string | null }>(
           'summary.read', { path: selectedPath }));
-        setCsv(null); setFile(null); setText(''); setDirty(false);
+        setCsv(null); setJsonDocument(null); setFile(null); setText('');
+        setLayout(emptyLayout());
+      } else if (selectedPath.endsWith('.json')) {
+        const result = await request<{ document: unknown }>('json.read', { path: selectedPath });
+        setJsonDocument(result.document);
+        setCsv(null); setSummary(null); setFile(null); setText('');
         setLayout(emptyLayout());
       } else {
         const [content, saved] = await Promise.all([
@@ -195,9 +218,9 @@ export function App() {
             ? request<{ layout: PreviewLayout }>('preview.layout.load', { path: selectedPath })
             : Promise.resolve({ layout: emptyLayout() }),
         ]);
-        setFile(content); setText(content.text); setDirty(!!content.dirty);
+        setFile(content); setText(content.text);
         setLayout(saved.layout);
-        setCsv(null); setSummary(null);
+        setCsv(null); setSummary(null); setJsonDocument(null);
       }
     } catch (problem) { setError(message(problem)); }
   }, []);
@@ -207,7 +230,6 @@ export function App() {
     return subscribe(event => {
       if (event.path === activePath.current) {
         setText(event.text);
-        setDirty(!!event.dirty);
       }
     });
   }, [open]);
@@ -294,108 +316,6 @@ export function App() {
   }, [comparison?.path, comparison?.data.nextByteOffset, comparison?.data.nextOffset,
       autoRefresh, stride]);
 
-  async function save() {
-    if (!file || inVSCode) return;
-    try {
-      const saved = await request<{ version: string }>('file.write', {
-        path: file.path, text, version: file.version,
-      });
-      setFile({ ...file, version: saved.version, text }); setDirty(false);
-      setStamp(v => v + 1);
-    } catch (problem) { setError(message(problem)); }
-  }
-
-  async function applySourceEdit(method: Operation, params: Record<string, unknown>) {
-    if (!file || !isPes) return;
-    if (!inVSCode && (file.text !== text || dirty)) {
-      setError('Save pending source edits before applying a schematic change.');
-      return;
-    }
-    try {
-      const { edit } = await request<{ edit: SourceEdit }>(method, {
-        path, text, trustAddons, ...params,
-      });
-      if (currentText.current !== text) {
-        throw new Error('Source changed while validating the edit; retry the operation.');
-      }
-      const start = utf16Offset(text, edit.start);
-      const end = utf16Offset(text, edit.end);
-      const updated = text.slice(0, start) + edit.replacement + text.slice(end);
-      if (inVSCode) {
-        await request('editor.applyPatch', { path, oldText: text, edit });
-      } else {
-        const saved = await request<{ version: string }>('file.write', {
-          path, text: updated, version: file.version,
-        });
-        setFile({ ...file, version: saved.version, text: updated });
-        setText(updated); setDirty(false);
-      }
-      setFields({});
-      setError('');
-    } catch (problem) { setError(message(problem)); }
-  }
-
-  async function applyParameter(field: Field) {
-    await applySourceEdit('parameter.patch', { key: field.path,
-      value: parseScalar(fields[field.path] ?? text.slice(
-        utf16Offset(text, field.start), utf16Offset(text, field.end))) });
-  }
-
-  async function addSchematicComponent() {
-    if (!isPes || preview?.format !== 'legacy') return;
-    const section = window.prompt('Component section: buses, sources, branches, elements, units',
-      'buses');
-    if (!section) return;
-    const name = window.prompt('New component name (letters, numbers, underscore)', 'new_bus');
-    if (!name) return;
-    const definition = window.prompt('YAML mapping for the new component (validated by PESLite)',
-      section === 'buses' ? '{phases: 3, c_pu: 0.02}' :
-      section === 'elements' ? '{type: resistor, bus: pcc, r: 1.0}' : '{}');
-    if (definition === null) return;
-    await applySourceEdit('component.add', { section, name, definition });
-  }
-
-  async function removeSchematicComponent(section: string, name: string) {
-    if (!window.confirm(`Remove ${section}.${name}? The operation will be rejected if unsafe.`)) return;
-    await applySourceEdit('component.remove', { section, name });
-    setSelected(null);
-  }
-
-  async function rewire(field: Field, buses: string[]) {
-    const oldValue = text.slice(utf16Offset(text, field.start), utf16Offset(text, field.end));
-    const nextBus = window.prompt(`Reconnect ${field.path} to a bus:\n${buses.join(', ')}`,
-      oldValue.replace(/^['"]|['"]$/g, ''));
-    if (!nextBus) return;
-    await applySourceEdit('connection.rewire', { key: field.path, target: nextBus });
-  }
-
-  async function act(action: 'file.create' | 'file.rename' | 'file.delete') {
-    if (inVSCode) return;
-    let payload: Record<string, unknown>;
-    if (action === 'file.create') {
-      const name = window.prompt('New file path:', 'new-case.pes');
-      if (!name) return;
-      payload = { path: name, text: '' };
-    } else {
-      if (!file) return;
-      if (action === 'file.delete') {
-        if (!window.confirm('Delete ' + path + '?')) return;
-        payload = { path, version: file.version };
-      } else {
-        const destination = window.prompt('Rename file to:', path);
-        if (!destination || destination === path) return;
-        payload = { source: path, destination, version: file.version };
-      }
-    }
-    try {
-      await request(action, payload);
-      setStamp(v => v + 1);
-      if (action === 'file.create') void open(payload.path as string);
-      else if (action === 'file.rename') void open(payload.destination as string);
-      else { setFile(null); setPath(''); setPreview(null); }
-    } catch (problem) { setError(message(problem)); }
-  }
-
   async function loadCsv(more: boolean, nextStride = stride) {
     try {
       const response = await request<CsvResponse>('csv.read', {
@@ -429,69 +349,31 @@ export function App() {
     } catch (problem) { setError(message(problem)); }
   }
 
-  async function execute() {
-    if (!isPes && !isDebug) return;
-    if (dirty || (file && text !== file.text)) {
-      setError('Save your .pes source before running the CLI.'); return;
-    }
+  async function startRun(params: Record<string, unknown>) {
     try {
       setError(''); setShowOutput(true);
-      setRun(await request<RunStatus>('run.start', { path, trustAddons }));
+      setRun(await request<RunStatus>('run.start', { ...params, trustAddons }));
     } catch (problem) {
       if (message(problem).includes('explicit trust') && window.confirm(
         'PESaddons contains executable project Python. Trust this project and run it?')) {
-        try { setTrustAddons(true); setRun(await request<RunStatus>('run.start', { path, trustAddons: true })); }
+        try { setTrustAddons(true); setRun(await request<RunStatus>('run.start', {
+          ...params, trustAddons: true,
+        })); }
         catch (retry) { setError(message(retry)); }
       } else setError(message(problem));
     }
+  }
+
+  async function execute() {
+    if (isPes || isDebug) await startRun({ path });
   }
 
   async function reveal(location: SourceLocation, sourcePath = path) {
     if (inVSCode) {
       try { await request('editor.reveal', { path: sourcePath, line: location.line, column: location.column }); }
       catch (problem) { setError(message(problem)); }
-    } else { setJumpLine(location.line); setTab('split'); }
+    }
   }
-
-  const model: PESModel | null = preview?.model ?? null;
-  const unitPrefix = selected && model ? (() => {
-    if (selected.view !== 'circuit' && selected.kind === 'node')
-      return 'units.' + selected.view + '.ctrl.loops.' + selected.name + '.';
-    const id = selected.id;
-    // A branch or two-terminal element is represented as a connection, not
-    // as a node in the PESLite topology descriptor.
-    if (selected.kind === 'edge' && id.startsWith('branch-')) {
-      return 'branches.' + id.slice('branch-'.length) + '.';
-    }
-    if (selected.kind === 'edge' && id.startsWith('element-') &&
-        !id.endsWith('-terminal')) {
-      return 'elements.' + id.slice('element-'.length) + '.';
-    }
-    const owner = selected.kind === 'edge'
-      ? model.views[0]?.edges.find(edge => edge.id === id) : null;
-    const associated = owner
-      ? [owner.from, owner.to].find(value => /^(unit|source|element)-/.test(value))
-      : id;
-    if (!associated) return '';
-    for (const [prefix, section] of [
-      ['bus-', 'buses'], ['unit-', 'units'], ['source-', 'sources'],
-      ['element-', 'elements'], ['branch-', 'branches'],
-    ]) {
-      if (associated.startsWith(prefix)) {
-        const component = model.views[0]?.nodes.find(node => node.id === associated);
-        const rawName = component?.name ?? (associated === id
-          ? selected.name : associated.slice(prefix.length));
-        return section + '.' + rawName + '.';
-      }
-    }
-    return '';
-  })() : '';
-  const editable = (preview?.fields || []).filter(field =>
-    Boolean(unitPrefix) && field.path.startsWith(unitPrefix)).slice(0, 80);
-  const buses = (model?.views.find(view => view.name === 'circuit')?.nodes ?? [])
-    .filter(node => node.id.startsWith('bus-')).map(node => node.name);
-  const selectedSection = unitPrefix.split('.')[0];
-  const selectedName = unitPrefix.slice(selectedSection.length + 1).replace(/\.$/, '');
 
   return <div className="app">
     <header className="top-bar">
@@ -503,8 +385,6 @@ export function App() {
           <button onClick={execute} disabled={!!run?.running}>▶ Run</button>
           <button disabled={!run?.running} onClick={() =>
             request('run.stop').then(() => setShowOutput(true)).catch(problem => setError(message(problem)))}>■ Stop</button></>}
-        {file && !inVSCode && <button className="primary" disabled={!dirty && file.text === text}
-          onClick={save}>Save{dirty ? ' •' : ''}</button>}
       </div>
     </header>
     <div className="workspace-body">
@@ -512,28 +392,16 @@ export function App() {
         <div className="sidebar-title"><strong>FILES</strong>
           <button onClick={() => setStamp(v => v + 1)} title="Refresh">↻</button></div>
         <FileTree directory="" current={path} onOpen={value => void open(value)} stamp={stamp} />
-        <div className="file-actions">
-          <button onClick={() => void act('file.create')}>New</button>
-          <button disabled={!file} onClick={() => void act('file.rename')}>Rename</button>
-          <button disabled={!file} onClick={() => void act('file.delete')}>Delete</button>
-        </div>
       </aside>}
       <main className="content">
         <div className="document-bar">
           <strong>{path || (inVSCode ? 'Select a .pes document in the editor' : 'Select a file')}</strong>
-          {(isPes || isDebug) && !inVSCode && <div className="tabs">{(['diagram', 'source', 'split'] as const)
-            .map(value => <button key={value} className={tab === value ? 'active' : ''}
-              onClick={() => setTab(value)}>{value}</button>)}</div>}
         </div>
         {error && <div className="error-bar" role="alert">{error}
           <button onClick={() => setError('')}>Dismiss</button></div>}
         {(isPes || isDebug) && file && <>
-          {preview?.format === 'legacy' && <div className="schematic-actions">
-            <button onClick={() => void addSchematicComponent()}>Add component</button>
-            <span>Validated source-range edits only; unsafe changes are rejected.</span>
-          </div>}
-          <div className={'editor-layout ' + (inVSCode ? 'only-diagram' : tab)}>
-            {(inVSCode || tab !== 'source') && <GraphPane
+          <div className="editor-layout only-diagram">
+            <GraphPane
               path={debugPreview?.modelPath || path}
               text={debugPreview?.modelText || text}
               response={debugPreview?.preview || preview}
@@ -548,44 +416,20 @@ export function App() {
                 name: selectedKind === 'node' ? (entity as GraphNode).name : entity.id,
                 id: entity.id, view, kind: selectedKind,
               })}
-              onSource={location => void reveal(location, debugPreview?.modelPath || path)} />}
-            {!inVSCode && tab !== 'diagram' && <section className="source-pane">
-              <h3>Source{dirty && <span className="dirty"> · unsaved</span>}</h3>
-              <SourceEditor key={path} text={text} onChange={value => {
-                setText(value); setDirty(true);
-              }} jumpLine={jumpLine} />
-            </section>}
+              onSource={location => void reveal(location, debugPreview?.modelPath || path)} />
           </div>
           {isDebug && debugPreview && <section className="inspector">
             <div className="section-header"><h3>Debug overlay · {debugPreview.modelPath}</h3></div>
             <p className="hint">{debugPreview.operations.length} operations · {debugPreview.sources.length} sources · {Object.keys(debugPreview.probes).length} probes · {debugPreview.analyses.length} analyses · {debugPreview.checks.length} checks</p>
           </section>}
           {selected && <section className="inspector">
-            <div className="section-header"><h3>{selected.name} · {selected.kind === 'edge' ? 'connection' : 'parameters'}</h3>
-              <div className="inspector-buttons">
-                {preview?.format === 'legacy' && selected.kind === 'node' &&
-                  ['buses', 'units', 'elements', 'sources', 'branches'].includes(selectedSection) &&
-                  !selectedName.includes('.') && <button onClick={() =>
-                    void removeSchematicComponent(selectedSection, selectedName)}>Remove</button>}
-                <button onClick={() => setSelected(null)}>Close</button>
-              </div></div>
-            {!editable.length && <p className="hint">No safe scalar parameters. Edit the source text instead.</p>}
-            <div className="fields">{editable.map(field => <label key={field.path}>
-              <span>{field.path.slice(unitPrefix.length)}</span>
-              <input aria-label={field.path} value={fields[field.path] ?? text.slice(
-                utf16Offset(text, field.start), utf16Offset(text, field.end))}
-                onChange={(event: { target: { value: string } }) => setFields(old => ({ ...old, [field.path]: event.target.value }))} />
-              <button onClick={() => void applyParameter(field)}>Apply</button>
-              {preview?.format === 'legacy' && /\.(bus|bus1|bus2)$/.test(field.path) &&
-                buses.length > 0 && <button title="Reconnect a terminal to an existing bus"
-                  onClick={() => void rewire(field, buses)}>Reconnect</button>}
-            </label>)}</div>
+            <div className="section-header"><h3>{selected.name} · {selected.kind}</h3>
+              <button onClick={() => setSelected(null)}>Close</button></div>
           </section>}
         </>}
         {!!path && kind === 'text' && file && !inVSCode && <section className="source-pane">
-          <h3>Source{dirty && <span className="dirty"> · unsaved</span>}</h3>
-          <SourceEditor key={path} text={text} onChange={value => { setText(value); setDirty(true); }}
-            jumpLine={jumpLine} />
+          <h3>File</h3>
+          <pre>{text}</pre>
         </section>}
         {!!path && kind === 'csv' && csv && <section className="results">
           <div className="result-controls"><strong>{path}</strong>
@@ -607,8 +451,47 @@ export function App() {
             Open simulation.pes</button>}
           <pre>{JSON.stringify(summary.summary, null, 2)}</pre>
         </section>}
+        {!!path && kind === 'json' && jsonDocument !== null && <section className="results">
+          <div className="section-header"><h3>{report ? 'Debug report' : 'JSON document'}</h3>
+            {report && <button disabled={!!run?.running} onClick={() => void startRun({
+              path, action: 'loops', skipEvents: skipDebugEvents,
+              loopOptions: {
+                stage: loopOptions.stage.split(',').map(value => value.trim()).filter(Boolean),
+                at: optionalNumber(loopOptions.at), period: optionalNumber(loopOptions.period),
+                step: optionalNumber(loopOptions.step), periods: optionalNumber(loopOptions.periods),
+                overshoot: optionalNumber(loopOptions.overshoot),
+                settlingBand: optionalNumber(loopOptions.settlingBand),
+              },
+            })}>Test loops</button>}
+          </div>
+          {report && <>
+            <p className="hint">Status: {report.status} · Assessment: {
+              report.assessment?.verdict || 'not available'}</p>
+            <label><input type="checkbox" checked={skipDebugEvents}
+              onChange={(event: { target: { checked: boolean } }) =>
+                setSkipDebugEvents(event.target.checked)} />Leave out case events after the operating point</label>
+            <div className="result-controls">
+              {([
+                ['stage', 'Stages'], ['at', 'Time'], ['period', 'Period'], ['step', 'Step'],
+                ['periods', 'Periods'], ['overshoot', 'Overshoot %'],
+                ['settlingBand', 'Settling band'],
+              ] as const).map(([name, label]) => <label key={name}>{label}
+                <input value={loopOptions[name]} onChange={(event: { target: { value: string } }) =>
+                  setLoopOptions(old => ({ ...old, [name]: event.target.value }))} />
+              </label>)}
+            </div>
+            {report.findings.map(finding => <div className="debug-finding" key={finding.id}>
+              <strong>{finding.severity} · {finding.subject}</strong>
+              <span>{finding.message}</span>
+              <button disabled={!!run?.running} onClick={() => void startRun({
+                path, action: 'zoom', finding: finding.id,
+              })}>Zoom</button>
+            </div>)}
+          </>}
+          <pre>{JSON.stringify(jsonDocument, null, 2)}</pre>
+        </section>}
         {!path && <div className="welcome"><h2>File-backed simulation workspace</h2>
-          <p>Select a .pes file to edit the original YAML or inspect its circuit. CSV and JSON results can be opened without rerunning.</p></div>}
+          <p>Select a .pes file to inspect its circuit and run it. CSV and JSON results can be opened without rerunning.</p></div>}
         {run && (run.running || run.log || showOutput) && <section className="run-output">
           <div className="section-header"><h3>CLI · {run.running ? 'running' : `exit ${run.exitCode ?? '—'}`}</h3>
             <button onClick={() => setShowOutput(!showOutput)}>{showOutput ? 'Hide' : 'Show'}</button></div>

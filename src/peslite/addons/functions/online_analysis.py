@@ -571,8 +571,8 @@ def dynamic_performance(time: Iterable[float], response: Iterable[float], *,
                         reference: Iterable[float] | float | None = None,
                         target: float | None = None, step_time: float | None = None,
                         initial: float | None = None, settling_tolerance: float = 0.02,
-                        absolute_tolerance: float = 0.0, tail_fraction: float = 0.1,
-                        unit: str = "") -> DynamicMetrics:
+                        absolute_tolerance: float = 0.0, settling_dwell: float = 0.0,
+                        tail_fraction: float = 0.1, unit: str = "") -> DynamicMetrics:
     """Calculate step dynamics and tracking error on an observed time interval.
 
     ``step_time`` is the beginning of the commanded step (defaults to the first
@@ -580,7 +580,8 @@ def dynamic_performance(time: Iterable[float], response: Iterable[float], *,
     the mean of the last ``tail_fraction`` of the response. Rise time uses the
     first 10% and 90% crossings with linear interpolation; settling time is the
     earliest post-step sample after which all samples remain within the stated
-    relative/absolute band. Missing or unresolved metrics are returned as None.
+    relative/absolute band for at least ``settling_dwell`` seconds. Missing or
+    unresolved metrics are returned as None.
     """
     t, y = _vector("time", time), _vector("response", response)
     if t.size < 3 or t.size != y.size or np.any(np.diff(t) <= 0):
@@ -589,11 +590,13 @@ def dynamic_performance(time: Iterable[float], response: Iterable[float], *,
         raise ValueError("unit must be a string")
     for name, value in (("settling_tolerance", settling_tolerance),
                         ("absolute_tolerance", absolute_tolerance),
+                        ("settling_dwell", settling_dwell),
                         ("tail_fraction", tail_fraction)):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError(f"{name} must be finite")
-    if settling_tolerance <= 0 or absolute_tolerance < 0 or not 0 < tail_fraction <= 1:
-        raise ValueError("invalid settling tolerances or tail_fraction")
+    if (settling_tolerance <= 0 or absolute_tolerance < 0 or settling_dwell < 0
+            or not 0 < tail_fraction <= 1):
+        raise ValueError("invalid settling tolerances, settling_dwell, or tail_fraction")
     step_time = float(t[0]) if step_time is None else float(step_time)
     if not math.isfinite(step_time) or not t[0] <= step_time < t[-1]:
         raise ValueError("step_time must occur within the observed interval")
@@ -653,17 +656,23 @@ def dynamic_performance(time: Iterable[float], response: Iterable[float], *,
         band = max(absolute_tolerance, settling_tolerance * abs(delta))
         violations = np.flatnonzero(np.abs(y[start_index:] - goal) > band)
         if not len(violations):
-            settle = 0.0
+            settled_at = float(t[start_index])
         elif violations[-1] < len(t) - start_index - 1:
-            settle = float(t[start_index + violations[-1] + 1] - step_time)
+            settled_at = float(t[start_index + violations[-1] + 1])
         else:
+            settled_at = None
             flags.append("not_settled")
+        if settled_at is not None:
+            if t[-1] - settled_at >= settling_dwell:
+                settle = settled_at - step_time
+            else:
+                flags.append("settling_dwell_unobserved")
     return DynamicMetrics(
         rise, overshoot, settle, steady_error, ripple, tracking_rmse,
         tracking_max, final_value, goal, unit,
         {"step_time_s": step_time, "tail_start_s": float(t[tail_index]),
          "sample_count": int(t.size), "settling_tolerance": settling_tolerance,
-         "absolute_tolerance": absolute_tolerance},
+         "absolute_tolerance": absolute_tolerance, "settling_dwell_s": settling_dwell},
         tuple(flags),
     )
 

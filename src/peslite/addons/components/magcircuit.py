@@ -8,8 +8,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from .magcomponent import MagneticParams, _MagneticElement, _validate_winding_names
-from ...components.network import register_component_type
+from .magcomponent import (MagComponent, _MagneticElement,
+                           _validate_magnetic_config, _validate_winding_names)
 from ...solver import ConfigError, directional_derivative
 from .magport import _attach_magnetic_law
 
@@ -438,28 +438,23 @@ def _branch_law(
     return mmf, differential, stored_energy
 
 
-@register_component_type
 class MagCircuit(_MagneticElement):
     """Magnetic branch network evaluated through a dedicated nonlinear magnetic law."""
 
-    @dataclass(frozen=True, kw_only=True)
-    class Params(MagneticParams):
-        type: str = "magcircuit"
-
-        def __post_init__(self) -> None:
-            super().__post_init__()
-            if self.magnetic is None:
-                raise ConfigError("magcircuit requires the magnetic domain")
-            coupling, _incidence = self.magnetic.matrices(tuple(self.windings))
-            if np.linalg.matrix_rank(coupling) != len(self.windings):
-                raise ConfigError("magnetic coupling must independently excite every winding")
+    class Params(MagComponent.Params):
+        pass
 
     type = "magcircuit"
 
     def __init__(self, name: str, cfg: Any, buses: dict, _params: Any) -> None:
+        _validate_magnetic_config(cfg)
+        if cfg.magnetic is None:
+            raise ConfigError("magcircuit requires the magnetic domain")
         magnetic = cfg.magnetic
         names = tuple(cfg.windings)
         coupling, incidence = magnetic.matrices(names)
+        if np.linalg.matrix_rank(coupling) != len(names):
+            raise ConfigError("magnetic coupling must independently excite every winding")
         unused = sorted(
             f"elements.{name}.magnetic.branches.{branch_name}.{field_name}"
             for branch_name, branch in magnetic.branches.items()

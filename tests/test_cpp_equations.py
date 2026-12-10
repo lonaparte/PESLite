@@ -6,16 +6,17 @@ import subprocess
 import numpy as np
 import pytest
 
+from peslite.assembly import cpp
 from peslite.assembly.cpp import (_ALGEBRAIC_SOLVER, _ControlGenerator, _ModelGenerator,
                                   _RuntimeParameters, _number, _uses_implementation)
 from peslite.components import Bag
-from peslite.components.converter import DCCapacitor, DCLink, DCVoltageSource
+from peslite.components.dclink import DCLink
+from peslite.components.source import DCVoltageSource
 from peslite.components.passive import RLBranch
 from peslite.components.source import ACVoltageSource
 from peslite.solver.model import Empty, Model
-from peslite.control import Loop
+from peslite.control import DUTY_RATIO, Loop
 from peslite.control.blocks import PI
-from peslite.control.loops import DUTY_RATIO
 from test_cpp_export import _compiler
 
 pytestmark = pytest.mark.long
@@ -96,6 +97,34 @@ class _RepeatedEquation:
 
     def rhs(self, t):
         return (0.0,)
+
+
+class _ConditionalRHS:
+    state_names = ("x",)
+    outputs_need_inputs = False
+
+    def __init__(self):
+        self.state = _Input(x=1.0)
+        self.input = Empty()
+        self.output = _Output(value=0.0)
+
+    def set_outputs(self, t):
+        self.output.value = self.state.x
+
+    def rhs(self, t):
+        x = self.state.x
+        root = np.sqrt(x + 2.0)
+        common = (root + 1.25) * (root + 2.5) * (root + 3.75)
+        return (np.where(x > 0.0, common + common / x, 0.0),)
+
+
+def test_generated_rhs_caches_guarded_shared_expressions_without_closures():
+    generator = _generator(Model({"component": _ConditionalRHS()}, {}))
+    body = "\n".join(generator.body())
+    assert "_ready = false;" in body
+    assert "_ready ?" in body
+    assert "_ready = true" in body
+    assert "[&]() -> double" not in body
 
 
 @pytest.mark.parametrize("value", [-1.0, 0.0, 2.0])
@@ -263,11 +292,11 @@ def test_native_ac_source_preserves_the_connected_phase_representation(phases, t
     source = ACVoltageSource(2.0 * np.pi * 50.0, 325.0, phases=phases)
     model = Model({"source": source}, {})
     times = (0.0, 1.0e-3, 2.5e-3)
-    actual = _run_model(model, [(source.output, "e_g")], tmp_path, times=times)
+    actual = _run_model(model, [(source.output, "voltage")], tmp_path, times=times)
     expected = []
     for time in times:
         source.set_outputs(time)
-        expected.append(source.output.e_g)
+        expected.append(source.output.voltage)
     np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-14)
 
 
@@ -282,7 +311,8 @@ class _ModifiedBranch(RLBranch):
 @pytest.mark.parametrize("instance_override", [False, True])
 def test_native_branch_keeps_its_own_output_and_rhs(instance_override, tmp_path):
     cls = RLBranch if instance_override else _ModifiedBranch
-    branch = cls(2.0, 1.0, i0=3.0, phases=1)
+    branch = cls(L=2.0, R=1.0, i0=3.0, phases=1)
+    branch.output_stages = None
     if instance_override:
         branch.set_outputs = _ModifiedBranch.set_outputs.__get__(branch)
         branch.rhs = _ModifiedBranch.rhs.__get__(branch)
@@ -293,21 +323,17 @@ def test_native_branch_keeps_its_own_output_and_rhs(instance_override, tmp_path)
     assert actual == 6.0
 
 
-def test_native_unilateral_output_clamps_a_negative_trial_state(tmp_path):
-    branch = RLBranch(1.0, 0.0, i0=-1.0, phases=1, unilateral=True)
-    model = Model({"branch": branch}, {})
-    actual, = _run_model(model, [(branch.output, "i")], tmp_path)
-    model.sync(0.0, model.get_initial_values())
-    assert actual == branch.output.i == 0.0
-
-
 @pytest.mark.parametrize("capacitance", [None, 0.1])
 def test_dclink_lowering_traces_the_shared_capacitor_state(capacitance, tmp_path):
-    cap = DCCapacitor(12.0, capacitance, 0.25) if capacitance is not None else None
-    link = DCLink(cap, DCVoltageSource(24.0, 2.0))
+    link = DCLink(
+        12.0, capacitance, 0.25 if capacitance is not None else 0.0,
+        DCVoltageSource(24.0, R=2.0),
+    )
     link.port.current = -3.0
     model = Model({"link": link}, {})
-    readings = [(link.output, name) for name in ("u_dc", "u_C", "i_src")]
+    readings = [(link.output, "u")]
+    if capacitance is not None:
+        readings.append((link.state, "u_C"))
     actual = _run_model(model, readings, tmp_path)
     model.sync(0.0, model.get_initial_values())
     np.testing.assert_allclose(actual, [getattr(record, name) for record, name in readings],
@@ -379,6 +405,31 @@ def test_carried_values_use_the_same_scalar_types_as_equations(initial, incremen
     assert values[-1].kind == kind
     assert members[0].startswith({'real': 'double', 'complex': 'Complex', 'bool': 'bool'}[kind])
     assert not any('std::size_t' in line for line in members)
+
+
+def test_continuous_loop_lowering_uses_the_declared_input_order():
+    class Ordered(Loop):
+        inputs = {"left": DUTY_RATIO, "right": DUTY_RATIO}
+        outputs = {"duty": DUTY_RATIO}
+        flow_inputs = ("right", "left")
+
+        def flow_path(self, right, left):
+            return (10.0 * right + left,)
+
+    node = Ordered(
+        SimpleNamespace(period=1.0),
+        SimpleNamespace(bridge=SimpleNamespace(model="averaging")),
+        None,
+    )
+    generator = _control_generator(node)
+    generator.continuous = True
+    generator.ctrl.state = SimpleNamespace()
+    generator.model.state_index = {}
+    generator.input = lambda _loop, port: {"left": "2.0", "right": "3.0"}[port]
+
+    values, _carried, _internal_limit, _external_limit = generator._trace_loop("node", node)
+
+    assert values[0].code == "((((10.0) * (3.0))) + (2.0))"
 
 
 def test_native_adapter_checks_follow_python_method_lookup():
@@ -481,14 +532,14 @@ def test_loop_lowering_copies_each_registered_dynamic_block_once(monkeypatch):
     node.pi = node.state_block("integral", PI(1.0, 2.0, 1.0))
     generator = _control_generator(node)
     calls = []
-    original = generator._copy_block
+    original = cpp._copy_object
 
     def counted(block):
         calls.append(block)
         return original(block)
 
     generator._state = lambda *args: "state_value"
-    monkeypatch.setattr(generator, "_copy_block", counted)
+    monkeypatch.setattr(cpp, "_copy_object", counted)
     cloned = generator._clone_loop("node", node)
     assert calls == [node.pi]
     assert cloned._state_blocks["integral"] is cloned.pi

@@ -59,7 +59,6 @@ class Port:
     voltage: complex | float = 0.0
     current: complex | float = 0.0
     scale: float = 1.0
-    electrical_domain: Optional[str] = None
     standalone: Optional[str] = field(default=None, repr=False)
     grounded: bool = field(default=False, repr=False)
     effort: Optional[str] = field(default=None, repr=False)
@@ -71,11 +70,6 @@ class Port:
     def __post_init__(self) -> None:
         if not self.scale > 0.0:
             raise ValueError(f"port scale must be positive, got {self.scale!r}")
-        if self.electrical_domain not in (None, "ac", "dc"):
-            raise ValueError(
-                "port electrical_domain must be 'ac', 'dc' or None, got "
-                f"{self.electrical_domain!r}"
-            )
         if self.standalone not in (None, "voltage", "current"):
             raise ValueError(
                 "port standalone boundary must be 'voltage', 'current' or None, got "
@@ -264,10 +258,6 @@ def re_product(e: Any, f: Any) -> float:
     return (e * f.conjugate()).real
 
 
-def port_power(sub: Any, port: Port) -> float:
-    return port.power(sub)
-
-
 @dataclass
 class SubsystemEnergy:
     name: str
@@ -291,11 +281,6 @@ class EnergyReport:
     t: float
     subsystems: list[SubsystemEnergy] = field(default_factory=list)
     dirac: list[str] = field(default_factory=list)
-
-    @property
-    def defaulted(self) -> list[str]:
-        """Subsystems accounted with the default declaration."""
-        return [s.name for s in self.subsystems if s.kind == "default"]
 
     @property
     def energy(self) -> float:
@@ -394,16 +379,25 @@ class _BalancePlan:
     specs: dict  # the declarations it was compiled from (``model.energy_specs``)
     subsystems: tuple[_SubsystemCheck, ...]
     transfers: tuple[_DefaultTransfer, ...]
+    power_snapshots: tuple[Any, ...]
     n_defaults: int
 
-    def powers(self, t: float, y: np.ndarray) -> tuple[float, float]:
-        """Return total continuous supplied and dissipated power without evaluating derivatives."""
-        self.model.sync(t, y)
+    def _into_default(self) -> list[float]:
+        """Prepare each shared physical power evaluation once for this snapshot, then return the
+        power transferred into each default-declared subsystem."""
+        for prepare in self.power_snapshots:
+            prepare()
         into_default = [0.0] * self.n_defaults
         for term in self.transfers:
             other = getattr(term.other_record, term.other_field)
             source = getattr(term.source_record, term.source_field)
             into_default[term.default_index] -= term.coefficient * re_product(other, source)
+        return into_default
+
+    def powers(self, t: float, y: np.ndarray) -> tuple[float, float]:
+        """Return total continuous supplied and dissipated power without evaluating derivatives."""
+        self.model.sync(t, y)
+        into_default = self._into_default()
         supplied = dissipated = 0.0
         for check in self.subsystems:
             spec = check.spec
@@ -420,11 +414,7 @@ class _BalancePlan:
         # supplied/dissipated-power methods may still read those outputs, so complete the
         # public-output synchronization promised by balance() before evaluating power.
         self.model.evaluate_outputs(t)
-        into_default = [0.0] * self.n_defaults
-        for term in self.transfers:
-            other = getattr(term.other_record, term.other_field)
-            source = getattr(term.source_record, term.source_field)
-            into_default[term.default_index] -= term.coefficient * re_product(other, source)
+        into_default = self._into_default()
 
         report = EnergyReport(t)
         for check in self.subsystems:
@@ -572,7 +562,14 @@ def compile_balance(model: Any) -> _BalancePlan:
             name, sub, spec, default_index.get(id(sub)),
             tuple(storage_checks), tuple(power_checks), tuple(energy_states),
         ))
-    return _BalancePlan(model, specs, tuple(checks), tuple(transfers), len(default_index))
+    power_snapshots = tuple(
+        prepare
+        for subsystem in model.subsystems
+        if callable(prepare := getattr(subsystem, "prepare_power_snapshot", None))
+    )
+    return _BalancePlan(
+        model, specs, tuple(checks), tuple(transfers), power_snapshots, len(default_index)
+    )
 
 
 def balance(model: Any, t: float, y: np.ndarray) -> EnergyReport:

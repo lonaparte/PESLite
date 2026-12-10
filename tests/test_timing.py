@@ -6,11 +6,12 @@ import numpy as np
 import pytest
 
 import peslite
-from peslite.assembly.params import ConfigError
-from peslite.assembly.unit import Plant
-from peslite.components.converter import PWMAveragingModel, ThreePhaseBridge
+from peslite.assembly.syntax import ConfigError
+from peslite.assembly.system import Plant
+from peslite.components.bridge import PWMAveragingModel, ThreePhaseBridge
 from peslite.components.pwm import ZOH, carrier_position
 from peslite.solver.model import Bag, Model
+from peslite.solver.timing import resolve_clock_offset
 
 
 class _HeldNode:
@@ -38,6 +39,17 @@ class _HeldNode:
 
     def rhs(self, _t):
         return (0.0,)
+
+
+def test_selected_plant_outputs_refresh_same_time_held_changes():
+    nodes = {name: _HeldNode() for name in ("first", "second")}
+    model = Model(nodes, {}, {(node, "i"): name for name, node in nodes.items()})
+    plant = Plant(model, model.get_initial_values())
+    selected = model.output_evaluator(((nodes["second"], "u"),))
+    plant.outputs(0.0)
+    plant.hold("second", 2.0)
+    plant.selected_outputs(0.0, selected)
+    assert nodes["second"].output.u == 2.0
 
 
 def test_shared_plant_refreshes_same_time_held_changes_and_discontinuous_states(monkeypatch):
@@ -70,6 +82,11 @@ def test_shared_plant_refreshes_same_time_held_changes_and_discontinuous_states(
 
 
 T = 5e-5  # carrier period of examples/gfl-example.pes (20 kHz)
+
+
+def test_clock_offsets_are_canonical_within_one_period():
+    assert resolve_clock_offset(2.0, None, 5.0) == pytest.approx(1.0)
+    assert resolve_clock_offset(2.0, 5.0) == pytest.approx(1.0)
 
 
 class _Recorder:

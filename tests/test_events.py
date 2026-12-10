@@ -2,7 +2,7 @@
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import field
 
 import pytest
 import yaml
@@ -11,7 +11,7 @@ import peslite
 from conftest import EXAMPLES
 from peslite.assembly import Event, Scenario, register_event_type
 from peslite.assembly.events import EVENT_TYPES, SourceScenario, events_for, switching_schedule
-from peslite.assembly.params import ConfigError, dumps, from_dict, read_tree
+from peslite.assembly.syntax import ConfigError, dumps, from_dict, read_tree
 from peslite.assembly.syntax import parse_native_text
 from peslite.control import Startup
 
@@ -30,15 +30,11 @@ def _set(name, t, **paths):
 
 @register_event_type
 class _Mark(Event):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_mark"
         target: str
         t: float
         label: str = "test"
-        level_pu: float = 0.0
-
-        _quantities = {"level_pu": "current"}
+        level_pu: float = field(default=0.0, metadata={"quantity": "current"})
 
     type = "test_mark"
 
@@ -64,9 +60,7 @@ def test_builtin_and_custom_event_types_are_registered_and_typed():
         register_event_type(_Mark)
 
     class Silent(Event):
-        @dataclass(frozen=True, kw_only=True)
         class Params:
-            type: str = "test_silent"
             t: float
 
         type = "test_silent"
@@ -153,7 +147,8 @@ def test_set_events_are_applied_and_validated_in_order():
     )
     changes = [change for change in p.changes if not change.connections]
     assert [change.event for change in changes] == ["enable", "retune"]
-    assert [change.params.unit("vsc").protection.frequency.limit for change in changes] == [0.5, 0.8]
+    assert [change.params.unit("vsc").protection.frequency.limit
+            for change in changes] == [0.5, 0.8]
     assert changes[0].touches("units.vsc.") == [
         "protection.frequency.enable", "protection.frequency.limit"]
     # A connection command in the same event is switched, not retuned.
@@ -291,9 +286,7 @@ def test_custom_events_cannot_bypass_declared_variables_with_an_action_callback(
     class Callback(_Mark):
         type = "test_callback_event"
 
-        @dataclass(frozen=True, kw_only=True)
         class Params:
-            type: str = "test_callback_event"
             t: float
 
         @staticmethod

@@ -19,15 +19,14 @@ from peslite.components import (
     ThreePhaseBridge,
     make_bridge,
 )
-from peslite.control.blocks import phases
-from peslite.control.controller import ControlOutput, Measurement
+from peslite.control.controller import ControlOutput
 
 
 def test_bridge_topologies_share_the_existing_converter_module():
     components = Path(peslite.components.__file__).parent
     structures = (HalfBridge, FullBridge, ThreePhaseBridge)
 
-    assert all(structure.__module__ == "peslite.components.converter" for structure in structures)
+    assert all(structure.__module__ == "peslite.components.bridge" for structure in structures)
     assert not hasattr(peslite, "Bridge")
     assert not (components / "semiconductors.py").exists()
     for obsolete in (
@@ -196,15 +195,15 @@ def test_unit_applies_dead_time_compensation_from_its_adc_measurement(monkeypatc
         "units.vsc.pwm.dead_time_compensation": True,
     })
     unit = peslite.Simulation(params).units["vsc"]
-    measurement = Measurement(
-        t=0.0,
-        u_g=0j,
-        i_c=-2.0 + 0.0j,
-        u_dc=unit.cfg.dc_base.v,
-        i_abc=np.asarray(phases(-2.0 + 0.0j)),
-    )
+    measurement = peslite.ADCSample(t=0.0, values={
+        "u_g": 0j,
+        "i_c": -2.0 + 0.0j,
+        "u_dc": unit.cfg.dc_base.v,
+    })
     output = ControlOutput(
-        np.asarray([0.75, 0.25, 0.5]), theta=0.0, omega=unit.cfg.base.w0,
+        commands={"d_a": 0.75, "d_b": 0.25, "d_c": 0.5},
+        theta=0.0,
+        omega=unit.cfg.base.w0,
     )
     unit.bridge.input.i_c = 2.0 + 0.0j
     monkeypatch.setattr(unit, "_sample_control", lambda _t, _plant: measurement)
@@ -256,7 +255,7 @@ def test_half_bridge_fixes_device_placement_at_construction():
 
 
 def test_bridge_topologies_need_no_external_device_solver():
-    source = Path(__import__("peslite.components.converter", fromlist=["_"]).__file__)
+    source = Path(__import__("peslite.components.bridge", fromlist=["_"]).__file__)
     imports = set()
     for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):

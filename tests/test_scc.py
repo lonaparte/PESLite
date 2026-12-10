@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import peslite
-from peslite.assembly.params import ConfigError, from_dict, read_initial
+from peslite.assembly.syntax import ConfigError, from_dict, read_initial
 from peslite.addons.components.magcomponent import SwitchControlledCapacitor
 from phase_shift_reference import level
 from test_phase_shift import _phase_shift, _ps_tree, _square_wave_breaks
@@ -347,7 +347,7 @@ class _Clock:
 
 def _capacitor(current, *, angle=1.2, drive="alternating", voltage=0.0):
     """Use the existing capacitor and real commutation dispatcher for device tests."""
-    from peslite.components.passive import RCNode
+    from peslite.components.passive import Bus
     from peslite.solver.model import Model
     from peslite.solver.commutation import Commutation
     from peslite.solver.integrators import FixedStepSolver
@@ -356,7 +356,7 @@ def _capacitor(current, *, angle=1.2, drive="alternating", voltage=0.0):
     switch.state_name = "u_C"
     switch.bind_bridge(_Clock())
 
-    class Capacitor(RCNode):
+    class Capacitor(Bus):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self._commutation_t = 0.0
@@ -406,14 +406,14 @@ def test_body_diode_conducts_outside_the_two_gate_overlap():
 
 
 def test_clock_and_carried_commands_do_not_depend_on_phase_shift_modulation():
-    from peslite.components.converter import HalfBridge, SwitchingModel
+    from peslite.components.bridge import HalfBridge, SwitchingModel
     from peslite.components.pwm import CarrierComparison
-    from peslite.control.controller import BridgeControlOutput
+    from peslite.control.controller import ControlOutput
 
     modulator = CarrierComparison(100e3, phase=0.25)
     modulator.carried = ("scc_angle",)
     bridge = SwitchingModel(1e-5, 1e-5, 0.0, 0.0, 0.0, 1e-5, modulator, HalfBridge())
-    output = BridgeControlOutput(commands={"duty": 0.4, "scc_angle": 1.2})
+    output = ControlOutput(commands={"duty": 0.4, "scc_angle": 1.2})
     bridge.reset(bridge.command_registers(output), on=True)
     sequence = bridge.load(0.0)
     assert bridge.modulation_width == 1

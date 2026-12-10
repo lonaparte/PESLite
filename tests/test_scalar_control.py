@@ -7,15 +7,12 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 import peslite.control
-from peslite.assembly.params import BridgeParams
+from peslite.components.bridge import BridgeModel
 from peslite.control import (
     DUTY_RATIO,
-    LOOP_TYPES,
     SI_CURRENT,
     SI_VOLTAGE,
     DCVoltageControl,
-    ControlGraph,
-    ControlInterface,
     InductorCurrentControl,
     PowerControl,
     PhasePowerControl,
@@ -24,6 +21,8 @@ from peslite.control import (
     OutputLimit,
     PI,
 )
+from peslite.assembly.control import (LOOP_TYPES, ControlGraph, ControlGraphOverlay,
+                                      ControlInterface)
 
 
 @dataclass(frozen=True)
@@ -31,7 +30,7 @@ class _References:
     voltage: float = 24.0
 
 
-def _graph(*, continuous=False):
+def _graph(*, continuous=False, probe_unused_input=False):
     period = 0.0001
     loops = {
         "voltage": DCVoltageControl.Params(
@@ -61,7 +60,7 @@ def _graph(*, continuous=False):
     unit = SimpleNamespace(
         ctrl=ctrl,
         pwm=SimpleNamespace(grid_offset=0.0),
-        bridge=BridgeParams(
+        bridge=BridgeModel.Params(
             model="averaging" if continuous else "pwm_averaging",
             type="half_bridge",
         ),
@@ -83,13 +82,34 @@ def _graph(*, continuous=False):
         "current.current": "meas.current",
         "current.feedforward": "meas.duty_feedforward",
     }
+    if probe_unused_input:
+        loops["unused"] = DCVoltageControl.Params(
+            kp=0.18,
+            ki=35.0,
+            minimum=0.0,
+            maximum=18.0,
+            period=period,
+        )
+        connections["unused.reference"] = "references.voltage"
+        connections["unused.voltage"] = "meas.voltage"
+        ctrl._control_overlay = ControlGraphOverlay(
+            probes={"measured_voltage": "unused.voltage"},
+        )
     return ControlGraph(
         unit,
         None,
         connections,
         {"duty": "current.duty"},
         interface=interface,
+        continuous=continuous,
     )
+
+
+def test_probe_resolves_an_inactive_loop_input_before_graph_pruning():
+    graph = _graph(probe_unused_input=True)
+
+    assert "unused" not in graph.nodes
+    assert graph.probe_names == ("measured_voltage",)
 
 
 def test_scalar_control_uses_the_shared_control_package():
@@ -107,15 +127,13 @@ def test_scalar_control_uses_the_shared_control_package():
 
 
 def test_scalar_output_alias_and_named_commands_share_one_value():
-    from peslite.control.controller import BridgeControlOutput
+    from peslite.control.controller import ControlOutput
 
-    output = BridgeControlOutput(duty=0.25)
+    output = ControlOutput(commands={"duty": 0.25})
     output.commands["duty"] = 0.4
     assert output.duty == 0.4
     output.duty = 0.6
     assert output.commands == {"duty": 0.6}
-    with pytest.raises(ValueError, match="conflicting duty"):
-        BridgeControlOutput(duty=0.2, commands={"duty": 0.8})
 
 
 @pytest.mark.parametrize(("bridge", "neutral"), [
@@ -123,11 +141,11 @@ def test_scalar_output_alias_and_named_commands_share_one_value():
     ("full_bridge", 0.5),
 ])
 def test_open_loop_startup_ramps_from_the_topology_neutral_duty(bridge, neutral):
-    from peslite.assembly.params import BridgeParams
+    from peslite.components.bridge import BridgeModel
 
     startup = SimpleNamespace(value=0.0)
     unit = SimpleNamespace(
-        bridge=BridgeParams(model="pwm_averaging", type=bridge),
+        bridge=BridgeModel.Params(model="pwm_averaging", type=bridge),
         ctrl=SimpleNamespace(references=SimpleNamespace(duty=0.8)),
     )
     loop = DutyModulation(DutyModulation.Params(period=1.0e-4), unit, startup)
@@ -143,8 +161,9 @@ def test_registered_carrier_keeps_its_own_topology_capabilities(monkeypatch):
     import peslite
     from conftest import EXAMPLES
     from peslite.assembly.control import make_control_modulator
-    from peslite.components.converter import HalfBridge, make_bridge
-    from peslite.components.pwm import CarrierComparison, MODULATOR_TYPES, validate_modulator
+    from peslite.components.bridge import HalfBridge, make_bridge
+    from peslite.components.pwm import CarrierComparison, validate_modulator
+    from peslite.assembly.elements import MODULATOR_TYPES
     from peslite.assembly.control import CONTROL_TYPES
 
     class CustomCarrier(CarrierComparison):
@@ -285,12 +304,12 @@ def test_power_feedback_reuses_the_same_equation_and_dynamic_blocks(
 
 @pytest.mark.parametrize("loop_class", [PowerControl, PhasePowerControl])
 def test_power_feedback_filters_signed_instantaneous_product_and_restores_state(loop_class):
-    from peslite.control.loops import PowerFilterParams
+    from peslite.control.loops import MeasurementFilterParams
     from peslite.control import Filter
 
     cfg = loop_class.Params(
         kp=0.001, ki=0.1, minimum=-1.0, maximum=1.0, period=0.001,
-        power_filter=PowerFilterParams(enable=True, bandwidth=100.0),
+        power_filter=MeasurementFilterParams(enable=True, bandwidth=100.0),
     )
     unit = SimpleNamespace(bridge=SimpleNamespace(model="pwm_averaging"))
     startup = SimpleNamespace(active=True, value=1.0)
@@ -342,7 +361,7 @@ def test_scalar_output_limits_keep_the_original_positive_upper_contract(lower, u
 @pytest.mark.parametrize("lower,upper", [(-1.0, float("inf")), (float("nan"), 1.0),
                                           (-1.2, 0.0), (-1.2, -0.1), (1.0, 1.0)])
 def test_scalar_output_limits_reject_invalid_intervals(lower, upper):
-    from peslite.assembly.params import ConfigError
+    from peslite.assembly.syntax import ConfigError
 
     with pytest.raises(ConfigError, match="limit"):
         OutputLimit(upper, lower=lower)
@@ -405,7 +424,6 @@ def test_phase_coordinate_translation_preserves_pi_tracking(mode, reference):
 def test_converter_control_entry_points_share_explicit_port_power():
     import peslite
     from conftest import EXAMPLES
-    from peslite.control import ConverterMeasurement
 
     params = peslite.load(EXAMPLES / "wpt-ss-example.pes")
     controllers = [peslite.System(params).units["charger.primary"].ctrl for _ in range(2)]
@@ -413,21 +431,25 @@ def test_converter_control_entry_points_share_explicit_port_power():
     for controller in controllers:
         controller.command(True)
     direct = controllers[0].sample(0.0, 5.0, 48.0, 24.0, power=0.0)
-    protocol = controllers[1](0.0, ConverterMeasurement(
-        current=5.0, voltage=48.0, vin=24.0, power=0.0,
-    ))
+    protocol = controllers[1](0.0, peslite.ADCSample(t=0.0, values={
+        "current": 5.0, "voltage": 48.0, "vin": 24.0, "power": 0.0,
+    }))
     assert direct == protocol
     assert all(controller._last_measurement is buffer
                for controller, buffer in zip(controllers, buffers))
     assert direct.log["power"] == 0.0
-    assert controllers[0].control_inputs(5.0, 48.0, 24.0, power=-120.0)["meas.power"] == -120.0
-    for measurement in (ConverterMeasurement(current=5.0, voltage=48.0, vin=24.0),
-                        SimpleNamespace(current=5.0, voltage=48.0, vin=24.0)):
-        with pytest.raises(ValueError, match="electrical-port power"):
-            controllers[0](0.0, measurement)
+    assert controllers[0].control_inputs({
+        "current": 5.0, "voltage": 48.0, "vin": 24.0, "power": -120.0,
+    })["meas.power"] == -120.0
+    with pytest.raises(ValueError, match="electrical-port power"):
+        controllers[0](0.0, peslite.ADCSample(t=0.0, values={
+            "current": 5.0, "voltage": 48.0, "vin": 24.0,
+        }))
     with pytest.raises(ValueError, match="electrical-port power"):
         controllers[0].sample(0.0, 5.0, 48.0, 24.0)
     open_loop = peslite.System(peslite.load(EXAMPLES / "wpt-example.pes")).units[
         "charger.primary"
     ].ctrl
-    open_loop(0.0, SimpleNamespace(current=5.0, voltage=48.0, vin=24.0))
+    open_loop(0.0, peslite.ADCSample(t=0.0, values={
+        "current": 5.0, "voltage": 48.0, "vin": 24.0,
+    }))

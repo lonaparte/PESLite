@@ -7,35 +7,28 @@ import math
 import numbers
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, ClassVar, Mapping, Optional, Sequence
+from typing import Any, ClassVar, Literal, Mapping, Optional, Sequence
 
 import numpy as np
 
-from ...assembly.params import _parameterized, register_unit_type, unit_type
+from ...assembly.syntax import _parameterized, register_unit_type, unit_type
 from ...assembly.system import _UnitAssembly, _assemble_unit, _part
-from ...components.network import (GROUND, Element, NetworkComponent, register_component_type,
-                                   resolve_endpoints)
+from ...assembly.elements import GROUND, Element, resolve_endpoints
 from ...components.pwm import PhaseClock
 from ...solver import Bag, ConfigError, Empty, OutputMethod, Port, StoragePort
+from ...solver import record_type
 from ...solver.model import LocatedZero, _real, commutation_tolerance
 
 __all__ = [
     "MagComponent",
     "MagneticBranchDescription",
     "MagneticDescription",
-    "MagneticParams",
-    "WindingParams",
     "CoupledCoils",
     "CoupledCoilsModel",
     "CompensatedLink",
     "SwitchedCompensatedLink",
     "SwitchControlledCapacitor",
     "make_wpt_link",
-    "SCCParams",
-    "SSLinkParams",
-    "LCCLinkParams",
-    "LCCSLinkParams",
-    "MultiSSLinkParams",
 ]
 
 SIDES = ("primary", "secondary")
@@ -97,13 +90,13 @@ class LinearEnergyLaw:
             except (TypeError, ValueError, IndexError):
                 raise ConfigError("inductance must be a 2 x 2 matrix") from None
             values = (primary, mutual, other_mutual, secondary)
-            modes, shapes = two_winding_modes(primary, secondary, mutual)
             if (all(isinstance(value, (int, float, np.number)) for value in values)
                     and not any(hasattr(value, "_peslite_numeric_value") for value in values)):
-                self.inductance = inductance_modes(inductance, 2)[0]
-                self.modes = np.asarray(modes, dtype=float)
-                self.shapes = np.asarray(shapes, dtype=float)
+                self.inductance, _modes, _shapes = inductance_modes(inductance, 2)
+                modes, shapes = two_winding_modes(primary, secondary, mutual)
+                self.modes, self.shapes = np.asarray(modes), np.asarray(shapes)
             else:
+                modes, shapes = two_winding_modes(primary, secondary, mutual)
                 self.inductance = inductance
                 self.modes, self.shapes = modes, shapes
         else:
@@ -138,21 +131,6 @@ class LinearEnergyLaw:
     ) -> float:
         return float(currents @ flux_rate)
 
-@dataclass(frozen=True, kw_only=True)
-class WindingParams:
-    """The electrical terminals and copper resistance of one named winding."""
-
-    positive: str
-    negative: str
-    r: float = 0.0
-
-    def __post_init__(self) -> None:
-        if not self.positive or not self.negative or self.positive == self.negative:
-            raise ConfigError("positive and negative must be distinct, nonempty terminals")
-        if not math.isfinite(self.r) or self.r < 0.0:
-            raise ConfigError(f"r must be finite and >= 0, got {self.r}")
-
-
 def _validate_winding_names(winding_names: Any) -> tuple[str, ...]:
     names = tuple(winding_names)
     if not names:
@@ -175,7 +153,7 @@ def _validate_scoped_names(values: Any, path: str) -> tuple[str, ...]:
     return names
 
 
-def _winding_buses(windings: dict[str, WindingParams]) -> dict[str, str]:
+def _winding_buses(windings: dict[str, Any]) -> dict[str, str]:
     return {
         f"windings.{name}.{side}": getattr(winding, side)
         for name, winding in windings.items()
@@ -224,45 +202,6 @@ class MagneticBranchDescription:
         "hysteresis", "core_loss", "eddy_current",
     )
 
-    def __post_init__(self) -> None:
-        _positive(self.reluctance, "reluctance")
-        _positive(self.area, "area")
-        _positive(self.path_length, "path_length")
-        _positive(self.mu_r, "mu_r")
-        geometry = self.area is not None or self.path_length is not None or self.mu_r is not None
-        curve = self.bh_curve is not None
-        samples = self.flux is not None or self.mmf is not None
-        modes = int(self.reluctance is not None) + int(geometry or curve) + int(samples)
-        if modes != 1:
-            raise ConfigError(
-                "a magnetic branch needs exactly one of reluctance, material geometry, "
-                "or flux/MMF samples"
-            )
-        if geometry or curve:
-            if self.area is None or self.path_length is None:
-                raise ConfigError("material geometry needs area and path_length")
-            if (self.mu_r is None) == (self.bh_curve is None):
-                raise ConfigError("material geometry needs exactly one of mu_r or bh_curve")
-        if self.bh_curve is not None:
-            values = self._curve(self.bh_curve, "bh_curve")
-            if np.any(np.diff(values[:, 0]) <= 0.0) or np.any(np.diff(values[:, 1]) <= 0.0):
-                raise ConfigError("bh_curve B and H values must be strictly increasing")
-            object.__setattr__(self, "bh_curve", values.tolist())
-        if samples:
-            if self.flux is None or self.mmf is None:
-                raise ConfigError("flux and mmf samples must be provided together")
-            try:
-                pairs = np.column_stack((self.flux, self.mmf))
-            except (TypeError, ValueError):
-                raise ConfigError("flux and mmf samples must have equal lengths") from None
-            values = self._curve(pairs, "flux/MMF samples")
-            if np.any(np.diff(values[:, 0]) <= 0.0) or np.any(np.diff(values[:, 1]) <= 0.0):
-                raise ConfigError("flux and mmf samples must be strictly increasing")
-            object.__setattr__(self, "flux", values[:, 0].tolist())
-            object.__setattr__(self, "mmf", values[:, 1].tolist())
-        for name, value in self.provider_data().items():
-            _model_mapping(value, name)
-
     def provider_data(self) -> dict[str, Mapping[str, Any]]:
         """Return configured loss and history provider data by field name."""
         return {
@@ -310,52 +249,11 @@ class MagneticDescription:
         default_factory=dict, metadata={"structural": True}
     )
 
-    def __post_init__(self) -> None:
-        branch_names = _validate_scoped_names(self.branches, "magnetic.branches")
-        known = set(branch_names)
-        normalized = {}
-        for section, values in (("nodes", self.nodes), ("coupling", self.coupling)):
-            if not isinstance(values, dict):
-                raise ConfigError(f"magnetic.{section} must be a mapping")
-            normalized[section] = {}
-            for name, coefficients in values.items():
-                _validate_scoped_names((name,), f"magnetic.{section}")
-                if not isinstance(coefficients, dict):
-                    raise ConfigError(f"magnetic.{section}.{name} must be a mapping")
-                if section == "coupling" and name not in known:
-                    raise ConfigError(f"magnetic.coupling: unknown branch {name!r}")
-                if section == "nodes":
-                    unknown = set(coefficients) - known
-                    if unknown:
-                        raise ConfigError(
-                            f"magnetic.nodes.{name}: unknown branches {sorted(unknown)}"
-                        )
-                converted = {}
-                for target, coefficient in coefficients.items():
-                    if not isinstance(target, str) or not target or "." in target:
-                        raise ConfigError(
-                            f"magnetic.{section}.{name} targets must be nonempty strings "
-                            "without dots"
-                        )
-                    try:
-                        value = float(coefficient)
-                    except (TypeError, ValueError):
-                        raise ConfigError(
-                            f"magnetic.{section}.{name}.{target} must be finite"
-                        ) from None
-                    if isinstance(coefficient, bool) or not math.isfinite(value):
-                        raise ConfigError(
-                            f"magnetic.{section}.{name}.{target} must be finite"
-                        )
-                    converted[target] = value
-                normalized[section][name] = converted
-        object.__setattr__(self, "nodes", normalized["nodes"])
-        object.__setattr__(self, "coupling", normalized["coupling"])
-
     def matrices(
         self, winding_names: tuple[str, ...]
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """Return branch-to-winding coupling and optional node-incidence matrices."""
+        _validate_magnetic_description(self)
         windings = _validate_winding_names(winding_names)
         unknown = {
             winding
@@ -375,6 +273,81 @@ class MagneticDescription:
             for coefficients in self.nodes.values()
         ], dtype=float)
         return coupling, incidence
+
+
+def _validate_magnetic_branch(branch: MagneticBranchDescription) -> None:
+    for name in ("reluctance", "area", "path_length", "mu_r"):
+        _positive(getattr(branch, name), name)
+    geometry = branch.area is not None or branch.path_length is not None or branch.mu_r is not None
+    curve = branch.bh_curve is not None
+    samples = branch.flux is not None or branch.mmf is not None
+    if int(branch.reluctance is not None) + int(geometry or curve) + int(samples) != 1:
+        raise ConfigError(
+            "a magnetic branch needs exactly one of reluctance, material geometry, "
+            "or flux/MMF samples"
+        )
+    if geometry or curve:
+        if branch.area is None or branch.path_length is None:
+            raise ConfigError("material geometry needs area and path_length")
+        if (branch.mu_r is None) == (branch.bh_curve is None):
+            raise ConfigError("material geometry needs exactly one of mu_r or bh_curve")
+    if branch.bh_curve is not None:
+        values = branch._curve(branch.bh_curve, "bh_curve")
+        if np.any(np.diff(values, axis=0) <= 0.0):
+            raise ConfigError("bh_curve B and H values must be strictly increasing")
+        object.__setattr__(branch, "bh_curve", values.tolist())
+    if samples:
+        if branch.flux is None or branch.mmf is None:
+            raise ConfigError("flux and mmf samples must be provided together")
+        try:
+            pairs = np.column_stack((branch.flux, branch.mmf))
+        except (TypeError, ValueError):
+            raise ConfigError("flux and mmf samples must have equal lengths") from None
+        values = branch._curve(pairs, "flux/MMF samples")
+        if np.any(np.diff(values, axis=0) <= 0.0):
+            raise ConfigError("flux and mmf samples must be strictly increasing")
+        object.__setattr__(branch, "flux", values[:, 0].tolist())
+        object.__setattr__(branch, "mmf", values[:, 1].tolist())
+    for name, value in branch.provider_data().items():
+        _model_mapping(value, name)
+
+
+def _validate_magnetic_description(description: MagneticDescription) -> None:
+    branch_names = _validate_scoped_names(description.branches, "magnetic.branches")
+    known = set(branch_names)
+    for branch in description.branches.values():
+        _validate_magnetic_branch(branch)
+    normalized = {}
+    for section, values in (("nodes", description.nodes), ("coupling", description.coupling)):
+        if not isinstance(values, dict):
+            raise ConfigError(f"magnetic.{section} must be a mapping")
+        normalized[section] = {}
+        for name, coefficients in values.items():
+            _validate_scoped_names((name,), f"magnetic.{section}")
+            if not isinstance(coefficients, dict):
+                raise ConfigError(f"magnetic.{section}.{name} must be a mapping")
+            if section == "coupling" and name not in known:
+                raise ConfigError(f"magnetic.coupling: unknown branch {name!r}")
+            if section == "nodes" and (unknown := set(coefficients) - known):
+                raise ConfigError(f"magnetic.nodes.{name}: unknown branches {sorted(unknown)}")
+            converted = {}
+            for target, coefficient in coefficients.items():
+                if not isinstance(target, str) or not target or "." in target:
+                    raise ConfigError(
+                        f"magnetic.{section}.{name} targets must be nonempty strings without dots"
+                    )
+                try:
+                    value = float(coefficient)
+                except (TypeError, ValueError):
+                    raise ConfigError(
+                        f"magnetic.{section}.{name}.{target} must be finite"
+                    ) from None
+                if isinstance(coefficient, bool) or not math.isfinite(value):
+                    raise ConfigError(f"magnetic.{section}.{name}.{target} must be finite")
+                converted[target] = value
+            normalized[section][name] = converted
+    object.__setattr__(description, "nodes", normalized["nodes"])
+    object.__setattr__(description, "coupling", normalized["coupling"])
 
 
 def _magnetic_description(value: Any) -> MagneticDescription | None:
@@ -404,39 +377,43 @@ def _magnetic_description(value: Any) -> MagneticDescription | None:
     )
 
 
-@dataclass(frozen=True, kw_only=True)
-class MagneticParams:
-    """Common winding configuration for magnetic element adapters."""
-
-    windings: dict[str, WindingParams] = field(metadata={"structural": True})
-    magnetic: MagneticDescription | None = field(
-        default=None, metadata={"structural": True}
-    )
-    temperature_source: str | None = field(
-        default=None, metadata={"runtime": False}
-    )
-    temperature_coefficient_per_K: float = 0.0
-    temperature_reference_K: float = 298.15
-
-    def __post_init__(self) -> None:
-        names = _validate_winding_names(self.windings)
-        if (not math.isfinite(self.temperature_coefficient_per_K)
-                or not math.isfinite(self.temperature_reference_K)
-                or self.temperature_reference_K <= 0.0):
-            raise ConfigError("magnetic temperature parameters must be finite and physical")
-        if (self.temperature_source is not None
-                and (not isinstance(self.temperature_source, str)
-                     or not self.temperature_source)):
-            raise ConfigError("temperature_source must name a physical output")
-        if self.magnetic is not None:
-            self.magnetic.matrices(names)
-
-    def connection_buses(self) -> dict[str, str]:
-        return _winding_buses(self.windings)
+def _validate_magnetic_config(cfg: Any) -> None:
+    names = _validate_winding_names(cfg.windings)
+    for winding in cfg.windings.values():
+        if (not winding.positive or not winding.negative
+                or winding.positive == winding.negative):
+            raise ConfigError("positive and negative must be distinct, nonempty terminals")
+    if cfg.temperature_source == "":
+        raise ConfigError("temperature_source must name a physical output")
+    if cfg.magnetic is not None:
+        cfg.magnetic.matrices(names)
 
 
-class MagComponent(NetworkComponent):
+class MagComponent(Element):
     """Common magnetic component contract and cross-domain coupling signals."""
+
+    class Params:
+        """Common winding configuration for magnetic element adapters."""
+
+        class Winding:
+            positive: str
+            negative: str
+            r: float = field(default=0.0, metadata={"minimum": 0.0})
+
+        windings: dict[str, Winding] = field(metadata={"structural": True})
+        magnetic: MagneticDescription | None = field(
+            default=None, metadata={"structural": True},
+        )
+        temperature_source: str | None = field(
+            default=None, metadata={"runtime": False},
+        )
+        temperature_coefficient_per_K: float = field(default=0.0, metadata={"finite": True})
+        temperature_reference_K: float = field(
+            default=298.15, metadata={"exclusive_minimum": 0.0},
+        )
+
+        def connection_buses(self) -> dict[str, str]:
+            return _winding_buses(self.windings)
 
     def __init__(
         self,
@@ -521,14 +498,14 @@ class CoupledCoilsModel(MagComponent):
         self.inductance = self.law.inductance
         self._shapes = self.law.shapes
         self.state_names = tuple(f"i_mode_{index + 1}" for index in range(len(names)))
-        self.state = type("_MagneticState", (Bag,), {"__slots__": self.state_names})(
+        self.state = record_type("_MagneticState", self.state_names)(
             **dict.fromkeys(self.state_names, 0.0)
         )
         output_names = (
             *tuple(label for name in names for label in (f"i_{name}", f"u_{name}")),
             "copper_loss_W", "core_loss_W", "loss_W",
         )
-        self.output = type("_MagneticOutput", (Bag,), {"__slots__": output_names})(
+        self.output = record_type("_MagneticOutput", output_names)(
             **dict.fromkeys(output_names, 0.0)
         )
         self.input = _MagneticInput(temperature_K=self.temperature_reference_K)
@@ -626,11 +603,15 @@ class _MagneticElement(Element):
     @staticmethod
     def _winding_data(
         name: str,
-        windings: dict[str, WindingParams],
+        windings: dict[str, MagComponent.Params.Winding],
         winding_names: tuple[str, ...],
         buses: dict,
     ) -> tuple[tuple[str, ...], tuple[float, ...], tuple[tuple[Any, Any], ...]]:
         names = _validate_winding_names(windings)
+        for winding in windings.values():
+            if (not winding.positive or not winding.negative
+                    or winding.positive == winding.negative):
+                raise ConfigError("positive and negative must be distinct, nonempty terminals")
         if names != tuple(winding_names):
             raise ConfigError(
                 f"elements.{name}: winding order {names!r} does not match "
@@ -659,6 +640,7 @@ class _MagneticElement(Element):
     def _assemble(self, name: str, cfg: Any, winding_names: tuple[str, ...], inductance: Any,
                   buses: dict, magnetic: MagneticDescription | None) -> None:
         """Assemble a constant winding-inductance law through the shared netlist model."""
+        _validate_magnetic_config(cfg)
         names, resistance, endpoints = self._winding_data(
             name, cfg.windings, winding_names, buses
         )
@@ -675,9 +657,6 @@ class _MagneticElement(Element):
             ),
             endpoints,
         )
-
-    def subsystems(self) -> dict[str, Any]:
-        return {self.name: self.model}
 
     def connections(self) -> dict:
         source = self.cfg.temperature_source
@@ -698,21 +677,11 @@ class _MagneticElement(Element):
         }
 
 
-@register_component_type
 class CoupledCoils(_MagneticElement):
     """Configuration adapter for :class:`CoupledCoilsModel`."""
 
-    @dataclass(frozen=True, kw_only=True)
-    class Params(MagneticParams):
+    class Params(MagComponent.Params):
         inductance: list[list[float]] = field(metadata={"structural": True})
-        type: str = "coupled_coils"
-
-        def __post_init__(self) -> None:
-            super().__post_init__()
-            matrix, _modes, _shapes = inductance_modes(
-                self.inductance, len(self.windings)
-            )
-            object.__setattr__(self, "inductance", matrix.tolist())
 
     type = "coupled_coils"
 
@@ -764,7 +733,7 @@ class CompensatedLink(MagComponent):
             + self._cap_names + self._scc_names
         )
         self._mode_names = tuple(f"i_mode_{m + 1}" for m in range(n))
-        self.state = type("_LinkState", (Bag,), {"__slots__": self.state_names})()
+        self.state = record_type("_LinkState", self.state_names)()
         self.storage = (
             tuple(StoragePort(f"i_{side}_comp", sides[side].compensation_inductance,
                               kind="inductor") for side in front)
@@ -784,14 +753,14 @@ class CompensatedLink(MagComponent):
         outputs = ("i_primary", "i_secondary", "i_primary_coil", "i_secondary_coil",
                    *self._coil_outputs, *capacitor_outputs,
                    *(f"{scc.side}_scc_on" for scc in switched))
-        self.output = type("_LinkOutput", (Bag,), {"__slots__": outputs})()
+        self.output = record_type("_LinkOutput", outputs)()
         self.output_stages = ()
         self.input = Empty()
         self.primary_port = Port(
-            self, "primary", electrical_domain="ac", standalone="voltage",
+            self, "primary", standalone="voltage",
         )
         self.secondary_port = Port(
-            self, "secondary", electrical_domain="ac", standalone="voltage",
+            self, "secondary", standalone="voltage",
         )
         self.ports = (self.primary_port, self.secondary_port)
 
@@ -905,18 +874,17 @@ class CompensatedLink(MagComponent):
                 diodes=[device for _scc, pair in devices for device in pair],
             )
 
-    def _bind_netlist_devices(self, netlist, devices) -> None:
-        self._netlist_devices = netlist, tuple(devices)
-
 def _link_spec(cfg: Any) -> dict[str, Any]:
     """Normalize one link type into coil/side form; a compensation inductor marks an LCC side."""
     if cfg.type == "ss_multi":
         n = len(cfg.primary_capacitance)
+        primary_resistance = cfg.primary_resistance or [0.0] * n
+        secondary_resistance = cfg.secondary_resistance or [0.0] * n
         return {
             "inductance": cfg.inductance,
             "coil_sides": ("primary",) * n + ("secondary",) * n,
             "capacitance": (*cfg.primary_capacitance, *cfg.secondary_capacitance),
-            "resistance": (*cfg.primary_resistance, *cfg.secondary_resistance),
+            "resistance": (*primary_resistance, *secondary_resistance),
             "sides": {"primary": _Side("primary", tuple(range(n))),
                       "secondary": _Side("secondary", tuple(range(n, 2 * n)))},
         }
@@ -1115,7 +1083,7 @@ class SwitchControlledCapacitor:
                 direction = 1.0 if positive else -1.0
                 if self.zero.sign != direction:
                     return -1.0
-                margin = min(margin, self.zero.margin(current))
+                margin = min(margin, self.zero.margin(current, _CURRENT_TOL))
             return margin
         if positive and negative:
             return -1.0
@@ -1171,7 +1139,7 @@ class SwitchControlledCapacitor:
         if self.zero.sign == 0.0 or not self._tracks_current():
             if abs(current) > _CURRENT_TOL:
                 self.zero.sign = _real(np.copysign(1.0, current))
-        elif self.zero.margin(current) < 0.0:
+        elif self.zero.margin(current, _CURRENT_TOL) < 0.0:
             self.zero.locate(current, -self.zero.sign)
             if self.sync == "current":
                 if self.referenced:
@@ -1350,133 +1318,66 @@ class SwitchedCompensatedLink(CompensatedLink):
                      for name in ("since", "half", "theta"))
 
 @dataclass(frozen=True)
-class SCCParams:
-    """Capacitor shunted by a source-to-source MOSFET pair, with explicit gate drive.
-
-    ``common`` drives both gates together; ``alternating`` uses overlapping pulses displaced
-    by pi. ``angle`` is their nominal conduction/overlap angle. Device channels and body diodes
-    determine the actual branch conduction; zero-voltage turn-on is not imposed artificially.
-    """
-
-    capacitance: float
-    angle: float = 0.0
-    drive: str = "common"
-    sync: str = "current"
-    sync_angle: float = 0.0
-    command: bool = False
-
-    _choices = {"drive": ("common", "alternating"), "sync": ("current", "bridge")}
-
-
-@dataclass(frozen=True, kw_only=True)
-class SSLinkParams:
-    """Series-series compensated two-winding inductive link in SI units."""
-
-    type: str = "ss"
-    primary_inductance: float
-    secondary_inductance: float
-    mutual_inductance: float
-    primary_capacitance: float
-    secondary_capacitance: float
-    primary_resistance: float = 0.0
-    secondary_resistance: float = 0.0
-    primary_scc: Optional[SCCParams] = None
-    secondary_scc: Optional[SCCParams] = None
-
-    _choices = {"type": ("ss",)}
-
-
-@dataclass(frozen=True, kw_only=True)
-class LCCLinkParams:
-    """Symmetric-form LCC-LCC compensated two-winding inductive link in SI units.
-
-    Each port has a series compensation inductor, a shunt compensation capacitor and a
-    series coil capacitor.  The two coil inductances are coupled by ``mutual_inductance``.
-    """
-
-    type: str = "lcc"
-    primary_inductance: float
-    secondary_inductance: float
-    mutual_inductance: float
-    primary_series_capacitance: float
-    secondary_series_capacitance: float
-    primary_compensation_inductance: float
-    secondary_compensation_inductance: float
-    primary_parallel_capacitance: float
-    secondary_parallel_capacitance: float
-    primary_resistance: float = 0.0
-    secondary_resistance: float = 0.0
-    primary_compensation_resistance: float = 0.0
-    secondary_compensation_resistance: float = 0.0
-    primary_parallel_resistance: float = 0.0  # ESR in series with the shunt capacitor
-    secondary_parallel_resistance: float = 0.0
-    primary_scc: Optional[SCCParams] = None
-    secondary_scc: Optional[SCCParams] = None
-
-    _choices = {"type": ("lcc",)}
-
-
-@dataclass(frozen=True, kw_only=True)
-class LCCSLinkParams:
-    """LCC-compensated primary and series-compensated secondary of a two-winding link (SI).
-
-    The primary port has a series compensation inductor, a shunt capacitor (optional ESR) and a
-    series coil capacitor; the secondary coil has a series capacitor only.
-    """
-
-    type: str = "lcc_s"
-    primary_inductance: float
-    secondary_inductance: float
-    mutual_inductance: float
-    primary_series_capacitance: float
-    primary_compensation_inductance: float
-    primary_parallel_capacitance: float
-    secondary_capacitance: float
-    primary_resistance: float = 0.0
-    secondary_resistance: float = 0.0
-    primary_compensation_resistance: float = 0.0
-    primary_parallel_resistance: float = 0.0
-    primary_scc: Optional[SCCParams] = None
-    secondary_scc: Optional[SCCParams] = None
-
-    _choices = {"type": ("lcc_s",)}
-
-
-@dataclass(frozen=True, kw_only=True)
-class MultiSSLinkParams:
-    """N series-series modules with inter- and cross-coupling, in SI units.
-
-    ``inductance`` is the symmetric 2N x 2N inductance matrix of the coils in the order
-    Tx1..TxN, Rx1..RxN. Every Tx coil (with its series capacitor and resistance) connects in
-    parallel to the primary port, every Rx coil to the secondary port.
-    """
-
-    type: str = "ss_multi"
-    inductance: list
-    primary_capacitance: list
-    secondary_capacitance: list
-    primary_resistance: Optional[list] = None  # default: zero per module
-    secondary_resistance: Optional[list] = None
-
-    _choices = {"type": ("ss_multi",)}
-
-    def __post_init__(self) -> None:
-        modules = len(self.primary_capacitance) if isinstance(
-            self.primary_capacitance, (list, tuple)) else 0
-        for name in ("primary_resistance", "secondary_resistance"):
-            if getattr(self, name) is None:
-                object.__setattr__(self, name, [0.0] * modules)
-
-
-@dataclass(frozen=True)
 class _WPTUnitFields:
     """Fields unique to a composite wireless-power-transfer unit."""
 
+    class SCC:
+        capacitance: float
+        angle: float = 0.0
+        drive: Literal["common", "alternating"] = "common"
+        sync: Literal["current", "bridge"] = "current"
+        sync_angle: float = 0.0
+        command: bool = False
+
+    class Link:
+        type: str
+        primary_inductance: float
+        secondary_inductance: float
+        mutual_inductance: float
+        primary_resistance: float = 0.0
+        secondary_resistance: float = 0.0
+        primary_scc: Optional[_WPTUnitFields.SCC] = None
+        secondary_scc: Optional[_WPTUnitFields.SCC] = None
+
+    class SS(Link):
+        type: Literal["ss"] = "ss"
+        primary_capacitance: float
+        secondary_capacitance: float
+
+    class LCC(Link):
+        type: Literal["lcc"] = "lcc"
+        primary_series_capacitance: float
+        secondary_series_capacitance: float
+        primary_compensation_inductance: float
+        secondary_compensation_inductance: float
+        primary_parallel_capacitance: float
+        secondary_parallel_capacitance: float
+        primary_compensation_resistance: float = 0.0
+        secondary_compensation_resistance: float = 0.0
+        primary_parallel_resistance: float = 0.0
+        secondary_parallel_resistance: float = 0.0
+
+    class LCCS(Link):
+        type: Literal["lcc_s"] = "lcc_s"
+        primary_series_capacitance: float
+        primary_compensation_inductance: float
+        primary_parallel_capacitance: float
+        secondary_capacitance: float
+        primary_compensation_resistance: float = 0.0
+        primary_parallel_resistance: float = 0.0
+
+    class MultiSS:
+        type: Literal["ss_multi"] = "ss_multi"
+        inductance: list
+        primary_capacitance: list
+        secondary_capacitance: list
+        primary_resistance: Optional[list] = None
+        secondary_resistance: Optional[list] = None
+
     primary: Any = field(metadata={"unit": True})
     secondary: Any = field(metadata={"unit": True})
-    link: Any = field(metadata={"types": {"ss": SSLinkParams, "lcc": LCCLinkParams,
-                                          "lcc_s": LCCSLinkParams,
-                                          "ss_multi": MultiSSLinkParams}})
+    link: Any = field(metadata={"types": {"ss": SS, "lcc": LCC,
+                                          "lcc_s": LCCS, "ss_multi": MultiSS}})
 
 
 
@@ -1606,7 +1507,14 @@ def _multi_link(link, where: str) -> None:
              "primary_resistance", "secondary_resistance")
     try:
         matrix = np.asarray(link.inductance, dtype=float)
-        vectors = {name: np.asarray(getattr(link, name), dtype=float) for name in names}
+        modules = len(link.primary_capacitance)
+        vectors = {
+            name: np.asarray(
+                [0.0] * modules if getattr(link, name) is None else getattr(link, name),
+                dtype=float,
+            )
+            for name in names
+        }
     except (TypeError, ValueError):
         raise ConfigError(f"{where}: inductance must be a numeric matrix and the per-module "
                           "values numeric lists") from None

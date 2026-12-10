@@ -163,31 +163,28 @@ def import_addon(name: str, category: str) -> ModuleType:
         raise
 
 
-def import_category(category: str) -> tuple[ModuleType, ...]:
-    """Import installed modules of one category in dependency order."""
+def _installed(category: str, select: Callable[[AddonSpec], bool] = lambda _spec: True):
+    """Yield selected installed modules of one category in dependency order."""
     _CATEGORIES[category]
-    imported = []
     for name in _ORDER:
-        module = ADDONS[name].module(category)
-        if module is None:
+        spec = ADDONS[name]
+        if spec.module(category) is None or not select(spec):
             continue
         try:
-            imported.append(import_addon(name, category))
+            yield name, import_addon(name, category)
         except AddonUnavailableError:
             continue
-    return tuple(imported)
+
+
+def import_category(category: str) -> tuple[ModuleType, ...]:
+    """Import installed modules of one category in dependency order."""
+    return tuple(module for _name, module in _installed(category))
 
 
 def simulation_readers() -> tuple[Callable[[str, Path], Mapping[str, object] | None], ...]:
     """Return installed simulation readers declared by function addons."""
     readers = []
-    for name in _ORDER:
-        if not ADDONS[name].simulation_reader:
-            continue
-        try:
-            module = import_addon(name, "function")
-        except AddonUnavailableError:
-            continue
+    for name, module in _installed("function", lambda spec: spec.simulation_reader):
         reader = getattr(module, "read_simulation", None)
         if not callable(reader):
             raise RuntimeError(f"simulation-reader addon {name!r} must define read_simulation")
@@ -233,13 +230,13 @@ def register_project(simulation_file: str | Path) -> tuple[ModuleType, ...]:
     _merge_path(addons, root)
 
     locations = []
-    for name in ("control", "components", "functions"):
+    for category, name in _CATEGORIES.items():
         directory = root / name
         if not directory.is_dir():
             continue
         package = import_module(f"peslite.addons.{name}")
         _merge_path(package, directory)
-        if name != "functions":
+        if category != "function":
             locations.append((package, directory))
 
     imported = []

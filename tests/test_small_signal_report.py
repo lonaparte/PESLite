@@ -58,7 +58,8 @@ def _linear_sim(*, initial=0.0, growth=-4.0, decay_from_load=False, fail_at=None
         model = Model({"plant": plant}, {})
         return SimpleNamespace(units={}, event_subsystems=(), model=model, _unit_port_bindings={},
                                state_parts=lambda: [("", model)],
-                               apply=lambda change: retune(change.params),
+                               apply_changes=lambda changes, _boundary: [
+                                   retune(change.params) for change in changes],
                                signals=lambda t: {"plant.signal": plant.output.x})
 
     return peslite.Simulation(_params(**overrides), parts={"system": factory})
@@ -714,7 +715,7 @@ def test_connection_reads_share_the_same_path_for_all_switchable_sections(gfl):
         "simulation.t_end": 0.002, "simulation.energy_check": "off",
         "buses.remote": {"c": 1e-5},
         "branches.line": {"bus1": "pcc", "bus2": "remote", "l": 0.001, "r": 0.1},
-        "elements.load": {"type": "load", "bus": "remote", "l": 0.001, "r": 10.0},
+        "elements.load": {"type": "series_rlc", "bus": "remote", "l": 0.001, "r": 10.0},
         "events.switch": {"type": "set", "t": 0.001,
                           "set": dict.fromkeys(paths, False)},
     }))

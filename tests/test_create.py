@@ -147,7 +147,7 @@ def test_created_templates_load_together_and_use_the_normal_component_and_loop_a
     script = textwrap.dedent('''
         from types import SimpleNamespace
         import peslite
-        from peslite.control.loops import loop_type
+        from peslite.assembly.control import loop_type
 
         params = peslite.load("case.pes", **{
             "elements.load": {"type": "component", "bus": "pcc"},

@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 import peslite
-from peslite.assembly.params import ConfigError, from_dict, read_initial
+from peslite.assembly.syntax import ConfigError, from_dict, read_initial
 from peslite.components import FullBridge
 from wpt_reference import Circuit, rectify
 
@@ -44,7 +44,8 @@ def _rectifier(v2, capacitance=0.0):
 def _tree(link, v2, t_end, capacitance=0.0, dt=20e-9):
     return {"base": {"s_base": 5000.0, "v_ll_rms": 400.0, "f0": 50.0},
             "units": {"charger": {"type": "wpt", "primary": _primary(),
-                                  "secondary": _rectifier(v2, capacitance), "link": link}},
+                                  "secondary": _rectifier(v2, capacitance),
+                                  "link": copy.deepcopy(link)}},
             "simulation": {"t_end": t_end,
                            "solver": {"type": "fixed", "method": "rk4", "dt": dt,
                                       "linearisations": 0},
@@ -209,10 +210,9 @@ def test_discontinuous_conduction_occurs_in_the_reference_cases():
         assert 0.05 < np.mean(i_dc == 0.0) < 0.95
 
 
-def test_hold_voltage_uses_the_link_terminal_behind_a_series_element(tmp_path):
+def test_hold_voltage_includes_the_link_series_resistance(tmp_path):
     tree = _tree(SS, 200.0, 0.3e-3)
-    tree["elements"] = {"rs": {"type": "resistor", "bus": "charger.primary.power", "r": 2.0,
-                               "series": True}}
+    tree["units"]["charger"]["link"]["primary_resistance"] += 2.0
     _sim, _result, errors, i_dc, i_dc_ref, log, bridge = _compare(
         tree, _reference(SS, series=2.0), tmp_path)
     assert max(errors) < 1e-6
@@ -337,8 +337,8 @@ def test_diode_full_bridge_configuration_is_checked():
     resistive["units"]["charger"]["secondary"]["dclink"]["source"]["r"] = 5.0
     assert from_dict(resistive).unit("charger.secondary").dclink.source.r == 5.0
     loaded = _tree(LCC, 200.0, 1e-5, capacitance=1e-9)
-    loaded["elements"] = {"rs": {"type": "resistor", "bus": "charger.secondary.dc", "r": 2.0,
-                                 "series": True}}
+    loaded["elements"] = {"load": {"type": "resistor", "bus": "charger.secondary.dc",
+                                     "r": 2.0}}
     peslite.Simulation(from_dict(loaded))
     for name in ("overcurrent", "dc_voltage"):
         protected = copy.deepcopy(tree)
@@ -458,12 +458,11 @@ def test_two_rectifying_ports_match_an_independent_unforced_coupled_circuit():
 
 
 @pytest.mark.parametrize("endpoint", ["charger", "charger.primary", "charger.primary.dc"])
-def test_capacitive_bridge_accepts_series_impedance_at_canonical_terminal_connections(endpoint):
+def test_capacitive_bridge_accepts_shunt_load_at_canonical_terminal_connections(endpoint):
     tree = _tree(SS, 200.0, 1e-6)
     tree["units"]["charger"]["primary"] = _rectifier(400.0, 4.7e-9)
     tree["units"]["charger"]["secondary"] = _primary()
-    tree["elements"] = {"resistance": {"type": "resistor", "bus": endpoint,
-                                       "r": 2.0, "series": True}}
+    tree["elements"] = {"resistance": {"type": "resistor", "bus": endpoint, "r": 2.0}}
     simulation = peslite.Simulation(from_dict(tree))
     assert simulation.unit("charger.primary").bridge.state_names == ("u_C",)
 
@@ -476,7 +475,7 @@ def test_shunt_load_does_not_make_a_prescribed_dc_voltage_nonstiff():
     tree["simulation"]["output"]["signals"] = False
     sim = peslite.Simulation(from_dict(tree))
     sim.run(out_dir=None)
-    assert sim.unit("charger.primary").dclink.output.u_dc == 400.0
+    assert sim.unit("charger.primary").dclink.output.u == 400.0
 
 
 @pytest.mark.parametrize("local_filter", [True, False])

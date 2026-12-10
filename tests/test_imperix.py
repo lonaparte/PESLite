@@ -13,9 +13,8 @@ import pytest
 import peslite
 from peslite.assembly import imperix
 from peslite.assembly.imperix import build_project
-from peslite.components.converter import make_topology
-from peslite.control.blocks import phases
-from peslite.control.controller import Measurement, VSCController
+from peslite.components.bridge import make_topology
+from peslite.control import VSCController
 from peslite.cli import main
 from conftest import EXAMPLES
 from test_cpp_export import _compiler, _run_generated
@@ -23,10 +22,14 @@ from test_cpp_export import _compiler, _run_generated
 pytestmark = pytest.mark.long
 
 
+def _sample(t, **values):
+    return peslite.ADCSample(t=t, values=values)
+
+
 def _simulation(name="buck"):
     p = peslite.load(EXAMPLES / f"{name.removesuffix('-slow-terminal')}-example.pes")
     values = {"simulation.solver.linearisations": 0, "simulation.initial.states": {}}
-    from peslite.assembly.params import _unit_items
+    from peslite.assembly.syntax import _unit_items
     for key, unit in _unit_items(p.units):
         values.update({f"units.{key}.bridge.model": "pwm_averaging",
                        f"units.{key}.meas": {}, f"units.{key}.protection": {}})
@@ -85,18 +88,18 @@ def test_generated_controller_matches_python_loops_states_and_duties(name, varia
         unit.ctrl.command(True, 0.0)
         for index in range(24):
             t = index * unit.cfg.ctrl.period
-            if isinstance(unit.ctrl, VSCController):
+            if "meas.u_g" in unit.ctrl.interface.inputs:
                 rot = np.exp(1j * unit.cfg.base.w0 * t)
                 values = dict(u_g=unit.cfg.base.v_phase_peak * rot,
                               i_c=0.05 * unit.cfg.base.i_phase_peak * rot,
                               u_dc=unit.cfg.dc_base.v)
-                meas = Measurement(t, **values, i_abc=np.array(phases(values["i_c"])))
+                meas = _sample(t, **values)
             else:
                 values = dict(current=1.0 + index * 0.001, voltage=unit.cfg.dclink.vdc_ref * 0.8,
                               vin=unit.cfg.dclink.vdc_ref)
                 if "power" in unit.ports.readers:
                     values["power"] = 150.0
-                meas = SimpleNamespace(t=t, **values)
+                meas = _sample(t, **values)
             output = unit.ctrl(t, meas)
             duties = unit.bridge.topology.command_duties(output)
             expected.append(tuple(duties))
@@ -143,7 +146,7 @@ def test_imperix_dead_time_compensation_preconditions_the_pwm_command(tmp_path):
         "i_c": complex(0.05 * unit.cfg.base.i_phase_peak, 0.0),
         "u_dc": unit.cfg.dc_base.v,
     }
-    measurement = Measurement(0.0, **values, i_abc=np.array(phases(values["i_c"])))
+    measurement = _sample(0.0, **values)
     output = unit.ctrl(0.0, measurement)
     duties = tuple(unit.bridge.topology.command_duties(output))
     expected = unit.bridge.compensated(duties, values["i_c"])
@@ -499,7 +502,7 @@ def test_manual_nested_unit_clocks_use_the_existing_parameter_paths(name, tmp_pa
     for key, unit in sim.units.items():
         for loop, params in unit.cfg.ctrl.loops.items():
             field = f"ctrl.loops.{loop}.period"
-            if field not in unit.cfg.derived_defaults:
+            if f"units.{key}.{field}" not in sim.p.derived_defaults:
                 clocks[f"units.{key}.{field}"] = "CLK0"
     config = {**_mapping(sim), "clock_mode": "manual", "clocks": clocks}
     _export(sim, tmp_path, config)
@@ -513,16 +516,20 @@ def test_automatic_clock_capacity_counts_frequencies_not_units():
     def unit(frequency):
         return SimpleNamespace(cfg=SimpleNamespace(
             pwm=SimpleNamespace(f_sw=frequency), meas=SimpleNamespace(period=None),
-            ctrl=SimpleNamespace(period=1.0 / frequency, loops={}), derived_defaults={"ctrl.period"}))
+            ctrl=SimpleNamespace(period=1.0 / frequency, loops={})))
 
     units = {f"unit{index}": unit(frequency)
              for index, frequency in enumerate((10000.0, 20000.0, 30000.0, 40000.0, 20000.0))}
-    clocks, assigned = imperix._clock_bindings(units, {}, {"sampling_period": 100e-6})
+    defaults = {f"units.{name}.ctrl.period" for name in units}
+    clocks, assigned = imperix._clock_bindings(
+        units, {}, {"sampling_period": 100e-6}, defaults,
+    )
     assert clocks == {0: 10000.0, 1: 20000.0, 2: 30000.0, 3: 40000.0}
     assert assigned["units.unit1.pwm.f_sw"] == assigned["units.unit4.pwm.f_sw"] == 1
     units["unit5"] = unit(50000.0)
+    defaults.add("units.unit5.ctrl.period")
     with pytest.raises(ValueError, match="exceed four hardware clocks"):
-        imperix._clock_bindings(units, {}, {"sampling_period": 100e-6})
+        imperix._clock_bindings(units, {}, {"sampling_period": 100e-6}, defaults)
 
 
 @pytest.mark.parametrize("variables", [(), ("all",)])
@@ -934,7 +941,11 @@ def test_replaced_controller_execution_is_not_silently_discarded(tmp_path):
             return result
 
     p = _simulation("gfl").p
-    sim = peslite.Simulation(p, parts={"vsc.ctrl": Modified})
+    sim = peslite.Simulation(
+        p, parts={"vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=Modified,
+        )},
+    )
     with pytest.raises(TypeError, match="controller.*no generator"):
         _export(sim, tmp_path)
 
@@ -948,7 +959,11 @@ def test_reporting_overrides_do_not_restrict_elf_export(tmp_path):
             return {**super().summary(), "extra": 1}
 
     normal = _simulation("gfl")
-    modified = peslite.Simulation(normal.p, parts={"vsc.ctrl": ReportingOnly})
+    modified = peslite.Simulation(
+        normal.p, parts={"vsc.ctrl": lambda cfg: peslite.make_controller(
+            cfg, implementation=ReportingOnly,
+        )},
+    )
     _export(normal, tmp_path / "normal")
     _export(modified, tmp_path / "modified")
     assert (tmp_path / "normal" / "peslite_control.hpp").read_bytes() == (
@@ -1111,7 +1126,7 @@ def test_event_target_retunes_only_through_the_existing_sdk_parameter(event_t, t
                              index * unit.cfg.ctrl.period)
             lines.append(f"{symbol} = 36.0f;")
         t = (index + 0.5) * unit.cfg.ctrl.period
-        output = unit.ctrl(t, SimpleNamespace(t=t, current=1.0, voltage=23.0, vin=48.0))
+        output = unit.ctrl(t, _sample(t, current=1.0, voltage=23.0, vin=48.0))
         expected.append(unit.bridge.topology.command_duties(output))
         lines += ['assert(UserInterrupt() == SAFE);',
                   "for (double duty : control_converter.duty) std::cout << duty << ' ';",
@@ -1252,7 +1267,7 @@ def test_online_gains_refresh_coefficients_without_resetting_loop_state(variable
             lines += [f"param_units_converter_{imperix._identifier(key)} = {value!r};"
                       for key, value in changes.items()]
         t = (index + 0.5) * unit.cfg.ctrl.period
-        output = unit.ctrl(t, SimpleNamespace(t=t, current=1.0, voltage=23.0, vin=48.0))
+        output = unit.ctrl(t, _sample(t, current=1.0, voltage=23.0, vin=48.0))
         expected.append(unit.bridge.topology.command_duties(output))
         lines += ['if (UserInterrupt() != SAFE) return 2;',
                   "for (double value : control_converter.duty) std::cout << value << ' ';",
@@ -1337,12 +1352,12 @@ def test_ac_and_nested_wpt_gains_retune_through_the_same_parameter_store(name, k
             lines += [f"candidate.param_units_{tag}_{imperix._identifier(path)} = {value!r};"
                       for path, value in paths.items()]
             lines.append('if (!set_parameters(candidate)) return 1;')
-        if isinstance(unit.ctrl, VSCController):
+        if "meas.u_g" in unit.ctrl.interface.inputs:
             values = dict(u_g=320.0 + 0j, i_c=1.0 + 0j, u_dc=unit.cfg.dc_base.v)
-            meas = Measurement(t, **values, i_abc=np.array(phases(values["i_c"])))
+            meas = _sample(t, **values)
         else:
             values = dict(current=1.0, voltage=320.0, vin=400.0, power=150.0)
-            meas = SimpleNamespace(t=t, **values)
+            meas = _sample(t, **values)
         expected.append(unit.bridge.topology.command_duties(unit.ctrl(t, meas)))
         lines += ['{', f'Controller_{tag}::Measurements m;']
         for channel, value in values.items():
@@ -1379,7 +1394,7 @@ def test_explicit_timing_selection_is_rejected_before_writing_files(prefix, fiel
 
 def test_factory_derived_timing_traces_dependencies_instead_of_matching_names(tmp_path):
     def factory(cfg):
-        ctrl = VSCController(cfg)
+        ctrl = peslite.make_controller(cfg)
         loop = cfg.ctrl.loops["CurrentLoop"]
         ctrl.graph.periods["CurrentLoop"] = loop.period * loop.bandwidth / 200.0
         return ctrl

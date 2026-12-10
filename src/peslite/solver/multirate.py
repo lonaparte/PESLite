@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 
 from ..defaults import DEFAULT_MULTIRATE_SWEEPS, DEFAULT_SOLVER_ATOL, DEFAULT_SOLVER_RTOL
 from .energy import re_product
-from .integrators import (RHS, TABLEAUS, SolverStep, _accepted,
+from .integrators import (RHS, TABLEAUS, SolverStep, _Advancing, _accepted,
                           _accepted_steps, combine, canonical_method, integrator, stage_state,
                           subintervals)
 from .model import ConfigError
@@ -88,13 +88,13 @@ class HeldStorage:
     value: float
 
 
-class MultirateSolver:
+class MultirateSolver(_Advancing):
     """Explicit RK with system step ``dt`` (s) and, per named subsystem, a step relative to it.
 
     ``steps``: ``{name: ratio}`` or ``{name: {"step": ratio, "method": ...}}``, ratio ``1/N`` or an
     integer ``M``; ``method``: the explicit system method; ``sweeps``: coupling sweeps for ``1/N``
     steps (>= 1); ``rtol`` / ``atol``: for an inner or windowed adaptive method; ``ratings``:
-    as in :func:`make_solver`. ``n_system``, ``n_inner`` and ``n_outer`` count RHS evaluations;
+    as in :func:`make_solver`. ``n_rhs`` counts RHS evaluations;
     ``groups``: the ``{label: GroupPlan}`` of the split (see :meth:`~peslite.solver.model.Model.groups`).
     """
 
@@ -114,9 +114,6 @@ class MultirateSolver:
         # storage scale -> (rated effort, rated flow), or a callable (subsystem name, storage) -> that pair
         self.ratings = ratings if callable(ratings) else dict(ratings or {})
         self.n_rhs = 0
-        self.n_system = 0
-        self.n_inner = 0
-        self.n_outer = 0
 
         inner: dict[str, float] = {}
         outer: dict[str, float] = {}
@@ -154,6 +151,7 @@ class MultirateSolver:
         assignment.update({n: "outer" for n in outer})
         self._assignment = assignment
         self._plan_revision = model.plan_revision
+        self._storage_of: dict[int, tuple[Any, Any]] = {}
         self._refresh_group_plans()
         empty = [label for label, group in (("inner", self.inner), ("outer", self.outer))
                  if group is not None and not np.any(group.mask)]
@@ -203,18 +201,10 @@ class MultirateSolver:
         self._windows = 0
         self._steps = 0
         self.parameters_changed()  # _storage_of: state index -> (subsystem, StoragePort)
-        self._coupling = np.ones(model.n_states, dtype=bool)  # states that feed back (observers do not)
-        for sub in model.subsystems:
-            if getattr(sub, "observer", False):
-                for name in sub.state_names:
-                    self._coupling[model.state_slice(sub, name)] = False
         # rated effort per declared storage entry (0 elsewhere); None without ratings
         self._rated_ref: Optional[NDArray[np.float64]] = rated_effort(model, self.ratings)
 
     # ------------------------------------------------------------- interface
-    def __call__(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64]) -> SolverStep:
-        return self.advance(f, t0, t1, y0)
-
     def advance(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64], *,
                 max_step: float = math.inf) -> SolverStep:
         """Advance with a local limit applied coherently to every system and inner step."""
@@ -306,6 +296,7 @@ class MultirateSolver:
             self.model.state_slice(sub, st.state).start: (sub, st)
             for sub in self.model.subsystems for st in getattr(sub, "storage", ())
         }
+        self._refresh_held_storage()
 
     def model_plan_changed(self) -> None:
         """Refresh grouped schedules when the model compiled a new evaluation plan."""
@@ -338,12 +329,24 @@ class MultirateSolver:
                 self.outer.inputs if self.outer is not None else ()
             )
         ]
-        if hasattr(self, "_coupling"):
-            self._coupling[:] = True
-            for subsystem in model.subsystems:
-                if getattr(subsystem, "observer", False):
-                    for state in subsystem.state_names:
-                        self._coupling[model.state_slice(subsystem, state)] = False
+        self._outer_position = {
+            int(index): position
+            for position, index in enumerate(np.flatnonzero(self._mask_outer))
+        }
+        self._coupling = np.ones(model.n_states, dtype=bool)
+        for subsystem in model.subsystems:
+            if getattr(subsystem, "observer", False):
+                for state in subsystem.state_names:
+                    self._coupling[model.state_slice(subsystem, state)] = False
+        self._refresh_held_storage()
+
+    def _refresh_held_storage(self) -> None:
+        """Cache storage entries assigned to the current windowed group."""
+        self._held_storage = tuple(
+            (index, subsystem, storage)
+            for index, (subsystem, storage) in self._storage_of.items()
+            if self._mask_outer[index]
+        )
 
     def _sample_outer_rate(self, t: float, y: NDArray[np.float64]) -> None:
         """Evaluate the windowed group's rates once per window to update the rate peaks."""
@@ -351,7 +354,6 @@ class MultirateSolver:
         if self._rate_sampled_at == self._t_anchor:
             return
         self._rate_sampled_at = self._t_anchor
-        self.n_outer += 1
         self.n_rhs += 1
         self._note_rate(self.model.rhs_group(t, y, self.outer))
 
@@ -425,14 +427,13 @@ class MultirateSolver:
     def held_storages(self) -> tuple[HeldStorage, ...]:
         """Declared storages held over a window (empty without a windowed group); see :class:`HeldStorage`."""
         out = []
-        for idx, (sub, st) in self._storage_of.items():
-            if not self._mask_outer[idx]:
-                continue
+        labels = self.model.state_labels()
+        for _idx, sub, st in self._held_storage:
             sl = self.model.state_slice(sub, st.state)
-            labels = self.model.state_labels()
             label = labels[sl.start][:-3] if sl.stop - sl.start == 2 else labels[sl.start]
-            pos = {int(i): k for k, i in enumerate(np.flatnonzero(self._mask_outer))}
-            out.append(HeldStorage(label=label, states=sl, columns=tuple(pos[j] for j in range(sl.start, sl.stop)),
+            out.append(HeldStorage(label=label, states=sl,
+                                   columns=tuple(self._outer_position[j]
+                                                 for j in range(sl.start, sl.stop)),
                                    rated=float(self._rated_ref[sl.start]) if self._rated_ref is not None else 0.0,
                                    kind=st.kind, scale=st.scale, value=st.value))
         return tuple(out)
@@ -514,7 +515,6 @@ class MultirateSolver:
 
     def _f_system(self, t: float, y: NDArray[np.float64], weight: float) -> NDArray[np.float64]:
         """System derivatives; ``weight`` (b_j H) accumulates the outer inputs' quadrature."""
-        self.n_system += 1
         self.n_rhs += 1
         k = self.model.rhs_group(t, y, self.system)
         self._note_rate(k)
@@ -525,9 +525,7 @@ class MultirateSolver:
                 value = getattr(dst_inp, dst_name)
                 self._acc[key] = self._acc.get(key, 0.0) + weight * value
             # energy delivered into each windowed storage at the extrapolated effort
-            for idx, (sub, st) in self._storage_of.items():
-                if not self._mask_outer[idx]:
-                    continue
+            for idx, sub, st in self._held_storage:
                 e_seen = getattr(sub.state, st.state)  # extrapolated effort
                 flow = sum(
                     sign * getattr(port, quantity)
@@ -541,7 +539,6 @@ class MultirateSolver:
         return k
 
     def _f_inner(self, t: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
-        self.n_inner += 1
         self.n_rhs += 1
         k = self.model.rhs_group(t, y, self.inner)
         self._note_rate(k)
@@ -761,7 +758,6 @@ class MultirateSolver:
         y_start[self._mask_outer] = self._anchor
 
         def f_outer(t: float, yy: NDArray[np.float64]) -> NDArray[np.float64]:
-            self.n_outer += 1
             self.n_rhs += 1
             k = self.model.rhs_group(t, yy, self.outer, own=True)
             self._note_rate(k)
@@ -777,9 +773,7 @@ class MultirateSolver:
         full_new[self._mask_outer] = new
         self._note_error(self._mask_outer, y_start, full_pred, full_new, duration, t1, window=True)
         residual = 0.0
-        for idx, (sub, st) in self._storage_of.items():
-            if not self._mask_outer[idx]:
-                continue
+        for idx, sub, st in self._held_storage:
             sl = self.model.state_slice(sub, st.state)
             is_c = sl.stop - sl.start == 2
             e_old = complex(y_start[sl.start], y_start[sl.start + 1]) if is_c else y_start[sl.start]
@@ -794,16 +788,14 @@ class MultirateSolver:
         self._energy_residual += residual
         self._windows += 1
         # ripple: deviation of the running flow integral from its linear trend over the window
-        ripple = np.zeros(int(np.count_nonzero(self._mask_outer)))
-        outer_index = {idx: pos for pos, idx in enumerate(np.flatnonzero(self._mask_outer))}
-        for idx, (sub, st) in self._storage_of.items():
-            if self._mask_outer[idx]:
-                track = self._flow_track.get(idx, [])
-                total = track[-1][1] if track else 0.0
-                stray = max((abs(f - (tau / duration) * total) for tau, f in track), default=0.0) / st.value
-                sl = self.model.state_slice(sub, st.state)
-                for j in range(sl.start, sl.stop):
-                    ripple[outer_index[j]] = stray
+        ripple = np.zeros(len(self._outer_position))
+        for idx, sub, st in self._held_storage:
+            track = self._flow_track.get(idx, [])
+            total = track[-1][1] if track else 0.0
+            stray = max((abs(f - (tau / duration) * total) for tau, f in track), default=0.0) / st.value
+            sl = self.model.state_slice(sub, st.state)
+            for j in range(sl.start, sl.stop):
+                ripple[self._outer_position[j]] = stray
         self.window_log.append((t1, np.abs(new - self._anchor), np.abs(predicted - new), ripple))
         self._open_window(t1, new.copy(), (new - self._anchor) / duration)
 

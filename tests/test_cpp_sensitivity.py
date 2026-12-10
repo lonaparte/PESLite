@@ -11,8 +11,7 @@ import peslite
 from peslite.assembly import cpp
 from peslite.solver import model as kernel
 from peslite.assembly.cpp import _ModelGenerator, _RuntimeParameters
-from peslite.components import register_component_type
-from peslite.components.network import Element
+from peslite.assembly.elements import Element
 from peslite.solver import Bag, Model
 from test_cpp_equations import _Feedback
 from test_cpp_parameters import _case, _compare_run, _compile, _table
@@ -27,14 +26,11 @@ class _Parameters:
     changes: tuple = ()
 
 
-@register_component_type
 class _FeedbackElement(Element):
     type = "test_sensitive_feedback"
 
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         gain: float = 0.0
-        type: str = "test_sensitive_feedback"
 
     def __init__(self, name, cfg, buses, p):
         self.name = name
@@ -186,7 +182,7 @@ def test_export_finds_feedback_parameters_without_a_name_list(gain, tmp_path):
                  if item["code"] == "conditional-network-structure"]
     assert {path for item in structure for path in item["parameters"]} == {
         "buses.output.r_d", "units.converter.dclink.source.r",
-        "units.converter.filter.r_f",
+        "units.converter.filter.r_f", "elements.load.r",
     }
     assert tuple(path.name for path in result.files) == ("peslite.cpp",)
 
@@ -242,8 +238,7 @@ def test_common_native_keeps_ordinary_set_and_rejects_only_detected_parameters(m
     binary = _compile(p, tmp_path / "model", variables=("common",))
     listing = subprocess.run([str(binary), "--list-params"], check=True, capture_output=True, text=True)
     assert {line.split("  value=", 1)[0] for line in listing.stdout.splitlines()} == expected
-    _compare_run(p, binary, {"elements.load.r": 8.0, "units.converter.filter.l_f": 1.4e-3,
-                             "units.converter.dclink.source.v": 52.0}, tmp_path / "allowed")
+    _compare_run(p, binary, {"units.converter.dclink.source.v": 52.0}, tmp_path / "allowed")
     for index, path in enumerate(sorted(sensitive)):
         directory = tmp_path / f"rejected-{index}"
         result = subprocess.run([str(binary), "--set", f"{path}=0.05", "--out", str(directory)],
@@ -256,7 +251,7 @@ def test_common_native_keeps_ordinary_set_and_rejects_only_detected_parameters(m
 def test_common_preserves_nonzero_sensitive_values(tmp_path):
     p = _feedback_case(gain=0.1)
     binary = _compile(p, tmp_path / "model", variables=("common",))
-    _compare_run(p, binary, {"elements.load.r": 8.0}, tmp_path / "run")
+    _compare_run(p, binary, {"units.converter.dclink.source.v": 52.0}, tmp_path / "run")
     keys, values = _table(tmp_path / "run/native/plant.csv")
     assert values[-1, keys.index("feedback.value")] == pytest.approx(1.0 / 0.9)
 

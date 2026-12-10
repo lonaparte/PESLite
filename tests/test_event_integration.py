@@ -1,7 +1,6 @@
 """Event-time integration semantics and optional solver hooks."""
 
 import math
-from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -67,12 +66,13 @@ def test_explicit_initial_command_keeps_source_and_controller_consistent(connect
     assert unit.breaker == connected
     assert unit.ctrl.startup.run == connected
     source = unit.dclink.source
-    assert source(0, source.u_ref) == pytest.approx(source.i_nom if connected else 0)
+    link = unit.dclink
+    assert link(0, link.u_ref) == pytest.approx(source.current if connected else 0)
 
 
 @pytest.mark.parametrize("name", ["gfl", "buck", "wpt"])
 def test_connection_commands_are_initialized_once_after_assembly(name, monkeypatch):
-    from peslite.components.converter import DCLink
+    from peslite.components.dclink import DCLink
 
     calls = []
     connect = DCLink.connect
@@ -100,9 +100,10 @@ def test_initial_source_command_uses_the_original_ramp_time(t0):
     sim._apply_initial(t0)
     source = sim.units["vsc"].dclink.source
     expected = smoothstep((t0 - since) / ramp) if t0 >= since else 0.0
-    assert source(t0, source.u_ref) == pytest.approx(source.i_nom * expected)
+    link = sim.units["vsc"].dclink
+    assert link(t0, link.u_ref) == pytest.approx(source.current * expected)
     if t0 >= since + ramp:
-        assert source.ramp is None
+        assert link.ramp is None
 
 
 def test_initial_network_disconnect_is_applied_after_loading_physical_state():
@@ -120,9 +121,7 @@ def test_initial_network_disconnect_is_applied_after_loading_physical_state():
 
 @register_event_type
 class _MarkAtIntegrationTime(Event):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
-        type: str = "test_integration_mark"
         t: float
         label: str = "mark"
 
@@ -190,13 +189,13 @@ def test_event_is_an_exact_stop_and_solver_hooks_bracket_the_model_change(tmp_pa
     sim = peslite.Simulation(p, solver=solver)
     solver.source = sim.system.sources["grid"]
     old_r = solver.source.branch.R
-    apply = sim.system.apply
+    apply_changes = sim.system.apply_changes
 
-    def recorded_apply(change):
-        solver.hooks.append(("apply", change.t))
-        apply(change)
+    def recorded_apply(changes, boundary):
+        solver.hooks.extend(("apply", change.t) for change in changes)
+        apply_changes(changes, boundary)
 
-    sim.system.apply = recorded_apply
+    sim.system.apply_changes = recorded_apply
     sim.run(out_dir=tmp_path)
 
     assert any(abs(end - event_t) < 1e-14 for end in solver.ends)
@@ -222,19 +221,55 @@ def test_registered_custom_event_runs_once_at_its_exact_time(monkeypatch, tmp_pa
     })
     sim = peslite.Simulation(p)
     runs = []
-    apply = sim.system.apply
+    apply_changes = sim.system.apply_changes
 
-    def record(change):
-        runs.append((change.event, change.t))
-        apply(change)
+    def record(changes, boundary):
+        runs.extend((change.event, change.t) for change in changes)
+        apply_changes(changes, boundary)
 
-    monkeypatch.setattr(sim.system, "apply", record)
+    monkeypatch.setattr(sim.system, "apply_changes", record)
     sim.run(out_dir=tmp_path)
     assert runs == [("mark", event_t)]
 
 
+def test_same_boundary_parameter_events_publish_one_circuit_rebuild(monkeypatch, tmp_path):
+    event_t = 0.000137
+    p = _gfl(
+        **{"simulation.t_end": 0.0003},
+        **_set("resistance", event_t, **{"sources.grid.r_pu": 0.08}),
+        **_set("inductance", event_t, **{"sources.grid.x_pu": 0.5}),
+    )
+    simulation = peslite.Simulation(p)
+    circuit, = simulation.system.circuits
+    builds, reconciled = 0, []
+    build = circuit.build
+    reconcile = simulation.system.reconcile_circuits
+
+    def counted_build():
+        nonlocal builds
+        builds += 1
+        build()
+
+    def counted_reconcile(t):
+        reconciled.append(t)
+        reconcile(t)
+
+    monkeypatch.setattr(circuit, "build", counted_build)
+    monkeypatch.setattr(simulation.system, "reconcile_circuits", counted_reconcile)
+    simulation.run(out_dir=tmp_path)
+
+    assert builds == 1
+    assert reconciled.count(event_t) == 1
+    assert simulation.system.sources["grid"].branch.R == pytest.approx(
+        2.0 * _gfl().sources["grid"].r
+    )
+    assert simulation.system.sources["grid"].branch.L == pytest.approx(
+        1.25 * _gfl().sources["grid"].l
+    )
+
+
 def test_event_variable_bindings_are_resolved_before_the_run(monkeypatch, tmp_path):
-    from peslite.assembly import params
+    from peslite.assembly import syntax
 
     p = _gfl(**{
         "simulation.t_end": 0.0003,
@@ -246,7 +281,7 @@ def test_event_variable_bindings_are_resolved_before_the_run(monkeypatch, tmp_pa
     def unexpected(*args):
         pytest.fail("the runtime must use compiled variable bindings")
 
-    monkeypatch.setattr(params, "_event_assignments", unexpected)
+    monkeypatch.setattr(syntax, "_event_assignments", unexpected)
     sim.run(out_dir=tmp_path)
 
 
@@ -371,12 +406,12 @@ def test_fixed_adaptive_multirate_and_user_solver_use_the_right_model_at_event(k
     )
     model, source = simulation.system.model, simulation.system.sources["grid"]
     old_resistance = source.branch.R
-    apply, seen = simulation.system.apply, []
+    apply_changes, seen = simulation.system.apply_changes, []
     changed = False
 
-    def recorded_apply(change):
+    def recorded_apply(changes, boundary):
         nonlocal changed
-        apply(change)
+        apply_changes(changes, boundary)
         changed = True
 
     def watch(rhs):
@@ -386,18 +421,18 @@ def test_fixed_adaptive_multirate_and_user_solver_use_the_right_model_at_event(k
                 assert t >= event_t - 1e-14
             else:
                 assert source.branch.R == old_resistance
-                assert source.emf.output.phi == 0.0
+                assert source.output.phi == 0.0
             seen.append((t, changed))
             return value
         return watched
 
-    simulation.system.apply = recorded_apply
+    simulation.system.apply_changes = recorded_apply
     model.rhs_list = watch(model.rhs_list)
     model.rhs_group = watch(model.rhs_group)
     simulation.run(out_dir=tmp_path)
 
     assert any(abs(t - event_t) < 1e-14 and not after for t, after in seen)
-    assert source.emf.output.phi == 0.1
+    assert source.output.phi == 0.1
     assert source.branch.R == pytest.approx(2 * old_resistance)
     if kind == "multirate":
         ends = np.array([entry[0] for entry in simulation.solver.window_log])

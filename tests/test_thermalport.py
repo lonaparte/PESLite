@@ -108,9 +108,11 @@ def test_shared_thermal_registration_is_configuration_driven():
     }
     assert element.port_bindings() == ()
     with pytest.raises(ValueError, match="heat sources"):
-        SharedThermalNetwork.Params(
-            capacities_J_K={"chip": 1}, links=[{"node": "chip", "other": None,
-                                                "resistance_K_W": 1}], sources={},
+        SharedThermalNetwork(
+            "thermal", SharedThermalNetwork.Params(
+                capacities_J_K={"chip": 1}, links=[{"node": "chip", "other": None,
+                                                    "resistance_K_W": 1}], sources={},
+            ), {}, None,
         )
 
 
@@ -258,7 +260,7 @@ def test_thermal_component_types_share_the_component_registry():
     import peslite
 
     # Standard and full addon types use the same component registry.
-    from peslite.components.network import ELEMENT_TYPES
+    from peslite.assembly.elements import ELEMENT_TYPES
     for name in ("shared_thermal_network", "thermalport"):
         assert name in ELEMENT_TYPES
     assert callable(peslite.Simulation)
@@ -266,7 +268,7 @@ def test_thermal_component_types_share_the_component_registry():
 
 def test_magnetic_and_thermal_ports_couple_without_owning_each_other(tmp_path):
     import peslite
-    from peslite.assembly.params import from_dict
+    from peslite.assembly.syntax import from_dict
 
     model_file = _thermalport_file(tmp_path / "thermal.json")
     case = {

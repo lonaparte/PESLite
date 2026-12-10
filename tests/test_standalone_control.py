@@ -2,13 +2,12 @@
 
 from dataclasses import dataclass, field
 
-import numpy as np
 import pytest
 
 import peslite
-from peslite.assembly.params import ConfigError, from_dict, runtime_changeable, to_dict
-from peslite.control import ControlInterface, ControlOutput, Startup
-from peslite.assembly.control import register_control_type
+from peslite.assembly.syntax import ConfigError, from_dict, runtime_changeable, to_dict
+from peslite.control import ControlOutput, Startup
+from peslite.assembly.control import ControlInterface, register_control_type
 
 
 @dataclass(frozen=True)
@@ -45,12 +44,16 @@ class _StandaloneController:
         self.startup.advance()
         self.duty = self.p.ctrl.references.duty * self.p.ctrl.options.gain
         return ControlOutput(
-            np.array([self.duty, 0.0, 0.0]), gates=self.startup.active,
+            commands={"d_a": self.duty, "d_b": 0.0, "d_c": 0.0},
+            gates=self.startup.active,
             startup_complete=self.startup.complete,
         )
 
     def command(self, run, ramp):
         self.startup.command(run, ramp)
+
+    def control_inputs(self, _values):
+        return {}
 
     def retune(self, cfg, paths, t):
         self.p = cfg
@@ -67,7 +70,7 @@ class _StandaloneController:
 
 register_control_type(
     "test_standalone", references=_References, options=_Options,
-    unit_types=frozenset(("vsc",)), default_bridge="three_phase_bridge",
+    default_bridge="three_phase_bridge",
     interface=ControlInterface(inputs={}, outputs={}),
     controller_factory=_StandaloneController, requires_loops=False,
     supported_models=frozenset(("switching", "pwm_averaging")), validator=_validate_control,

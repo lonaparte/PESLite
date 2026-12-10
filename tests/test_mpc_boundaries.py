@@ -5,7 +5,6 @@ import pytest
 
 import peslite
 from conftest import EXAMPLES
-from peslite.control import ConverterMeasurement
 from peslite.addons.control.mpc import MPCResult
 from peslite.addons.control.mpc import PredictiveCurrentControl
 from peslite.solver.model import ConfigError, StateRegistry
@@ -32,7 +31,7 @@ def test_predictive_current_control_is_an_ordinary_resolved_loop(mpc_params):
     assert controller.n_current == controller.n_input == 1
     assert controller.T == mpc_params.unit("converter").ctrl.period
     assert controller.delay == pytest.approx(controller.T)
-    assert host.control_inputs(2.0, 24.0, 48.0) == {
+    assert host.control_inputs({"current": 2.0, "voltage": 24.0, "vin": 48.0}) == {
         "meas.current": 2.0,
         "meas.voltage": 24.0,
         "meas.vin": 48.0,
@@ -89,7 +88,9 @@ def test_invalid_custom_action_uses_fallback_without_coercing_values(
     )
     host.command(True)
 
-    output = host(0.0, ConverterMeasurement(current=0.0, voltage=24.0, vin=48.0))
+    output = host(0.0, peslite.ADCSample(
+        t=0.0, values={"current": 0.0, "voltage": 24.0, "vin": 48.0},
+    ))
 
     assert output.duty == 0.25
     assert output.gates

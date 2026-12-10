@@ -8,7 +8,7 @@ import peslite
 import pytest
 
 from peslite.addons.components.injection import PortInjection
-from peslite.assembly.params import from_dict, read_tree
+from peslite.assembly.syntax import from_dict, read_tree
 from peslite.solver import ConfigError, netlist as nl
 
 
@@ -93,7 +93,10 @@ def test_sequence_injection_preserves_phase_and_rejects_bias():
     source = PortInjection("stimulus", cfg, {"pcc": SimpleNamespace(phases=3)}, None)
     assert source.model.injection_at(0.0) == pytest.approx(2j)
     with pytest.raises(ConfigError, match="zero bias"):
-        PortInjection.Params(**{**settings, "bias": 0.2})
+        PortInjection(
+            "stimulus", PortInjection.Params(**{**settings, "bias": 0.2}),
+            {"pcc": SimpleNamespace(phases=3)}, None,
+        )
 
 
 def test_explicit_voltage_inlet_handles_arbitrary_connection_nodes():
@@ -112,9 +115,11 @@ def test_explicit_voltage_inlet_handles_arbitrary_connection_nodes():
     {"tone_amplitudes": [2.0]}, {"kind": "load"},
     {"kind": "voltage", "inlet": "pcc"},
 ])
-def test_bad_physical_injections_fail_during_schema_validation(change):
+def test_bad_physical_injections_fail_during_construction(change, examples):
+    tree = read_tree(examples / "buck-open-loop-example.pes")
+    tree["elements"]["injection"] = {"type": "port_injection", "bus": "output", **change}
     with pytest.raises(ConfigError):
-        PortInjection.Params(bus="pcc", **change)
+        peslite.Simulation(from_dict(tree))
 
 
 def test_shunt_current_run_exports_negative_port_current_and_injected_current(examples, tmp_path):

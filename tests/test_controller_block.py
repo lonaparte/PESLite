@@ -8,9 +8,9 @@ import pytest
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.params import (DCVoltageLimitParams, FrequencyLimitParams, OvercurrentParams,
+from peslite.assembly.syntax import (DCVoltageLimitParams, FrequencyLimitParams, OvercurrentParams,
                                      ProtectionParams, VoltageLimitParams)
-from peslite.control import Measurement, Startup
+from peslite.control import Startup
 from peslite.control.blocks import smoothstep
 
 
@@ -60,14 +60,17 @@ def test_completed_startup_is_not_advanced_again():
 
 def test_controller_needs_only_samples_and_host_commands(gfl):
     cfg = gfl().unit("vsc")
-    controller = peslite.VSCController(cfg)
+    controller = peslite.make_controller(cfg)
     assert not hasattr(controller, "scenario")
     assert not hasattr(controller, "protection")
     voltage, w0 = cfg.base.v_phase_peak, cfg.base.w0
 
     def sample(k):
-        return Measurement(k * T, voltage * cmath.exp(1j * w0 * k * T), 0j,
-                           cfg.dclink.vdc_ref, np.zeros(3))
+        return peslite.ADCSample(t=k * T, values={
+            "u_g": voltage * cmath.exp(1j * w0 * k * T),
+            "i_c": 0j,
+            "u_dc": cfg.dclink.vdc_ref,
+        })
 
     controller.command(False)
     output = controller(0.0, sample(0))
@@ -85,20 +88,20 @@ def test_controller_needs_only_samples_and_host_commands(gfl):
 
 
 def test_pwm_start_clears_error_integrators_once(gfl):
-    controller = peslite.VSCController(gfl().unit("vsc"))
+    controller = peslite.make_controller(gfl().unit("vsc"))
     pll = controller.graph.nodes["SRFPLL"]
     dvc = controller.graph.nodes["DCVoltageControl"]
     cc = controller.graph.nodes["CurrentLoop"]
-    pll.integral, dvc.integral, cc.integral = 1.0, 2.0, 3.0 + 4.0j
+    pll.pi.integral, dvc.pi.integral, cc.pi.integral = 1.0, 2.0, 3.0 + 4.0j
 
     controller.command(False)
-    assert (pll.integral, dvc.integral, cc.integral) == (1.0, 2.0, 3.0 + 4.0j)
+    assert (pll.pi.integral, dvc.pi.integral, cc.pi.integral) == (1.0, 2.0, 3.0 + 4.0j)
     controller.command(True)
-    assert (pll.integral, dvc.integral, cc.integral) == (0.0, 0.0, 0.0j)
+    assert (pll.pi.integral, dvc.pi.integral, cc.pi.integral) == (0.0, 0.0, 0.0j)
 
-    pll.integral, dvc.integral, cc.integral = 5.0, 6.0, 7.0 + 8.0j
+    pll.pi.integral, dvc.pi.integral, cc.pi.integral = 5.0, 6.0, 7.0 + 8.0j
     controller.command(True)
-    assert (pll.integral, dvc.integral, cc.integral) == (5.0, 6.0, 7.0 + 8.0j)
+    assert (pll.pi.integral, dvc.pi.integral, cc.pi.integral) == (5.0, 6.0, 7.0 + 8.0j)
 
 
 def test_presynchronisation_does_not_seed_a_pwm_start_integrator():
@@ -107,11 +110,15 @@ def test_presynchronisation_does_not_seed_a_pwm_start_integrator():
         **{"simulation.solver.linearisations": 0, "simulation.progress.enable": 0},
     )
     cfg = params.unit("vsc")
-    controller = peslite.VSCController(cfg)
+    controller = peslite.make_controller(cfg)
     sync = controller.graph.nodes["PSC"]
-    sync.v_int = 4.0
-    controller.track(Measurement(0.0, cfg.base.v_phase_peak, 0j, cfg.dclink.vdc_ref, np.zeros(3)))
-    assert sync.v_int == 0.0
+    sync.voltage_pi.integral = 4.0
+    controller.track(peslite.ADCSample(t=0.0, values={
+        "u_g": cfg.base.v_phase_peak,
+        "i_c": 0j,
+        "u_dc": cfg.dclink.vdc_ref,
+    }))
+    assert sync.voltage_pi.integral == 0.0
 
 
 def test_pwm_stays_blocked_until_first_controller_word_is_loaded(gfl, tmp_path):
@@ -234,7 +241,9 @@ def test_controller_block_states_use_entity_first_names(gfl):
     assert not any(".pending." in name for name in names)
     # Every graph controller restores its start-up entries strictly, like its loop states.
     for model in ("pwm_averaging", "averaging"):
-        controller = peslite.VSCController(gfl(**{"units.vsc.bridge.model": model}).unit("vsc"))
+        controller = peslite.make_controller(
+            gfl(**{"units.vsc.bridge.model": model}).unit("vsc")
+        )
         with pytest.raises(KeyError, match="start-up sequence has no state"):
             controller.set_state({"startup.stpes": 1})
 

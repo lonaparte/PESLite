@@ -222,14 +222,15 @@ pre-step value, and `step_time` must be a recorded sample.
 | --- | --- |
 | `rise_time` | Interpolated first 10% to first 90% crossings. |
 | `overshoot` | Peak excursion beyond the target as a percentage of the signed step. |
-| `settling_time` | First sample after the final tolerance violation. |
+| `settling_time` | First sample after the final tolerance violation with the required observation in band. |
 | `steady_state_error` | Time-weighted tail mean minus the target. |
 | `ripple_peak_to_peak` | Maximum minus minimum over the final tail. |
 | `tracking_rmse`, `tracking_max_abs` | Tracking error after the step. |
 
 `settling_tolerance` defaults to 2% of the step; `absolute_tolerance` can impose a larger physical
-band. `tail_fraction` defaults to the final 10% of the post-step interval. Missing or invalid
-metrics are `None` with explicit flags rather than fabricated values.
+band. `settling_dwell` requires the response to remain observed in the band for a minimum duration
+and defaults to zero. `tail_fraction` defaults to the final 10% of the post-step interval. Missing
+or invalid metrics are `None` with explicit flags rather than fabricated values.
 
 ## Energy closure
 

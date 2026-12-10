@@ -2,9 +2,8 @@
 
 PESLite uses registries and small typed protocols for custom control loops, circuit elements and
 events. Installed modules under `peslite/addons/` and project-local modules under a `PESaddons/`
-directory beside a simulation file share the same package search paths and registries. Types kept
-elsewhere can still be imported and registered explicitly before loading a simulation file that
-names them.
+directory beside a simulation file share the same package search paths and registries. Import any
+types kept elsewhere before loading a simulation file that names them.
 
 The root `examples/` directory contains simulation files and a `templates/` directory for
 `peslite create`. Bundled addon implementations live under `peslite.addons`, while test fixtures
@@ -20,117 +19,70 @@ registration mechanism.
 
 ## Custom control loops
 
-Register a control-loop class with `register_loop_type`:
+Define a control method by subclassing `Loop` and registering the class:
 
 ```python
-from dataclasses import dataclass
-from typing import Optional
-
-from peslite.control import SyncLaw, register_loop_type
+from peslite import register_loop_type
+from peslite.control import Loop, PI, SignalType
 
 @register_loop_type
-class LaggedSync(SyncLaw):
-    @dataclass(frozen=True, kw_only=True)
+class VoltagePI(Loop):
     class Params:
-        period: Optional[float] = None
-        k_p_pu: float
-        tau: float
-        type: str = "lagged_sync"
+        kp: float = 1.0
+        ki: float = 10.0
 
-    type = "lagged_sync"
-    state_names = {"theta": "theta", "p_f_pu": "p_f"}
+    type = "voltage_pi"
+    inputs = {
+        "reference": SignalType("voltage"),
+        "voltage": SignalType("voltage"),
+    }
+    outputs = {"current": SignalType("current")}
 
     def __init__(self, cfg, unit, startup):
         super().__init__(cfg, unit, startup)
-        self.p_f = 0.0
+        self.pi = self.state_block(
+            "integral", PI(cfg.kp, cfg.ki, self.block_period)
+        )
 
-    def _sample(self, period, p_pu, q_pu, v_mag_pu, v_dc_pu,
-                p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.p_f += period / self.cfg.tau * (p_pu - self.p_f)
-        self.omega = self.w0 + self.cfg.k_p_pu * (p_ref_pu - self.p_f)
-        self.theta += period * self.omega
-        self.v_mag = v_ref_pu
-
-    def _flow(self, p_pu, q_pu, v_mag_pu, v_dc_pu,
-              p_ref_pu, q_ref_pu, v_ref_pu, i_dq):
-        self.omega = self.w0 + self.cfg.k_p_pu * (p_ref_pu - self.p_f)
-        self.v_mag = v_ref_pu
-        return self.omega, (p_pu - self.p_f) / self.cfg.tau
+    def equation(self, reference, voltage):
+        return (self.pi(reference, voltage),)
 ```
 
-The nested frozen `Params` dataclass defines the file schema and defaults. Loop `type` and `period`
-are structural; `set` events may write other fields except those declared with dataclass metadata
-`{"runtime": False}`. Use that metadata for additional fields that add or remove states, as the
-built-in loops do for `SRFPLL.normalisation` and the power-filter `enable`. A project module stored
-under `PESaddons/control/` is registered when its simulation file is loaded; the class name is then
-available directly under `units.<u>.ctrl.loops` exactly like a built-in loop:
+`Params` defines the configuration fields, `inputs` and `outputs` define the typed connections, and
+`equation()` returns the outputs in declaration order. Register stateful control blocks with
+`state_block()`; a stateless method needs only `equation()`. PESLite supplies the optional control
+period and selects the sampled or continuous block implementation for the assembled converter.
+
+Place the module under `PESaddons/control/` beside the simulation file. The registered class name
+is then available under `units.<u>.ctrl.loops`:
 
 ```yaml
 loops:
-  LaggedSync: {k_p_pu: 6.2832, tau: 0.02}
+  VoltagePI: {kp: 1.0, ki: 10.0}
 ```
 
 Repeated uses of one class follow the loop naming rules in
 [Bridge and PWM](Bridge-and-PWM.md#controller-and-loop-periods).
 
-A specialized loop may expose separate sampled and continuous-flow laws. When its dynamics can be
-built from the standard blocks, define one `equation()` instead: the graph supplies its inputs,
-collects the registered states and derivatives, and selects sampled or continuous block
-implementations during construction. Typed ports still validate all connections before running.
-
-The essential pattern is:
-
-```python
-from peslite.control import Filter, Integrator, PI
-
-def __init__(self, cfg, unit, startup):
-    super().__init__(cfg, unit, startup)
-    self.angle = self.state_block(
-        "theta", Integrator(self.block_period, initial=0.0)
-    )
-    self.regulator = self.state_block(
-        "integral_pu", PI(kp, ki, self.block_period)
-    )
-    self.feedback = self.state_block(
-        "feedback_pu",
-        Filter(num=(1.0,), den=(tau, 1.0), period=self.block_period),
-    )
-
-def equation(self, signal, omega, reference, feedforward):
-    measured = self.feedback(signal)
-    command = self.regulator(reference, measured, feedforward)
-    theta = self.angle(omega)
-    return command, theta
-```
-
-`Loop.block_period` is the configured loop period for sampled bridge models and `None` for ideal
-averaging. Construction therefore selects a sampled or continuous implementation once; the call
-itself has no mode branch. `Filter` follows the Transfer Fcn coefficient convention: numerator and
-denominator coefficients are in descending powers of `s`, and the transfer function must be
-proper. Its sampled implementation, and the sampled integral branch of `Integrator` and `PI`, use
-the trapezoidal (Tustin) method. The built-in `SRFPLL` uses the same block and state interfaces,
-including optional amplitude normalisation and bandwidth-based tuning.
-
 ## Custom circuit elements
 
-A custom electrical component is usually a frozen parameter dataclass registered by
-`register_component_type`. Its `network()` method declares the physical primitives used by every
-circuit model.
+A custom electrical component inherits `Element`, declares its file schema in a nested `Params`
+class and describes its physical primitives in `network()`.
 
 ```python
-from dataclasses import dataclass
+from dataclasses import field
 from typing import ClassVar
 
-from peslite.components import register_component_type
+from peslite.components import Element
 from peslite.solver import netlist as nl
 
-@register_component_type
-@dataclass(frozen=True, kw_only=True)
-class SeriesRL:
-    bus: str
-    r: float
-    l: float
-    type: str = "series_rl"
+class SeriesRL(Element):
+    class Params:
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        r: float = field(metadata={"quantity": "resistance"})
+        l: float = field(metadata={"quantity": "inductance"})
+
+    type = "series_rl"
     domain_transparent: ClassVar[bool] = True
 
     def network(self, n):
@@ -163,16 +115,15 @@ capacitor storage is inferred from the declared primitives; `n.losses()` and `n.
 the primitives used for energy accounting. Public names are namespaced by the configured component
 name, so instances do not share state or output paths.
 
-The same decorator accepts an `Element` adapter with a nested `Params` dataclass when a component
-needs a runtime boundary that cannot be expressed as a netlist. For example, `MagPort` connects a
-magnetic constitutive law without repeating winding validation, ports or signals.
+An `Element` with its own constructor and a nested `Params` declaration can provide a runtime
+boundary that cannot be expressed as a netlist. For example, `MagPort` connects a magnetic
+constitutive law without repeating winding validation, ports or signals.
 
 Configured element buses may also name an assembled Unit default or named port. An optional
 `series_connections()` mapping `{bus: inlet_bus}` cuts a node that joins exactly two ports and
 places the element between them. Repeated declarations form a series chain in declaration order.
-The built-in `Resistor(series=True)` is a stateless reference implementation.
 
-Structural changes remain assembly-time configuration. Mark a field with dataclass metadata
+Structural changes remain assembly-time configuration. Mark a field with field metadata
 `{"runtime": False}` to reject its `set` events; `{"structural": True}` also excludes a numerical
 field from native runtime parameters.
 
@@ -204,22 +155,19 @@ therefore the state layout, so it is fixed when the simulation is assembled. See
 
 ## Custom events
 
-Register an `Event` subclass with `register_event_type`. Its `Params` dataclass contains at least
-`type` and `t`. Its pure `variables(event, params)` function declares the existing variables to
+Register an `Event` subclass with `register_event_type`. Its `Params` declaration contains `t`;
+registration supplies `type`. Its pure `variables(event, params)` function declares the existing variables to
 write; custom events use the same validation and runtime update path as built-in events:
 
 ```python
-from dataclasses import dataclass
 from peslite.assembly import Event, register_event_type
 
 @register_event_type
 class LoadStep(Event):
-    @dataclass(frozen=True, kw_only=True)
     class Params:
         t: float
         target: str
         factor: float
-        type: str = "load_step"
 
     type = "load_step"
 
@@ -248,9 +196,10 @@ the optional hooks.
 
 ## Custom controllers and modulators
 
-`VSCController` builds a three-phase controller from a parameter tree, PWM method and output stage. A replacement
-controller satisfies the `Controller` protocol; a replacement modulator satisfies `Modulator` and
-returns a `SwitchingSequence`. The unit checks these protocols at assembly time.
+`make_controller()` resolves the registered profile, assembles its active loop graph and creates the
+selected runtime controller. A replacement controller satisfies the `Controller` protocol; a
+replacement modulator satisfies `Modulator` and returns a `SwitchingSequence`. The unit checks these
+protocols at assembly time.
 
 An optional controller `initialize()` hook applies queued initial parameter updates before the
 startup command and named-state restoration. The built-in graph controllers use their existing
@@ -261,7 +210,8 @@ startup status; it should not directly open breakers or mutate the system.
 
 ## Validation and state rules
 
-- Validate custom scalar relationships in `Params.__post_init__` by raising `ConfigError`.
+- Declare independent scalar constraints in parameter-field metadata; validate model relationships
+  when the custom model is constructed.
 - Declare stable public state names so restart and CSV output remain deterministic.
 - Preserve named state when rebuilding a retuned object.
 - Keep structural changes out of `set` events; expose only parameters that can be applied safely.

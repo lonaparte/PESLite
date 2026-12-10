@@ -1,32 +1,26 @@
-"""Shared converter measurements: named SI samples, window means and optional RMS statistics."""
+"""ADC sampling and measurement binding between electrical Units and control."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 
 from ..control.blocks import MovingWindow
-from ..solver.energy import Port, port_power, re_product
-from ..solver.model import Bag, Empty, OutputMethod, _real
+from ..solver.energy import Port, re_product
+from ..solver.model import Empty, OutputMethod, _real, record_type
 from ..solver.timing import TIME_EPS, PeriodicClock
 
-__all__ = ["ADCSample", "MeasurementPorts", "ADC"]
+__all__ = ["PortMeasurement", "ADCSample", "MeasurementPorts", "ADC"]
 
 
-class _PortMeasurementInput(Bag):
-    __slots__ = ("voltage", "current")
-
-
-class _PortMeasurementOutput(Bag):
-    __slots__ = ("voltage", "current", "power")
-
-
-class _PortMeasurement:
+class PortMeasurement:
     """Non-loading observation of an already assembled electrical port."""
 
+    Input = record_type("PortMeasurementInput", ("voltage", "current"))
+    Output = record_type("PortMeasurementOutput", ("voltage", "current", "power"))
     observer = True
     voltage_field = "voltage"
     outputs_need_inputs = True
@@ -35,30 +29,21 @@ class _PortMeasurement:
         "set_outputs", ("voltage", "current"), ("voltage", "current", "power"), rhs=False,
     ),)
 
-    def __init__(self, port: Port | None = None, *, phases: int | None = None) -> None:
-        if port is None and phases not in (1, 3):
-            raise ValueError("an unbound port measurement needs phases=1 or phases=3")
-        scale = port.scale if port is not None else 1.5 if phases == 3 else 1.0
-        zero = port.voltage if port is not None else 0j if phases == 3 else 0.0
+    def __init__(self, port: Port) -> None:
         self.port = port
-        self.phases = phases
         self.state = Empty()
-        self.input = _PortMeasurementInput(voltage=zero, current=zero)
-        self.output = _PortMeasurementOutput(voltage=zero, current=zero, power=0.0)
+        self.input = self.Input(voltage=port.voltage, current=port.current)
+        self.output = self.Output(
+            voltage=port.voltage, current=port.current, power=0.0,
+        )
         self.ports = (Port.signals(
-            "input.voltage", "input.current", scale, -1.0
+            "input.voltage", "input.current", port.scale, -1.0
         ),)
-
-    def observe(self, port: Port) -> None:
-        """Bind a representative physical port after network assembly."""
-        if port.scale != self.ports[0].scale:
-            raise ValueError("the observed port uses a different phase convention")
-        self.port = port
 
     def set_outputs(self, t: float) -> None:
         self.output.voltage = self.input.voltage
         self.output.current = self.input.current
-        self.output.power = port_power(self, self.ports[0])
+        self.output.power = self.ports[0].power(self)
 
     def rhs(self, t: float):
         return ()
@@ -123,7 +108,7 @@ class _RMSWindow:
 
 @dataclass(frozen=True, slots=True)
 class ADCSample:
-    """One generic converter sample before its unit-specific control adaptation.
+    """One generic sample at a converter's controller boundary.
 
     ``values`` is the published control value. ``samples`` contains the instantaneous
     conversions in chronological order; its final entry is the conversion at ``t``. An
@@ -159,6 +144,14 @@ class ADC:
     Optional RMS windows integrate squared signals on the same timeline and retain only their
     configured number of complete control/protection periods; they do not alter sample clocks.
     """
+
+    class Params:
+        average: list[str] = field(default_factory=list)
+        window: float | None = field(default=None, metadata={"runtime": False})
+        period: float | None = field(default=None, metadata={"runtime": False})
+        offset: float | None = field(default=None, metadata={"runtime": False})
+        sources: dict[str, str] = field(default_factory=dict)
+        rms: dict[str, float] = field(default_factory=dict)
 
     def __init__(self, ports: MeasurementPorts, period: float, sample_period: float,
                  length: Optional[float] = None,
@@ -252,12 +245,11 @@ class ADC:
         run only at an interrupt.  For a new run, ``held`` makes a window which began before
         ``t`` count the value at ``t`` over that preceding part.
         """
-        if self.clocked:
+        if self.clocked or self.independent:
             self._clock_index = int(self.sampling_clock.start_index(t, not held))
+        if self.clocked:
             next_ = self.control_clock.at(self._clock_index)
             last = next_ - self.period
-        elif self.independent:
-            self._clock_index = int(self.sampling_clock.start_index(t, not held))
         if last is None or next_ is None:
             raise ValueError("an externally clocked ADC needs its preceding and next interrupt")
         self.n_samp = (1 if self.independent else
@@ -353,11 +345,8 @@ class ADC:
         meas = self.measure(t, self.values if held else None, include_sample=not held)
         self.sample_rms()
         if self.length is not None:
+            self.accumulated = dict(self._zero)
             self.window_open = self._full
-            if self.window_open:
-                self.open()
-            else:
-                self.accumulated = dict(self._zero)
         if self.peeks:
             meas = ADCSample(meas.t, meas.values, tuple(self.peeks) + meas.samples)
         self.peeks, self.n_samp = [], 1

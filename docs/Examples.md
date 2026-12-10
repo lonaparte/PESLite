@@ -39,7 +39,7 @@ peslite case.pes
 | `wpt-example` | A composite series-series compensated WPT unit whose independently clocked full-bridge primary and secondary are assembled from its single nested unit tree. |
 | `wpt-ss-example` | SS WPT with local primary-side power feedback controlling modulation amplitude, including a 1200 to 1800 W reference step. |
 | `wpt-lcc-example` | LCC-LCC WPT with local secondary-side power feedback controlling phase, including a -500 to -800 W reference step. |
-| `wpt-load-example` | Independent series load with explicitly routed load-power feedback, a 5 to 8 ohm load step and per-side RMS overcurrent protection. |
+| `wpt-load-example` | Rectified DC load with explicitly routed load-power feedback, a 5 to 8 ohm load step and primary-side RMS overcurrent protection. |
 | `wpt-phase-shift-example` | Phase-shift WPT with power-controlled pulse width and a diode full-bridge secondary. |
 | `wpt-scc-example` | Square-wave WPT with primary power feedback commanding an SCC conduction angle. |
 
@@ -110,21 +110,18 @@ voltage/current.
 
 ## Independent loads and measurement selection
 
-`wpt-load-example` uses the existing `Resistor`, power loop and `set` event. `series: true`
-inserts the resistor after the selected bus's voltage driver, before all of that bus's followers.
-Omit it for a shunt resistor. No artificial capacitor/inductor is inserted, and load dissipation
-is recorded separately from winding losses. Multiple series elements on the same bus form a chain
-in declaration order, from the original voltage driver to the followers.
+`wpt-load-example` connects a resistor across the capacitor behind the secondary diode full bridge,
+feeds `load.power` to `PowerControl`, and changes the resistance from 5 to 8 ohms with a `set` event.
 
 An element's `bus` may name a configured bus, a Unit's default port (`charger` or
 `charger.secondary`), or a named port (`charger.secondary.dc` or `charger.secondary.power`).
 Nested Units resolve through the same declared default-port contract.
-Element per-unit inputs retain the network/system base; selecting a Unit port does not silently
-change their base. The example specifies load resistance directly in ohms.
+Element per-unit inputs use the system base. This example specifies the load resistance directly
+in ohms.
 
 ```yaml
 elements:
-  load: {type: resistor, bus: charger.secondary.power, r: 5.0, series: true}
+  load: {type: resistor, bus: charger.secondary.dc, r: 5.0}
 # In the controller-owning Unit:
 meas:
   sources: {power: load.power}

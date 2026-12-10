@@ -1,23 +1,18 @@
 /** The shared frontend knows about messages, never HTTP or VS Code file APIs. */
 export type Operation =
-  | 'tree' | 'file.read' | 'file.write' | 'file.create' | 'file.rename' | 'file.delete'
-  | 'preview' | 'parameter.patch' | 'component.add' | 'component.remove'
-  | 'connection.rewire' | 'csv.read' | 'summary.read'
+  | 'tree' | 'file.read' | 'preview' | 'csv.read' | 'summary.read' | 'json.read'
   | 'debug.inspect'
   | 'preview.layout.load' | 'preview.layout.save' | 'preview.layout.clear'
-  | 'run.start' | 'run.stop' | 'run.status'
-  | 'workspace.active' | 'editor.reveal' | 'editor.applyPatch';
+  | 'run.command' | 'run.start' | 'run.stop' | 'run.status'
+  | 'workspace.active' | 'editor.reveal';
 
 export type JsonObject = Record<string, unknown>;
-export type ChangeEvent = { type: 'file.changed'; path: string; text: string; dirty?: boolean };
+export type ChangeEvent = { type: 'file.changed'; path: string; text: string };
 export type TreeEntry = { path: string; name: string; directory: boolean };
-export type TextFile = { path: string; text: string; version: string; dirty?: boolean };
-export type SourceEdit = { start: number; end: number; replacement: string; line: number; column: number };
-export type Field = { path: string; text: string; start: number; end: number; line: number; column: number };
+export type TextFile = { path: string; text: string };
 export type PreviewResponse = {
   format: 'native' | 'legacy';
   model: import('../../preview/types.js').PESModel | null;
-  fields: Field[];
   diagnostics: import('../../preview/types.js').Diagnostic[];
   source?: string;
 };
@@ -28,12 +23,22 @@ export type CsvResponse = {
 export type RunStatus = { running: boolean; exitCode: number | null; path: string; log: string };
 export type DebugOperation = {
   kind: 'connect' | 'disconnect' | 'set'; source: string; target: string;
-  path: string; value: unknown;
+  path: string; value: unknown; scope?: string;
 };
 export type DebugPreview = {
   modelPath: string; modelText: string; preview: PreviewResponse;
   operations: DebugOperation[]; sources: string[]; probes: Record<string, string>;
   analyses: string[]; checks: string[]; watch: string[];
+};
+export type DebugFinding = {
+  id: string; severity: string; subject: string; message: string;
+  first_t?: number | null; since_t?: number | null;
+};
+export type DebugReport = {
+  schema: 'peslite.debug/v1'; status: string;
+  model: { path: string; sha256: string };
+  findings: DebugFinding[];
+  assessment: { verdict?: string; primary?: string | null } | null;
 };
 
 interface VSCodeAPI { postMessage(message: unknown): void }

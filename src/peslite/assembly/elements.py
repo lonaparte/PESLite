@@ -1,64 +1,657 @@
-"""The electrical network of a netlist circuit model: one Circuit subsystem and a view per component.
-
-Under ``simulation.solver.circuit_model`` ``statewise`` (dense per-mode state space) or ``nodal``
-(sparse factorized derivative MNA), :func:`lower` rewrites the connection graph the System
-assembled. Components declaring ``network(nb)`` become primitives of one
-:class:`~peslite.solver.netlist.Netlist` between bus nodes; ``network(nb)`` returns
-``NotImplemented`` when a component's present configuration has no netlist form. Every other
-subsystem attached to such a bus is adapted through the signal paths declared by its physical
-port: an output current becomes a current source, or an output voltage becomes a voltage source,
-while the conjugate input reads the netlist solution.
-
-The stateless :class:`Circuit` solves the netlist once per model evaluation. Each component is
-replaced in the Model by a :class:`NetworkView` with the same name and the same ``state``, ``input``
-and ``output`` records. The view's outputs come from the component's
-own output equations and its derivatives from the netlist. Connections between components are
-dropped; connections from other producers into component inputs are retargeted to Circuit inputs,
-copied into the components' ``input`` before solving. Zero-order-hold inputs keep writing into the
-components' ``input``; the Circuit also receives each such label, so a held change refreshes it.
-
-Mode changes (breakers, gates, transformer ratios, diodes, set events) are boundaries of the
-commutation protocol of :class:`~peslite.solver.commutation.Commutation`: the Circuit's margin is
-negative while the states are inconsistent with the present mode, and ``commutate`` projects them
-(charge and flux conservation) and records the impulsive loss and supply for the energy audit. A component
-may keep a commutation of its own beside it (a gate clock) and mirror the netlist's diode conduction into
-its discrete states (:meth:`NetlistBuilder.commutation`); its states may be stored in other coordinates than
-the netlist's (``NetlistBuilder.state(..., transform=T)``).
-
-Under ``nodal`` the sparse solve eliminates the netlist's automatic switch-cluster groups onto the buses
-between them (:meth:`~peslite.solver.netlist.Netlist.grouping`); :meth:`Circuit.grouping_report`
-describes the groups by subsystem.
-"""
+"""Common element interfaces, type registration, netlist translation and circuit lowering."""
 
 from __future__ import annotations
 
 import copy
+import inspect
 import itertools
 import math
 import re
 import warnings
 from contextvars import ContextVar
-from types import MethodType
-from typing import Any, Callable, Mapping, Optional, Sequence
+from dataclasses import dataclass, fields, is_dataclass
+from types import MethodType, SimpleNamespace, UnionType
+from typing import (Any, Callable, Mapping, Optional, Sequence, Union, get_args,
+                    get_origin, get_type_hints)
 
 import numpy as np
 
-from ..components.network import Port
-from ..solver.energy import Energetic, spec_of
-from ..solver.model import (
-    Bag, ConfigError, Empty, OutputMethod, SolverCheck, SolverRegion, SpectralBound,
-    _InlineProgram, _compile_straight_line, _public_fields,
-)
-from ..solver.netlist import (QUANTITIES, CurrentSource, Diode, Element, Mode,
-                              Netlist, Node, Topology, VoltageSource, _DENSE_GROUP, _Degenerate,
-                              _Evaluation, _linear_expression, _numeric_values, _roles, _UnionFind)
+from ..solver.energy import Energetic, Port, StoragePort, spec_of
+from ..solver.model import (ConfigError, Empty, _complex, _parameter_type, _real,
+                            OutputMethod, SolverCheck, SolverRegion, SpectralBound,
+                            _InlineProgram, _compile_straight_line, _public_fields,
+                            _record_fields, record_type)
+from ..solver.netlist import (QUANTITIES, Capacitor, CurrentSource, Diode,
+                              Element as NetlistElement, Inductor, Mode, Netlist, Node,
+                              Topology, VoltageSource, _DENSE_GROUP, _Degenerate,
+                              _Evaluation, _linear_expression, _numeric_values,
+                              _roles, _tuple_source, _UnionFind)
 
-__all__ = ["NetlistBuilder", "NetworkPlan", "Circuit", "NetworkView", "circuit_structure",
-           "circuit_mode_key", "circuit_linear_blocks",
-           "circuit_solver_check",
-           "lower", "bind_device", "compile_network"]
+__all__ = [
+    "Port", "ElectricalEndpoint", "Element",
+    "element_buses", "resolve_endpoints", "GROUND",
+    "ComponentModel", "ComponentDefinition", "ELEMENT_TYPES",
+    "register_component", "retune_element",
+    "TOPOLOGY_TYPES", "register_topology", "topology_type",
+    "MODULATOR_TYPES", "register_modulator_type",
+    "UnitTypeSpec", "UNIT_TYPES", "register_unit_type", "unit_type",
+    "NetlistBuilder", "NetworkPlan", "Circuit", "NetworkView",
+    "circuit_structure", "circuit_mode_key", "circuit_linear_blocks",
+    "circuit_solver_check", "lower", "bind_device", "compile_network",
+]
+
+GROUND = "ground"
 
 
+@dataclass(frozen=True, kw_only=True)
+class UnitTypeSpec:
+    """All assembly behavior selected by one ``units.<name>.type`` value."""
+
+    name: str
+    params: type | None = None
+    default_bridge: str | Callable[[Any], str] | None = None
+    children: tuple[str, ...] = ()
+    default_port: str | None = None
+    ports: tuple[str, ...] = ()
+    phases: int
+    bridge_types: frozenset[str] = frozenset()
+    measurement_channels: frozenset[str] = frozenset()
+    current_channel: str | None = None
+    validator: Callable[..., None]
+    assembler: Callable[..., Any]
+
+    @property
+    def composite(self) -> bool:
+        return bool(self.children)
+
+    def bridge_for(self, control: Any) -> str:
+        return self.default_bridge(control) if callable(self.default_bridge) else self.default_bridge
+
+
+UNIT_TYPES: dict[str, UnitTypeSpec] = {}
+
+
+def _lookup(registry: Mapping[str, Any], name: str, where: str, label: str) -> Any:
+    try:
+        return registry[name]
+    except KeyError:
+        raise ConfigError(f"{where}: unknown {label} {name!r}; known: {sorted(registry)}") from None
+
+
+def register_unit_type(name: str, **values: Any) -> UnitTypeSpec:
+    """Register one complete unit assembly profile."""
+    if name in UNIT_TYPES:
+        raise ValueError(f"unit type {name!r} is already registered")
+    if values.get("params") is not None:
+        values["params"] = _parameter_type(values["params"])
+    try:
+        spec = UnitTypeSpec(name=name, **values)
+    except TypeError as exc:
+        raise TypeError(f"invalid unit type {name!r}: {exc}") from None
+    UNIT_TYPES[name] = spec
+    return spec
+
+
+def unit_type(name: str, where: str = "unit.type") -> UnitTypeSpec:
+    return _lookup(UNIT_TYPES, name, where, "unit type")
+
+
+@dataclass(frozen=True)
+class ElectricalEndpoint:
+    """One resolved electrical connection target used only during assembly."""
+
+    name: str
+    target: Any | None
+    phases: int
+
+    @property
+    def grounded(self) -> bool:
+        return self.target is None
+
+def resolve_endpoints(
+    connections: Mapping[str, str], endpoints: Mapping[str, Any], where: str, *,
+    same_phases: bool = False,
+) -> dict[str, ElectricalEndpoint]:
+    """Resolve bus and Unit-port names, treating ``ground`` as the shared zero reference.
+
+    Ground has no phase representation of its own. Its representation is inferred from the
+    component's non-ground terminals, so a component connected only to ground is invalid and a
+    ground terminal beside mixed scalar and space-vector terminals is ambiguous.
+    """
+    targets: dict[str, Any | None] = {}
+    for field_name, endpoint_name in connections.items():
+        if endpoint_name == GROUND:
+            targets[field_name] = None
+            continue
+        try:
+            targets[field_name] = endpoints[endpoint_name]
+        except KeyError:
+            raise ConfigError(
+                f"{where}.{field_name}: unknown electrical endpoint {endpoint_name!r}; "
+                f"known: {sorted(endpoints)}"
+            ) from None
+    phases = {int(target.phases) for target in targets.values() if target is not None}
+    if not phases:
+        raise ConfigError(f"{where}: an electrical component cannot connect only to ground")
+    if same_phases and len(phases) != 1:
+        raise ConfigError(f"{where}: all electrical endpoints must have the same phase count")
+    if any(target is None for target in targets.values()) and len(phases) != 1:
+        raise ConfigError(
+            f"{where}: ground phase representation is ambiguous beside mixed-phase endpoints"
+        )
+    ground_phases = next(iter(phases)) if len(phases) == 1 else 0
+    return {
+        field_name: ElectricalEndpoint(
+            connections[field_name], target,
+            ground_phases if target is None else int(target.phases),
+        )
+        for field_name, target in targets.items()
+    }
+
+
+class Element:
+    """Common assembly and runtime boundary for a PESLite element.
+
+    An element may directly define a physical ``network(builder)`` or expose one or more runtime
+    subsystems through ``subsystems()``. The solver continues to recognize physical models by the
+    structural ``Subsystem`` protocol rather than by this base class.
+    """
+
+    signal_fields: Mapping[str, str] = {}
+    equation_fields: Mapping[str, str] = {}
+    infer_netlist_storage = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Normalize local parameters and register concrete element declarations."""
+        super().__init_subclass__(**kwargs)
+        if "Params" in cls.__dict__:
+            name = cls.__dict__.get("type")
+            cls.Params = _parameter_type(cls.__dict__["Params"], type_name=name)
+        if "type" in cls.__dict__ and "Params" in cls.__dict__:
+            _register_element_class(cls)
+
+    @classmethod
+    def parameter_targets(cls) -> dict[str, Any]:
+        """Return runtime-bound fields from this element's sole parameter declaration."""
+        params = getattr(cls, "Params", None)
+        if params is None:
+            return {}
+        return {
+            item.name: item for item in fields(_parameter_type(params))
+            if item.metadata.get("bind") is not None
+        }
+
+    def set_parameters(self, **values: Any) -> bool:
+        """Update declared netlist coefficients without changing its primitive structure."""
+        parameters = self.parameter_targets()
+        unknown = set(values) - set(parameters)
+        if unknown:
+            raise ValueError(f"unknown component parameters: {sorted(unknown)}")
+        attributes = {name: parameters[name].metadata["bind"] for name in values}
+        old = {name: getattr(self, attribute) for name, attribute in attributes.items()}
+        if any((old[name] is None) != (values[name] is None)
+               for name in values if parameters[name].metadata.get("presence_structural")):
+            raise ValueError("netlist elements cannot be added or removed after assembly")
+        for name, attribute in attributes.items():
+            setattr(self, attribute, values[name])
+        return old != values
+
+    def equation_state_bindings(self) -> dict[str, tuple[Any, str]]:
+        return {
+            name: (self, attribute)
+            for name, attribute in self.equation_fields.items()
+        }
+
+    def set_outputs(self, t: float) -> None:
+        device_outputs(self, t)
+
+    def rhs(self, t: float):
+        return device_rhs(self, t)
+
+    def prepare_model(self) -> None:
+        """Compile this element when it is used directly as a solver subsystem."""
+        rhs = getattr(getattr(self, "rhs", None), "__func__", None)
+        if (callable(getattr(type(self), "network", None))
+                and getattr(rhs, "_peslite_device_adapter", False)
+                and not hasattr(self, "_device_circuit")):
+            prepare_device(self)
+
+    def dissipated_power(self) -> float:
+        if getattr(self, "_network_has_losses", None) is False:
+            return 0.0
+        return device_dissipated_power(self)
+
+    def supplied_power(self) -> float:
+        if getattr(self, "_network_has_supplies", None) is False:
+            return 0.0
+        return device_supplied_power(self)
+
+    def _bind_netlist_devices(self, netlist, devices) -> None:
+        """Retain the netlist device handles installed by the common builder."""
+        self._netlist_devices = netlist, tuple(devices)
+
+    def _device_commutation_margin(self) -> float:
+        return device_commutation_margin(self)
+
+    def _device_commutate(self, t: float) -> None:
+        device_commutate(self, t)
+
+    @classmethod
+    def from_config(cls, name: str, cfg: Any, buses: dict, params: Any, *,
+                    section: str = "elements", breakable: bool | None = None) -> "Element":
+        """Build an element from its resolved configuration and assembly context."""
+        return _construct_element(
+            cls, name, cfg, buses, params, section=section, breakable=breakable
+        )
+
+    def subsystems(self) -> dict[str, Any]:
+        """Expose the ordinary one-model element under its configured name."""
+        return {self.name: self.model}
+
+    def connections(self) -> dict:
+        """Return signal connections declared while this element was constructed."""
+        return getattr(self, "assembled_connections", {})
+
+    def port_bindings(self) -> tuple[tuple[str, Port], ...]:
+        return getattr(self, "assembled_port_bindings", ())
+
+    def series_connections(self) -> dict[str, str]:
+        return getattr(self, "assembled_series_connections", {})
+
+    def output_bindings(self) -> dict[str, tuple[Any, str]]:
+        """Expose the primary model's direct outputs under this element's public name."""
+        model = getattr(self, "model", None)
+        output = getattr(model, "output", None)
+        return ({f"{self.name}.{field}": (model, field) for field in _record_fields(output)}
+                if output is not None else {})
+
+    def signals(self) -> dict[str, complex | float]:
+        output = getattr(getattr(self, "model", self), "output", None)
+        return ({f"{self.name}.{name}": getattr(output, field)
+                 for name, field in self.signal_fields.items()}
+                if output is not None else {})
+
+
+Element.rhs._peslite_device_adapter = True
+Element.set_outputs._peslite_device_adapter = True
+
+
+def _phase_convention(phases: int, initial: complex | float = 0.0):
+    """Power scale, zero and ``initial`` of peak complex space vectors (3) or real scalars (1)."""
+    if phases not in (1, 3):
+        raise ValueError(f"phases must be 1 or 3, got {phases!r}")
+    if phases == 3:
+        return 1.5, 0j, _complex(initial)
+    return 1.0, 0.0, _real(initial.real if isinstance(initial, complex) else initial)
+
+
+def element_buses(cfg: Any) -> dict[str, str]:
+    """Return electrical connections declared by one parameter schema."""
+    buses = {f.name: value for f in fields(cfg)
+             if f.init and f.metadata.get("connection")
+             if (value := getattr(cfg, f.name)) is not None and value != ""}
+    additional = getattr(cfg, "connection_buses", None)
+    if additional is not None:
+        buses.update(additional())
+    return buses
+
+
+class _ConfiguredComponent(Element):
+    """Runtime element generated directly from one declarative configuration object."""
+
+    outputs_need_inputs = False
+    infer_netlist_storage = True
+
+    def __init__(self, definition: type, name: str, cfg: Any,
+                 buses: dict, _params: Any) -> None:
+        self.definition = definition
+        self.name, self.cfg, self.model = name, cfg, self
+        self.state = SimpleNamespace()
+        self.input = Empty()
+        self.output = SimpleNamespace()
+        self.state_names: tuple[str, ...] = ()
+        self.state_dimensions: dict[str, int] = {}
+        self.storage: tuple[StoragePort, ...] = ()
+        self.has_source = False
+        self.port_by_field: dict[str, Port] = {}
+        self.endpoint_by_field = resolve_endpoints(
+            element_buses(cfg), buses, f"elements.{name}"
+        )
+        ground = None
+        for field_name, endpoint in self.endpoint_by_field.items():
+            phases = endpoint.phases
+            scale, zero, _initial = _phase_convention(phases)
+            port_name = "power" if field_name == "bus" else field_name[3:]
+            if endpoint.grounded:
+                if ground is None:
+                    ground = Port(
+                        self, GROUND, voltage=zero, current=zero, scale=scale, grounded=True,
+                    )
+                port = ground
+            else:
+                port = Port(
+                    self, port_name, voltage=zero, current=zero, scale=scale,
+                    standalone="voltage",
+                )
+            self.port_by_field[field_name] = port
+            setattr(self, f"port_{field_name}", port)
+        if not self.port_by_field:
+            raise TypeError(f"{type(cfg).__name__} needs a bus or busN parameter")
+        self.ports = tuple(dict.fromkeys(self.port_by_field.values()))
+        self.assembled_port_bindings = tuple(
+            (endpoint.name, self.port_by_field[field])
+            for field, endpoint in self.endpoint_by_field.items()
+            if not endpoint.grounded
+        )
+
+    def network(self, builder):
+        network = builder.component(self)
+        return self.definition.network(self.cfg, network)
+
+    def signals(self) -> dict[str, complex | float]:
+        outputs = {
+            f"{self.name}.{field}": getattr(self.output, field)
+            for field in _record_fields(self.output)
+        }
+        one = len(self.port_by_field) == 1
+        for field, port in self.port_by_field.items():
+            prefix = self.name if one else f"{self.name}.{field}"
+            outputs[f"{prefix}.voltage"] = port.voltage
+            outputs[f"{prefix}.current"] = port.current
+        return outputs
+
+    def retune(self, cfg: Any) -> bool:
+        changed = self.cfg != cfg
+        self.cfg = cfg
+        return changed
+
+
+# ------------------------------------------------------------------ registered element types
+
+@dataclass(frozen=True)
+class ComponentModel:
+    """One construction and update implementation selected at assembly boundaries."""
+
+    constructor: Callable[[str, Any, dict, Any], Any]
+    retuner: Callable[[Any, Any], bool] | None = None
+
+
+@dataclass(frozen=True)
+class ComponentDefinition:
+    """One parameter type with either one bound model or selectable model variants."""
+
+    type: str
+    params: type
+    default: ComponentModel | None
+    models: Mapping[str, ComponentModel]
+    selector: str | None = None
+
+    def model(self, cfg: Any) -> ComponentModel:
+        if self.default is not None:
+            return self.default
+        name = getattr(cfg, self.selector)
+        try:
+            return self.models[name]
+        except KeyError:
+            raise ConfigError(
+                f"{self.type}.{self.selector}: unknown model {name!r}; "
+                f"known: {sorted(self.models)}"
+            ) from None
+
+    def __call__(self, name: str, cfg: Any, buses: dict, params: Any) -> Any:
+        return self.model(cfg).constructor(name, cfg, buses, params)
+
+    def retune(self, element: Any, cfg: Any) -> bool:
+        model = self.model(cfg)
+        if model.retuner is not None:
+            return model.retuner(element, cfg)
+        retune = getattr(element, "retune", None)
+        if callable(retune):
+            return retune(cfg)
+        raise ConfigError(f"component type {self.type!r} does not support parameter updates")
+
+    def supports_retune(self, element: Any) -> bool:
+        return (self.model(element.cfg).retuner is not None
+                or callable(getattr(element, "retune", None)))
+
+
+ELEMENT_TYPES: dict[str, ComponentDefinition] = {}
+TOPOLOGY_TYPES: dict[str, type] = {}
+MODULATOR_TYPES: dict[str, type] = {}
+
+
+def _register(registry: dict[str, Any], name: str, value: Any, label: str) -> Any:
+    if not isinstance(name, str) or not name:
+        raise TypeError(f"a {label} type needs a name")
+    if name in registry:
+        raise ValueError(f"{label} type {name!r} is already registered")
+    registry[name] = value
+    return value
+
+
+def _component_model(name: str, model: Any,
+                     retuner: Callable[[Any, Any], bool] | None = None) -> ComponentModel:
+    """Normalize one public component implementation at the registration boundary."""
+    if isinstance(model, ComponentModel):
+        return model
+    if isinstance(model, type):
+        if retuner is None and (model.parameter_targets()
+                                or model.set_parameters is not Element.set_parameters):
+            retuner = retune_element
+        model = getattr(model, "from_config", None)
+        if not callable(model):
+            raise TypeError(f"component type {name!r}: model class needs from_config()")
+    return ComponentModel(model, retuner)
+
+
+def _register_component(name: str, params: type,
+                        implementation: ComponentModel | Mapping[str, ComponentModel],
+                        selector: str | None = None) -> None:
+    if not isinstance(name, str) or not name:
+        raise TypeError("a component type needs a name")
+    if not is_dataclass(params) or "type" not in params.__dataclass_fields__:
+        raise TypeError(f"component type {name!r}: parameters need a dataclass type field")
+    if params.__dataclass_fields__["type"].default != name:
+        raise TypeError(f"component type {name!r}: type must default to {name!r}")
+    if isinstance(implementation, ComponentModel):
+        if selector is not None:
+            raise TypeError(f"component type {name!r}: a single model has no selector")
+        default, models = implementation, {}
+    else:
+        if not implementation:
+            raise TypeError(f"component type {name!r}: models cannot be empty")
+        models = dict(implementation)
+        for model_name in models:
+            if not isinstance(model_name, str) or not model_name:
+                raise TypeError(f"component type {name!r}: model names must be nonempty strings")
+        if selector not in params.__dataclass_fields__:
+            raise TypeError(f"component type {name!r}: unknown model selector {selector!r}")
+        selected = params.__dataclass_fields__[selector].default
+        if selected not in models:
+            raise TypeError(
+                f"component type {name!r}: default model {selected!r} is not registered"
+            )
+        default = None
+    _register(
+        ELEMENT_TYPES, name,
+        ComponentDefinition(name, params, default, models, selector),
+        "component",
+    )
+
+
+def register_component(params: type,
+                       constructor: Callable | Mapping[str, type | ComponentModel],
+                       retuner: Callable | None = None, *, selector: str | None = None) -> None:
+    """Register one fixed model or a set of assembly-time selectable models."""
+    params = _parameter_type(params)
+    type_field = params.__dataclass_fields__.get("type")
+    name = None if type_field is None else type_field.default
+    if isinstance(constructor, Mapping):
+        implementation = {
+            model_name: _component_model(name, model)
+            for model_name, model in constructor.items()
+        }
+    else:
+        implementation = _component_model(name, constructor, retuner)
+    _register_component(name, params, implementation, selector)
+
+
+def _register_element_class(cls: type) -> None:
+    """Register one concrete Element from its class-owned parameter declaration."""
+    name = cls.__dict__["type"]
+    params = _parameter_type(cls.__dict__["Params"], type_name=name)
+    cls.Params = params
+    if cls.__dict__.get("__init__") is None and "network" in cls.__dict__:
+        constructor = lambda element_name, cfg, buses, all_params: _ConfiguredComponent(
+            cls, element_name, cfg, buses, all_params,
+        )
+        register_component(params, constructor)
+        return
+    register_component(params, cls)
+
+
+def register_topology(cls: type) -> type:
+    """Register one bridge topology under its configuration name."""
+    return _register(TOPOLOGY_TYPES, getattr(cls, "type", None), cls, "bridge topology")
+
+
+def topology_type(name: str, where: str = "bridge.type") -> type:
+    """Return a registered bridge topology class by configuration name."""
+    return _lookup(TOPOLOGY_TYPES, name, where, "bridge topology")
+
+
+def register_modulator_type(name: str, cls: type) -> type:
+    """Register one named converter modulator implementation."""
+    return _register(MODULATOR_TYPES, name, cls, "modulator")
+
+
+# ------------------------------------------------------------------ ordinary configured elements
+
+def _optional(annotation: Any) -> bool:
+    return get_origin(annotation) in (Union, UnionType) and type(None) in get_args(annotation)
+
+
+def _arguments(target: Any, cfg: Any,
+               extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Bind configuration fields to one constructor or explicit parameter method."""
+    extra = {} if extra is None else extra
+    callable_target = target.__init__ if isinstance(target, type) else target
+    signature = inspect.signature(target)
+    hints = get_type_hints(callable_target)
+    names = tuple(getattr(cfg, "__dataclass_fields__", ()))
+    folded = {name.casefold(): name for name in names}
+    by_quantity = {
+        quantity.casefold(): item.name
+        for item in fields(cfg)
+        if (quantity := item.metadata.get("quantity")) is not None
+    }
+    values: dict[str, Any] = {}
+    for name, parameter in signature.parameters.items():
+        if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+            continue
+        field = name if name in names else folded.get(name.casefold())
+        if field is None:
+            field = by_quantity.get(name.casefold())
+        if field is not None:
+            values[name] = getattr(cfg, field)
+        elif name in extra:
+            values[name] = extra[name]
+        elif parameter.default is not parameter.empty:
+            continue
+        elif _optional(hints.get(name, parameter.annotation)):
+            values[name] = None
+        else:
+            raise TypeError(
+                f"{getattr(target, '__name__', type(target).__name__)} parameter "
+                f"{name!r} has no configuration field"
+            )
+    return values
+
+
+def _ordinary_connections(element: Any, endpoints: dict) -> None:
+    """Bind an element whose own interface has not already declared its connections."""
+    if element.port_bindings():
+        return
+    ports = tuple(getattr(element, "ports", ()))
+    if len(endpoints) not in (1, 2) or len(ports) != 2:
+        raise TypeError(
+            f"{type(element).__name__} must declare port_bindings() or expose two ports"
+        )
+    by_field = dict(zip(endpoints, ports))
+    element.endpoint_by_field = endpoints
+    for field, endpoint in endpoints.items():
+        port = by_field[field]
+        if endpoint.grounded:
+            port.grounded = True
+    element.assembled_series_connections = {}
+    element.assembled_port_bindings = tuple(
+        (endpoint.name, by_field[field])
+        for field, endpoint in endpoints.items() if not endpoint.grounded
+    )
+    if len(endpoints) == 1:
+        ports[1].grounded = True
+
+
+def _construct_element(model: type, name: str, cfg: Any, buses: dict, params: Any, *,
+                       section: str = "elements", breakable: bool | None = None) -> Any:
+    """Construct an ordinary registered element through its public model interface."""
+    if model.from_config.__func__ is not Element.from_config.__func__:
+        return model.from_config(name, cfg, buses, params)
+    connections = element_buses(cfg)
+    endpoints = (resolve_endpoints(
+        connections, buses, f"{section}.{name}", same_phases=True,
+    ) if connections else {})
+    path = f"{section}.{name}.connected"
+    if breakable is None:
+        breakable = bool(getattr(model, "equation_fields", {}).get("breaker_open")) and any(
+            path in change.connections for change in getattr(params, "changes", ())
+        )
+    context = {
+        "name": name,
+        "cfg": cfg,
+        "buses": buses,
+        "_buses": buses,
+        "params": params,
+        "_params": params,
+        "p": params,
+        "breakable": breakable,
+    }
+    if (base := getattr(params, "base", None)) is not None:
+        context["base"] = base
+    if endpoints:
+        context["phases"] = next(iter(endpoints.values())).phases
+    element = model(**_arguments(
+        model, cfg, context,
+    ))
+    element.name, element.cfg = name, cfg
+    if not hasattr(element, "model"):
+        element.model = element
+    for field, endpoint in endpoints.items():
+        setattr(element, field, endpoint.name)
+    if hasattr(element, "breakable"):
+        element.breakers = [element] if element.breakable else []
+    if endpoints:
+        _ordinary_connections(element, endpoints)
+    return element
+
+
+def retune_element(element: Any, cfg: Any) -> bool:
+    """Apply one element's declared runtime parameters through its ordinary setter."""
+    signature = inspect.signature(element.set_parameters)
+    if any(parameter.kind is parameter.VAR_KEYWORD
+           for parameter in signature.parameters.values()):
+        values = {
+            parameter: getattr(cfg, parameter)
+            for parameter in element.parameter_targets() if hasattr(cfg, parameter)
+        }
+    else:
+        values = _arguments(element.set_parameters, cfg)
+    changed = element.set_parameters(**values)
+    element.cfg = cfg
+    return changed
+
+
+# ------------------------------------------------------------------ netlist translation and lowering
 _NETWORK_DECLARATION: ContextVar[bool] = ContextVar(
     "peslite_network_declaration", default=False
 )
@@ -105,12 +698,14 @@ def _live_statements(statements: Sequence[str], expressions: Sequence[str]) -> l
 class _BoundValue:
     """A netlist value read directly from a component record."""
 
-    __slots__ = ("record", "field", "factor", "invert")
+    __slots__ = ("record", "field", "factor", "invert", "guaranteed_range")
 
-    def __init__(self, record: Any, field: str, factor: float = 1.0, invert: bool = False) -> None:
+    def __init__(self, record: Any, field: str, factor: float = 1.0, invert: bool = False,
+                 guaranteed_range: Any = None) -> None:
         if invert and factor != 1.0:
             raise ValueError("an inverted bound value cannot also have a numeric factor")
         self.record, self.field, self.factor, self.invert = record, field, factor, invert
+        self.guaranteed_range = guaranteed_range
 
     def __call__(self, *_args: Any) -> Any:
         value = getattr(self.record, self.field)
@@ -120,12 +715,14 @@ class _BoundValue:
 class _CallableValue:
     """A netlist callback with explicit component-input dependencies."""
 
-    __slots__ = ("callback", "inputs", "record", "state_dependencies")
+    __slots__ = ("callback", "inputs", "record", "state_dependencies", "guaranteed_range")
 
     def __init__(self, callback: Callable, inputs: Sequence[str], record: Any = None,
-                 state_dependencies: Sequence[tuple[Any, str]] = ()) -> None:
+                 state_dependencies: Sequence[tuple[Any, str]] = (),
+                 guaranteed_range: Any = None) -> None:
         self.callback, self.inputs, self.record = callback, tuple(inputs), record
         self.state_dependencies = tuple(state_dependencies)
+        self.guaranteed_range = guaranteed_range
 
     def __call__(self, *args: Any) -> Any:
         return self.callback(*args)
@@ -140,12 +737,138 @@ def _record_dependencies(value: Any) -> Optional[tuple[Any, tuple[str, ...]]]:
     return None
 
 
+_DEFAULT_STATE = object()
+
+
+class _ComponentNetwork:
+    """Owner-bound façade used while a declarative component becomes a ``NetworkPlan``."""
+
+    ground = None
+
+    def __init__(self, component: "_ConfiguredComponent", builder: Any) -> None:
+        self.component, self.builder = component, builder
+
+    def _port(self, value: str | Port) -> Port:
+        if isinstance(value, Port):
+            return value
+        try:
+            return self.component.port_by_field[value]
+        except KeyError:
+            raise ValueError(f"unknown component port {value!r}") from None
+
+    def _kind(self, like: Any = None) -> tuple[int, float]:
+        if isinstance(like, str):
+            like = self.builder.node(self._port(like))
+        if isinstance(like, Port):
+            like = self.builder.node(like)
+        if like is not None:
+            return like.dim, like.scale
+        kinds = {
+            (2 if isinstance(port.voltage, complex) else 1, port.scale)
+            for port in self.component.port_by_field.values()
+        }
+        if len(kinds) != 1:
+            raise ValueError("a mixed-dimension component must specify a reference port")
+        return next(iter(kinds))
+
+    def node(self, port: str | Port):
+        return self.builder.node(self._port(port))
+
+    def internal(self, like: Any = None):
+        return self.builder.internal(*self._kind(like))
+
+    def state(self, name: str, initial: Any = _DEFAULT_STATE, *, like: Any = None):
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError(f"state name must be an identifier, got {name!r}")
+        dimension, _scale = self._kind(like)
+        if name not in self.component.state_names:
+            value = (0j if dimension == 2 else 0.0) if initial is _DEFAULT_STATE else initial
+            if dimension == 2:
+                value = complex(value)
+            elif isinstance(value, complex) and value.imag:
+                raise ValueError(f"scalar state {name!r} cannot have a complex initial value")
+            else:
+                value = float(value.real if isinstance(value, complex) else value)
+            setattr(self.component.state, name, value)
+            self.component.state_names += (name,)
+            self.component.state_dimensions[name] = dimension
+        elif self.component.state_dimensions[name] != dimension:
+            raise ValueError(f"state {name!r} was declared with different dimensions")
+        return self.builder.state(self.component, name)
+
+    @staticmethod
+    def _quantity_zero(quantity: tuple) -> complex | float:
+        target = quantity[1]
+        nodes = [node for port in getattr(target, "ports", ()) for node in port if node is not None]
+        return 0j if nodes and nodes[0].dim == 2 else 0.0
+
+    def _output(self, name: str, initial: complex | float) -> None:
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError(f"output name must be an identifier, got {name!r}")
+        if not hasattr(self.component.output, name):
+            setattr(self.component.output, name, initial)
+
+    def output(self, name: str, quantity: tuple) -> None:
+        self._output(name, self._quantity_zero(quantity))
+        self.builder.output(self.component, name, quantity)
+
+    def linear_output(self, name: str, terms) -> None:
+        terms = tuple(terms)
+        initial = self._quantity_zero(terms[0][1]) if terms else 0.0
+        self._output(name, initial)
+        self.builder.linear_output(self.component, name, terms)
+
+    def port_output(self, name: str, port: str | Port, quantity: str,
+                    factor: float = 1.0) -> None:
+        physical = self._port(port)
+        initial = physical.voltage if quantity == "voltage" else physical.current
+        self._output(name, initial)
+        self.builder.port_output(self.component, name, physical, quantity, factor)
+
+    def node_current_output(self, name: str, node: Any, *, exclude=()) -> None:
+        self._output(name, 0j if node is not None and node.dim == 2 else 0.0)
+        self.builder.node_current_output(
+            self.component, name, node, exclude=exclude
+        )
+
+    def value(self, record: Any, field: str, factor: float = 1.0, *, invert: bool = False):
+        return self.builder.value(record, field, factor, invert=invert)
+
+    def function(self, callback: Callable, inputs=(), states=()):
+        return self.builder.function(callback, inputs, states)
+
+    def add(self, *elements):
+        return self.builder.add(*elements)
+
+    def losses(self) -> None:
+        self.builder.losses(self.component)
+
+    def supplies(self) -> None:
+        self.component.has_source = True
+        self.builder.supplies(self.component)
+
+    def bind(self, callback: Callable, *objects: Any) -> None:
+        self.builder.bind(callback, *objects)
+
+    def mixture(self, cases: Callable, select: Callable) -> None:
+        self.builder.mixture(cases, select)
+
+    def commutation(self, **kwargs: Any) -> None:
+        self.builder.commutation(self.component, **kwargs)
+
+    def __getattr__(self, name: str):
+        if name in self.component.port_by_field:
+            return self.node(name)
+        raise AttributeError(name)
+
+
 class NetlistBuilder:
     """What a component's ``network(nb)`` declares its primitives with.
 
     ``node(port)``: the bus node of a port (ground for an unattached voltage-following
     port, a floating node for an unattached driving one); ``internal(dim, scale)``: a new node;
     ``value(record, field, factor=1, invert=False)``: a primitive callback bound directly to a field;
+    ``guaranteed_range=(lower, upper)`` declares a structural range of that produced value;
     ``add(*primitives)``; ``state(component, names, transform=None)``: the indices of one state or of
     several (concatenated); with an invertible ``transform`` ``T`` the netlist sees ``T x`` there (for
     example coil currents of stored modal currents) and the component's derivatives are ``T^-1`` of the
@@ -172,7 +895,7 @@ class NetlistBuilder:
         self._state_owners: dict[tuple[int, str], tuple[Any, str]] = {}
         self.owner: Any = None
         self.owners: dict[int, Any] = {}
-        self.owned: dict[int, list[Element]] = {}
+        self.owned: dict[int, list[NetlistElement]] = {}
         self.outputs: list[tuple[Any, str, tuple[tuple[float, tuple], ...]]] = []
         self.port_outputs: list[tuple[Any, str, Port, str, float]] = []
         self.lossy: set[int] = set()
@@ -183,6 +906,10 @@ class NetlistBuilder:
         self.mixtures: list[tuple[Callable, Callable]] = []
         self.value_outputs: dict[tuple[int, str], tuple[Any, str]] = {}
         self.value_bindings: dict[tuple[int, str], _BoundValue] = {}
+
+    def component(self, component: Any) -> _ComponentNetwork:
+        """Return the owner-bound declaration view used by one configured component."""
+        return _ComponentNetwork(component, self)
 
     def node(self, port: Port) -> Optional[Node]:
         key = id(port)
@@ -198,15 +925,15 @@ class NetlistBuilder:
         return Node(dim, scale)
 
     def value(self, record: Any, field: str, factor: float = 1.0, *,
-              invert: bool = False) -> Callable:
+              invert: bool = False, guaranteed_range: Any = None) -> Callable:
         """A callback that reads ``record.field`` when a primitive evaluates it."""
-        value = _BoundValue(record, field, factor, invert)
+        value = _BoundValue(record, field, factor, invert, guaranteed_range)
         if self.owner is not None and record is getattr(self.owner, "output", None):
             self.value_outputs[id(record), field] = self.owner, field
         return value
 
     def function(self, callback: Callable, inputs: Sequence[str] = (),
-                 states: Sequence[str] = ()) -> Callable:
+                 states: Sequence[str] = (), *, guaranteed_range: Any = None) -> Callable:
         """A callback with named owner input and state dependencies."""
         if not callable(callback):
             raise TypeError("a netlist function value must be callable")
@@ -225,9 +952,10 @@ class NetlistBuilder:
         return _CallableValue(
             callback, inputs, record,
             tuple((self.owner, state) for state in states),
+            guaranteed_range,
         )
 
-    def add(self, *elements: Element) -> Element:
+    def add(self, *elements: NetlistElement) -> NetlistElement:
         first = self.netlist.add(*elements)
         self.owners[id(self.owner)] = self.owner
         self.owned.setdefault(id(self.owner), []).extend(elements)
@@ -256,7 +984,7 @@ class NetlistBuilder:
         return index
 
     def commutation(self, component: Any, *, margin: Any = None, commutate: Any = None, next_time: Any = None,
-                    after: Any = None, diodes: Sequence[Element] = ()) -> None:
+                    after: Any = None, diodes: Sequence[NetlistElement] = ()) -> None:
         if (margin is None) != (commutate is None):
             raise ConfigError(f"{type(component).__name__}: a netlist commutation needs both margin and commutate")
         self.hooks[id(component)] = {"margin": margin, "commutate": commutate, "next_time": next_time,
@@ -280,7 +1008,7 @@ class NetlistBuilder:
         self.outputs.append((component, field, tuple(normalized)))
 
     def node_current_output(self, component: Any, field: str, node: Optional[Node],
-                            *, exclude: Sequence[Element] = ()) -> None:
+                            *, exclude: Sequence[NetlistElement] = ()) -> None:
         """Publish current injected into ``node`` by the component's declared primitives."""
         omitted = {id(element) for element in exclude}
         terms = []
@@ -375,7 +1103,7 @@ class NetworkPlan:
                 transform,
             ))
 
-        elements: dict[int, Element] = {}
+        elements: dict[int, NetlistElement] = {}
         for element, owner, bound_values in self.elements:
             cloned = copy.copy(element)
             cloned.ports = tuple(tuple(node_map[id(node)] for node in port) for port in element.ports)
@@ -383,7 +1111,8 @@ class NetworkPlan:
                 replacement = target.value_bindings.get((id(value.record), value.field))
                 if replacement is not None:
                     setattr(cloned, attribute, _BoundValue(
-                        replacement.record, replacement.field, value.factor, value.invert
+                        replacement.record, replacement.field, value.factor, value.invert,
+                        value.guaranteed_range,
                     ))
             if hasattr(element, "state"):
                 cloned.state = np.asarray(
@@ -394,7 +1123,7 @@ class NetworkPlan:
             target.add(cloned)
 
         def mapped(value: Any) -> Any:
-            if isinstance(value, Element):
+            if isinstance(value, NetlistElement):
                 return elements[id(value)]
             if isinstance(value, Node):
                 return node_map[id(value)]
@@ -437,6 +1166,34 @@ def compile_network(sub: Any) -> Optional[NetworkPlan]:
             return None
     finally:
         _NETWORK_DECLARATION.reset(token)
+    if getattr(sub, "infer_netlist_storage", False):
+        states = {
+            name: tuple(int(index) for index in indices)
+            for (owner, name), indices in probe._states.items() if owner == id(sub)
+        }
+        storage = []
+        for primitive in probe.owned.get(id(sub), ()):
+            attribute = "L" if isinstance(primitive, Inductor) else (
+                "C" if isinstance(primitive, Capacitor) else None
+            )
+            if attribute is None:
+                continue
+            indices = tuple(int(index) for index in primitive.state)
+            names = [name for name, state in states.items() if state == indices]
+            matrix = getattr(primitive, attribute)
+            diagonal = np.diag(matrix)
+            if (len(names) != 1 or not np.allclose(matrix, np.diag(diagonal))
+                    or not np.allclose(diagonal, diagonal[0])):
+                continue
+            declared = primitive._coefficients[attribute]
+            declared_array = np.asarray(declared, dtype=object)
+            coefficient = declared_array.item() if declared_array.ndim == 0 else diagonal[0]
+            nodes = [node for port in primitive.ports for node in port if node is not None]
+            storage.append(StoragePort(
+                names[0], coefficient, nodes[0].scale if nodes else 1.0,
+                kind="inductor" if attribute == "L" else "capacitor",
+            ))
+        sub.storage = tuple(storage)
     sub._network_has_losses = id(sub) in probe.lossy
     sub._network_has_supplies = id(sub) in probe.supplying
     return NetworkPlan(probe)
@@ -489,6 +1246,7 @@ class Circuit:
         self.value_inputs: dict[tuple[int, str], str] = {}  # bound component outputs -> input key
         self.netlist: Optional[Netlist] = None
         self.derivatives: list[float] = []
+        self._solved_outputs: Any = None
         self.t = 0.0
         self.impulsive_dissipated_energy = 0.0  # J, dissipated by state jumps at mode changes
         self.impulsive_supplied_energy = 0.0  # J, delivered by sources during those jumps
@@ -496,13 +1254,12 @@ class Circuit:
         self.commutation_active = False
         self._consistent: Optional[tuple] = None  # the mode the states were last made consistent with
         self._consistent_constraints: Optional[tuple] = None
-        self._loss_elements: dict[int, list[Element]] = {}
-        self._supply_elements: dict[int, list[Element]] = {}
+        self._loss_elements: dict[int, list[NetlistElement]] = {}
+        self._supply_elements: dict[int, list[NetlistElement]] = {}
         self._mixtures: tuple[tuple[Callable, Callable], ...] = ()
         self._mixture_modes: dict[tuple, tuple[tuple[bool, ...], tuple[float, ...]]] = {}
         self._mixture_loss: dict[int, float] = {}
         self._mixture_supply: dict[int, float] = {}
-        self._energy_uses_time = False
         self._names: set[str] = set()
         self._transforms: tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...] = ()  # (indices, T, T^-1)
         self._hooks: tuple[tuple[Any, Any], ...] = ()  # (component, after) mirroring the netlist's conduction
@@ -514,7 +1271,6 @@ class Circuit:
         self._margin_evaluator: Optional[Callable[[Sequence[float]], float]] = None
         self._views: tuple["NetworkView", ...] = ()
         self._mode_targets: set[tuple[int, str]] = set()
-        self._discrete_mode_targets: set[tuple[int, str]] = set()
         self._held_input_keys: set[str] = set()
         self.requires_topology_freeze = False
         self._direct_dynamic = False
@@ -549,8 +1305,8 @@ class Circuit:
 
     def finalize(self) -> None:
         """Create the records, compile the state transfers and the netlist."""
-        self.input = type("_CircuitInput", (Bag,), {"__slots__": tuple(self.inputs)})(**self.inputs)
-        self.output = type("_CircuitOutput", (Bag,), {"__slots__": tuple(self.outputs)})(**self.outputs)
+        self.input = record_type("_CircuitInput", tuple(self.inputs))(**self.inputs)
+        self.output = record_type("_CircuitOutput", tuple(self.outputs))(**self.outputs)
         layout, index = [], 0
         self._state_index: dict[tuple[int, str], np.ndarray] = {}
         for comp in self.components:
@@ -574,10 +1330,11 @@ class Circuit:
         writes = [f"{ref(c.state)}.{n} = v[{i}] + 1j * v[{i + 1}]" if z else f"{ref(c.state)}.{n} = v[{i}]"
                   for c, n, z, i in layout]
         copies = [f"setattr({ref(c.input)}, {f!r}, input.{k})" for c, f, k in self.copies]
-        source = "\n".join(["def gather():", f"    return [{', '.join(values)}]",
-                            "def scatter(v):", *("    " + w for w in writes or ["pass"]),
-                            "def receive():", *("    " + c for c in copies or ["pass"])]) + "\n"
-        exec(compile(source, "<peslite circuit>", "exec"), env)
+        _compile_straight_line(env, "<peslite circuit>", (
+            ("gather()", [f"return [{', '.join(values)}]"]),
+            ("scatter(v)", writes),
+            ("receive()", copies),
+        ))
         self.gather, self.scatter, self.receive = env["gather"], env["scatter"], env["receive"]
         self.derivatives = [0.0] * self.n_states
         self.build()
@@ -651,13 +1408,6 @@ class Circuit:
         self._owners = {id(el): self.names.get(key, "?") for key, elements in nb.owned.items() for el in elements}
         self._loss_elements = {key: nb.owned.get(key, []) for key in nb.lossy}
         self._supply_elements = {key: nb.owned.get(key, []) for key in nb.supplying}
-        self._energy_uses_time = any(
-            isinstance(element, (VoltageSource, CurrentSource))
-            and callable(element.value)
-            and not isinstance(element.value, _BoundValue)
-            for elements in self._supply_elements.values()
-            for element in elements
-        )
         self._mixtures = tuple(nb.mixtures)
         self._mixture_modes.clear()
         self._mixture_loss.clear()
@@ -683,9 +1433,7 @@ class Circuit:
         self._mirrored_valid = False
         self._boundary_signature = None
         self._transition_states.clear()
-        self._mode_targets, self._discrete_mode_targets, held_ratios = (
-            self._mode_input_targets(net)
-        )
+        self._mode_targets, held_ratios = self._mode_input_targets(net)
         self.requires_topology_freeze = self.commutation_active or held_ratios
         self._direct_dynamic = False
         self._direct_mode_key = None
@@ -712,7 +1460,7 @@ class Circuit:
 
     def _mode_input_targets(
         self, net: Netlist
-    ) -> tuple[set[tuple[int, str]], set[tuple[int, str]], bool]:
+    ) -> tuple[set[tuple[int, str]], bool]:
         """Record fields selecting modes and whether every dynamic ratio is held."""
         all_targets = {
             *((id(component.input), field) for component, field, _key in self.copies),
@@ -731,15 +1479,14 @@ class Circuit:
             record, fields = declared
             return {(id(record), field) for field in fields}
 
-        discrete: set[tuple[int, str]] = set()
         callbacks = [switch.closed for switch in net._switches]
         callbacks.extend(diode.gate for diode in net._diodes if diode.gate is not None)
         ratios = [transformer.N for transformer in net._transformers
                   if transformer.constant is None]
+        structural: set[tuple[int, str]] = set()
         for callback in callbacks:
             fields = dependencies(callback)
-            discrete.update(all_targets if fields is None else fields)
-        structural = set(discrete)
+            structural.update(all_targets if fields is None else fields)
         for callback in ratios:
             fields = dependencies(callback)
             structural.update(all_targets if fields is None else fields)
@@ -748,8 +1495,7 @@ class Circuit:
             fields is not None and fields <= held_targets
             for fields in ratio_dependencies
         )
-        return (structural.intersection(all_targets),
-                discrete.intersection(all_targets), held_ratios)
+        return structural.intersection(all_targets), held_ratios
 
     def _compile_publish(self, nb: NetlistBuilder, node_of: dict[int, Node]) -> None:
         net = self.netlist
@@ -819,8 +1565,7 @@ class Circuit:
             self._append_publication_writes(key, expression, lines, env, "runtime", computed)
         lines.extend(f"output.{output} = input.{input_}" for input_, output in self.passthrough)
         env.update(input=self.input, output=self.output)
-        exec(compile("def publish(o):\n" + "\n".join("    " + line for line in lines or ["pass"]) + "\n",
-                     "<peslite circuit outputs>", "exec"), env)
+        _compile_straight_line(env, "<peslite circuit outputs>", (("publish(o)", lines),))
         self.publish = env["publish"]
 
     def _use_runtime_stages(self) -> None:
@@ -1388,7 +2133,7 @@ class Circuit:
         }
         state_values = self._state_expressions(namespace, "_circuit_runtime_state")
         states = [state_values[index] for index in range(self.n_states)]
-        state_tuple = "(" + ", ".join(states) + ("," if len(states) == 1 else "") + ")"
+        state_tuple = _tuple_source(states)
         body = []
         for item, (component, field, key) in enumerate(self.copies):
             token = f"_circuit_runtime_input_{item}"
@@ -1403,8 +2148,7 @@ class Circuit:
             for state, value in sorted(derivatives.items())
         )
         if self.locate_commutations:
-            selected = tuple(states[int(state)] for state in self.netlist.states)
-            state_values = "(" + ", ".join(selected) + ("," if len(selected) == 1 else "") + ")"
+            state_values = _tuple_source(tuple(states[int(state)] for state in self.netlist.states))
             body.append(
                 "_circuit_runtime[0]._last = _circuit_evaluation("
                 f"_circuit_runtime[1], t, {state_values}, _circuit_result[2], "
@@ -1864,18 +2608,35 @@ class Circuit:
         """The power dissipated in ``component``'s resistive primitives at the last evaluation."""
         if self._mixtures:
             return self._mixture_loss.get(id(component), 0.0)
-        if self.form == "device":
-            self.netlist.evaluate_scalar_raw(self.t, self._states(), record=True)
         return self.netlist.dissipated_power(self._loss_elements[id(component)])
 
     def supplied_power_of(self, component: Any) -> float:
         """The power supplied by ``component`` source primitives at the last evaluation."""
         if self._mixtures:
             return self._mixture_supply.get(id(component), 0.0)
-        if self.form == "device":
-            self.netlist.evaluate_scalar_raw(self.t, self._states(), record=True)
         return -sum(self.netlist.power(element) for element in self._supply_elements[id(component)]
                     if isinstance(element, (VoltageSource, CurrentSource)))
+
+    def prepare_power_snapshot(self) -> None:
+        """Make the current circuit evaluation available to all component power readers."""
+        if self.form != "device" or self._mixtures:
+            return
+        previous = self.netlist._last
+        if previous is not None and previous.output is self._solved_outputs:
+            return
+        _derivatives, self._solved_outputs = self.netlist.evaluate_scalar_raw(
+            self.t, self._states(), record=True
+        )
+
+    def port_output_dependency(self, port: Port, quantity: str) -> Optional[tuple[Any, str]]:
+        """Return the model output field which publishes one physical port quantity."""
+        if quantity not in ("voltage", "current"):
+            raise ValueError("a physical port quantity must be voltage or current")
+        offset = 2 if quantity == "current" else 1
+        return next(
+            ((self, entry[offset]) for entry in self.port_values if entry[0] is port),
+            None,
+        )
 
     def grouping_report(self) -> dict[str, Any]:
         """The netlist's automatic state-space-nodal groups, JSON-ready: per group its member subsystems,
@@ -1889,7 +2650,7 @@ class Circuit:
                 count[owner] = count.get(owner, 0) + 1
                 names[id(node)] = f"{owner}~{count[owner]}"
 
-        def members(elements: Sequence[Element]) -> list[str]:
+        def members(elements: Sequence[NetlistElement]) -> list[str]:
             return list(dict.fromkeys(owners.get(id(el), "?") for el in elements))
 
         groups = [{"group": k, "kind": "passive" if plan.passive and k == len(plan.elements) - 1 else "switching",
@@ -1956,15 +2717,16 @@ class NetworkView:
         """Whether the component or its assembled netlist owns an internal source."""
         return self._supply is not None or bool(getattr(self.component, "has_source", False))
 
-    def bind(self, circuit: Circuit, fed: Sequence[str]) -> None:
-        """Return ``circuit``'s derivatives; ``fed``: the inputs the circuit writes (ordering)."""
+    def bind(self, circuit: Circuit) -> None:
+        """Bind this component view to ``circuit``'s derivatives and outputs."""
         self._circuit = circuit
         self._loss, self._supply = _bind_energy(self.component, circuit)
         entries = [(i, z) for c, _n, z, i in circuit.layout if c is self.component]
         items = "".join(f"d[{i}] + 1j * d[{i + 1}], " if z else f"d[{i}], " for i, z in entries)
         env: dict[str, Any] = {}
-        exec(compile(f"def rhs(self, t):\n    d = self._circuit.derivatives\n    return ({items})\n",
-                     "<peslite netlist view>", "exec"), env)
+        _compile_straight_line(env, "<peslite netlist view>", ((
+            "rhs(self, t)", ["d = self._circuit.derivatives", f"return ({items})"],
+        ),))
         results = tuple(
             f"self._circuit.derivatives[{i}] + 1j * self._circuit.derivatives[{i + 1}]"
             if complex_state else f"self._circuit.derivatives[{i}]"
@@ -1977,13 +2739,14 @@ class NetworkView:
             derived = tuple(stage.method for stage in self.output_stages or ())
             self._derived_output_methods = derived
             env = {}
-            body = "".join(
-                f"    self.output.{field} = self._circuit.output."
-                f"{circuit.published[id(self.component), field]}\n"
+            body = [
+                f"self.output.{field} = self._circuit.output."
+                f"{circuit.published[id(self.component), field]}"
                 for field in self.declared
-            )
-            exec(compile(f"def netlist_outputs(self, t):\n{body}",
-                         "<peslite netlist outputs>", "exec"), env)
+            ]
+            _compile_straight_line(env, "<peslite netlist outputs>", (
+                ("netlist_outputs(self, t)", body),
+            ))
             env["netlist_outputs"]._peslite_netlist_outputs = (circuit, self.declared)
             self.netlist_outputs = MethodType(env["netlist_outputs"], self)
             self.output_stages = (OutputMethod(
@@ -2031,6 +2794,10 @@ class NetworkView:
     def set_outputs(self, t: float) -> None:
         for stage in self.output_stages or ():
             getattr(self, stage.method)(t)
+
+    def cpp_output_stage(self, _generator: Any, method: Any):
+        """The view's fallback stage only dispatches stages already lowered separately."""
+        return [] if getattr(method, "__func__", method) is NetworkView.set_outputs else None
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") or name in ("component", "_loss", "_supply") or name in NetworkView._HIDDEN:
@@ -2175,19 +2942,11 @@ def _bind_standalone(component: Any, circuit: Circuit, outputs: Sequence[str]) -
                 values = ()
         body.extend(assignments)
         values = tuple(results) if results else values
-        source = [f"    {line}" for line in body]
-        if values:
-            source.append(
-                "    return (" + ", ".join(values)
-                + ("," if len(values) == 1 else "") + ")"
-            )
-        elif not source:
-            source.append("    pass")
+        source = [*body, *(("return " + _tuple_source(values),) if values else ())]
         env = dict(namespace)
-        exec(compile(
-            f"def {name}(self, t):\n" + "\n".join(source) + "\n",
-            "<peslite standalone netlist>", "exec",
-        ), env)
+        _compile_straight_line(env, "<peslite standalone netlist>", (
+            (f"{name}(self, t)", source),
+        ))
         function = env[name]
         identifiers = set(_IDENTIFIERS.findall("\n".join((*body, *values))))
         function._peslite_inline_program = _InlineProgram(
@@ -2253,7 +3012,6 @@ def _bind_standalone(component: Any, circuit: Circuit, outputs: Sequence[str]) -
     rhs._peslite_netlist_rhs = (circuit, tuple(entries))
     component.rhs = MethodType(rhs, component)
 
-    _bind_energy(component, circuit)
     if circuit.commutation_active:
         component.commutation_margin = circuit.commutation_margin
         component.commutate = circuit.commutate
@@ -2295,7 +3053,8 @@ def bind_device(name: str, component: Any, declaration: NetworkPlan,
         )
         circuit.port_values.append((port, group, voltage_key, current_key))
     circuit.standalone_ports = tuple(
-        port for port in _ports(component) if port.standalone is not None
+        port for port in _ports(component)
+        if port.standalone is not None and not port.grounded
     )
     for field in _public_fields(component.input):
         key = circuit.key(f"{name}.{field}", getattr(component.input, field), output=False)
@@ -2343,12 +3102,14 @@ def device_outputs(component: Any, t: float) -> None:
 
 def device_dissipated_power(component: Any) -> float:
     circuit = _standalone_device(component)
+    circuit.prepare_power_snapshot()
     return (circuit.dissipated_power_of(component)
             if id(component) in circuit._loss_elements else 0.0)
 
 
 def device_supplied_power(component: Any) -> float:
     circuit = _standalone_device(component)
+    circuit.prepare_power_snapshot()
     return (circuit.supplied_power_of(component)
             if id(component) in circuit._supply_elements else 0.0)
 
@@ -2359,29 +3120,6 @@ def device_commutation_margin(component: Any) -> float:
 
 def device_commutate(component: Any, t: float) -> None:
     _standalone_device(component).commutate(t)
-
-
-class _StandaloneRuntime:
-    """The assembly implementation of the solver's standalone netlist protocol."""
-
-    prepare = staticmethod(prepare_device)
-    rhs = staticmethod(device_rhs)
-    outputs = staticmethod(device_outputs)
-    dissipated_power = staticmethod(device_dissipated_power)
-    supplied_power = staticmethod(device_supplied_power)
-    commutation_margin = staticmethod(device_commutation_margin)
-    commutate = staticmethod(device_commutate)
-
-
-STANDALONE_RUNTIME = _StandaloneRuntime()
-
-
-def _find(parent: dict[int, int], a: int) -> int:
-    parent.setdefault(a, a)
-    while parent[a] != a:
-        parent[a] = parent[parent[a]]
-        a = parent[a]
-    return a
 
 
 def _connect_behavioral_group(
@@ -2438,6 +3176,20 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
     subs = list(subsystems.values())
     ports = {id(sub): _ports(sub) for sub in subs}
     bus_of: dict[int, str] = {}
+
+    def name_of(component: Any) -> str:
+        return names.get(id(component), type(component).__name__)
+
+    def label_of(group: list[Port]) -> str:
+        return (next((bus_of[id(port)] for port in group if id(port) in bus_of), None)
+                or f"{name_of(group[0].component)}.{group[0].name}")
+
+    def add_port(port: Port, node: Optional[_Group], owner: str, voltage: Any) -> None:
+        circuit.port_values.append((
+            port, node, circuit.key(f"{owner}.{port.name}.voltage", voltage, output=True),
+            circuit.key(f"{owner}.{port.name}.current", port.current, output=True),
+        ))
+
     members: list[list[Port]] = []
     for bus, group in buses.items():
         connected = list(dict.fromkeys(group))
@@ -2462,7 +3214,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
         (circuit_members if any(id(port.component) in probes for port in group)
          else direct_members).append(group)
     missing = sorted(
-        names.get(id(port.component), type(port.component).__name__)
+        name_of(port.component)
         for group in direct_members for port in group
         if id(port.component) not in probes and not port.behavioral
     )
@@ -2472,10 +3224,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
         )
     direct_connections = dict(connections)
     for group in direct_members:
-        first = group[0]
-        label = next((bus_of[id(port)] for port in group if id(port) in bus_of), None) \
-            or f"{names.get(id(first.component), type(first.component).__name__)}.{first.name}"
-        _connect_behavioral_group(group, direct_connections, label)
+        _connect_behavioral_group(group, direct_connections, label_of(group))
     if not probes:  # nothing to assemble: the circuit model only selects the implicit linear algebra
         return dict(subsystems), direct_connections, dict(zoh), None
     circuit = Circuit(circuit_model)
@@ -2495,20 +3244,10 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
         if hasattr(sub, "netlist_jumps"):
             sub.netlist_jumps = True  # its states jump by the netlist's projection, not by its own reset
     for group in circuit_members:
-        first = group[0]
-        label = next((bus_of[id(port)] for port in group if id(port) in bus_of), None) \
-            or f"{names.get(id(first.component), type(first.component).__name__)}.{first.name}"
-        node = _Group(label, group)
+        node = _Group(label_of(group), group)
         circuit.groups.append(node)
         for port in group:
-            owner = names.get(id(port.component), type(port.component).__name__)
-            voltage_key = circuit.key(
-                f"{owner}.{port.name}.voltage", port.voltage, output=True
-            )
-            current_key = circuit.key(
-                f"{owner}.{port.name}.current", port.current, output=True
-            )
-            circuit.port_values.append((port, node, voltage_key, current_key))
+            add_port(port, node, name_of(port.component), port.voltage)
     for sub in circuit.components:
         grounded = [port for port in ports[id(sub)] if port.grounded]
         if len(grounded) > 1:
@@ -2516,14 +3255,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
                 f"{names[id(sub)]}: a component cannot distinguish multiple grounded ports"
             )
         for port in grounded:
-            owner = names[id(sub)]
-            voltage_key = circuit.key(
-                f"{owner}.{port.name}.voltage", 0.0, output=True
-            )
-            current_key = circuit.key(
-                f"{owner}.{port.name}.current", port.current, output=True
-            )
-            circuit.port_values.append((port, None, voltage_key, current_key))
+            add_port(port, None, names[id(sub)], 0.0)
     views = {
         id(sub): NetworkView.of(
             sub,
@@ -2589,7 +3321,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
                 continue
             effort_record, _, effort_field = port.effort.partition(".")
             flow_record, _, flow_field = port.flow.partition(".")
-            owner = names.get(id(port.component), type(port.component).__name__)
+            owner = name_of(port.component)
             voltage_key, current_key = port_sources[id(port)]
             if (effort_record, flow_record) == ("input", "output"):
                 source_field, target_field = flow_field, effort_field
@@ -2662,7 +3394,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
     circuit._views = tuple(views.values())
     circuit._bind_stage_owners()
     for sub in circuit.components:
-        views[id(sub)].bind(circuit, ())
+        views[id(sub)].bind(circuit)
     return out, lowered, held, circuit
 
 
@@ -2711,25 +3443,10 @@ class _ModeDecomposition:
         return Mode(closed, conducting, self.reference.ratios if ratios is None else ratios,
                     self.reference.gated)
 
-    def topology(self, net: Netlist, changed: frozenset[int]) -> Topology:
-        """Return the physically resolved topology for one selection of local families."""
-        mode = self.modes.get(changed)
-        if mode is None:
-            owners = {
-                owner for owner, cluster in enumerate(self.clusters)
-                if any(variable in changed for variable in cluster)
-            }
-            allowed = {
-                self.variables[variable]
-                for owner in owners for variable in self.clusters[owner]
-            }
-            mode = _resolved_local_mode(net, self.mode(changed), allowed)
-        return net._compiled(mode)
-
 
 def circuit_structure(model: Any, circuits: Sequence[Circuit]):
     """Build the common state partition after any circuit formulation has been lowered."""
-    from ..solver.implicit import Structure
+    from ..solver.integrators import Structure
 
     circuits = tuple(circuits)
     n = model.n_states
@@ -2890,9 +3607,13 @@ def _circuit_spectral_bounds(circuits: Sequence[Circuit]):
 def _circuit_solver_regions(circuit: Circuit) -> tuple[SolverRegion, ...]:
     """Return known discrete regions with their declared continuous coefficient ranges."""
     coefficient_ranges = []
+    coefficient_guarantees = []
     for transformer in circuit.netlist._transformers:
         if transformer.constant is not None:
             continue
+        coefficient_guarantees.extend(
+            [transformer.range_guaranteed] * math.prod(transformer.shape)
+        )
         if transformer.bounds is None:
             coefficient_ranges.extend([None] * math.prod(transformer.shape))
         else:
@@ -2902,7 +3623,10 @@ def _circuit_solver_regions(circuit: Circuit) -> tuple[SolverRegion, ...]:
                 for minimum, maximum in zip(lower.flat, upper.flat)
             )
     return tuple(
-        SolverRegion((*structure[0], *structure[1]), tuple(coefficient_ranges), maximum)
+        SolverRegion(
+            (*structure[0], *structure[1]), tuple(coefficient_ranges),
+            tuple(coefficient_guarantees), maximum,
+        )
         for structure, maximum in circuit.netlist.ratio_range_spectral_bounds()
     )
 

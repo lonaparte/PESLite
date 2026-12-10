@@ -1,31 +1,176 @@
 """The refactored power-circuit and converter-hardware components."""
 
-import ast
-from pathlib import Path
+from dataclasses import fields
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import peslite
+import peslite.components.onnx as onnx_component
 from conftest import EXAMPLES
+from peslite.assembly import ADC, MeasurementPorts
 from peslite.components import (
-    ADC,
     AveragingModel,
-    MeasurementPorts,
+    BergeronCableModel,
+    Capacitor,
+    DCVoltageSource,
+    ONNXModel,
     PWM,
     PWMAveragingModel,
-    RCNode,
+    Bus,
+    Element,
+    ParallelRLC,
+    Passive,
+    Resistor,
     RLBranch,
+    SeriesRLC,
+    LumpedCableModel,
     Port,
     ThreePhaseBridge,
     ZOH,
 )
+from peslite.assembly.elements import ELEMENT_TYPES
 
-COMPONENTS = Path(peslite.components.__file__).parent
+
+def test_registered_parameter_fields_are_the_single_component_schema():
+    for definition in ELEMENT_TYPES.values():
+        schema = definition.params
+        declared = {item.name: item for item in fields(schema)}
+        assert declared["type"].metadata["structural"]
+        assert "__post_init__" not in schema.__dict__
+        for legacy in ("_quantities", "_input_aliases", "_choices"):
+            assert not hasattr(schema, legacy)
+
+    for component in (Element, SeriesRLC, ParallelRLC, Capacitor, Resistor, RLBranch, Bus):
+        assert "parameter_fields" not in component.__dict__
+        assert "structural_parameters" not in component.__dict__
+
+    assert set(SeriesRLC.parameter_targets()) == {"r", "l", "c"}
+    assert set(Bus.parameter_targets()) == {"c", "r_d"}
+    assert "series" not in {item.name for item in fields(SeriesRLC.Params)}
+    assert "series" not in {item.name for item in fields(Resistor.Params)}
+
+def test_builtin_element_configuration_uses_the_shared_assembly_boundary():
+    physical_types = {
+        "series_rlc": SeriesRLC,
+        "parallel_rlc": ParallelRLC,
+        "capacitor": Capacitor,
+        "resistor": Resistor,
+        "voltage_source": DCVoltageSource,
+    }
+
+    for name, physical_type in physical_types.items():
+        definition = ELEMENT_TYPES[name]
+        assert definition.params is physical_type.Params
+        assert definition.default is not None
+        assert not definition.models
+        assert definition.selector is None
+        assert definition.default.constructor.__self__ is physical_type
+
+    onnx = ELEMENT_TYPES["onnx"]
+    assert onnx.params is ONNXModel.Params
+    assert onnx.default is not None
+    assert onnx.default.constructor.__self__ is ONNXModel
+
+    cable = ELEMENT_TYPES["cable"]
+    assert cable.params.__module__ == "peslite.components.cable"
+    assert cable.default is None
+    assert cable.selector == "model"
+    assert set(cable.models) == {"bergeron", "lumped"}
+    assert {model.constructor.__self__ for model in cable.models.values()} == {
+        BergeronCableModel, LumpedCableModel,
+    }
+    assert all(model.constructor.__func__ is Element.from_config.__func__
+               for model in cable.models.values())
+    assert all("Params" not in model.__dict__
+               for model in (BergeronCableModel, LumpedCableModel))
+
+
+def test_onnx_uses_the_general_element_assembly_boundary(monkeypatch):
+    class Runtime:
+        external = (SimpleNamespace(dtype=np.dtype(float), size=1),)
+        public = (SimpleNamespace(dtype=np.dtype(float), size=1),)
+
+        def __init__(self, _cfg):
+            pass
+
+        @staticmethod
+        def run(inputs, _hidden=()):
+            return [2.0 * inputs[0]], []
+
+    monkeypatch.setattr(onnx_component, "_ONNXInference", Runtime)
+    cfg = ONNXModel.Params(
+        model="unused.onnx",
+        inputs={"input": ["plant.signal"]},
+        outputs={"output": ["estimate"]},
+    )
+    element = ELEMENT_TYPES["onnx"]("estimator", cfg, {}, None)
+    ((target, port), source), = element.connections().items()
+
+    assert type(element) is ONNXModel
+    assert target is element.model
+    assert port == "input_0"
+    assert source == "plant.signal"
+
+    element.model.input.input_0 = 1.5
+    element.model.set_outputs(0.0)
+    assert element.signals() == {"estimator.estimate": 3.0}
+
+
+def test_passive_elements_share_the_general_element_boundary():
+    assert issubclass(Passive, Element)
+    assert SeriesRLC.__bases__ == (Passive,)
+    assert ParallelRLC.__bases__ == (Passive,)
+
+
+def test_passive_initialization_keeps_series_and_parallel_current_meanings():
+    series = SeriesRLC(R=1.0, L=2.0, C=3.0, i0=4.0, u0=5.0, phases=1)
+    parallel = ParallelRLC(R=1.0, L=2.0, C=3.0, i0=4.0, u0=5.0, phases=1)
+
+    assert (series.state.i, series.state.u_C, series.output.i) == (4.0, 5.0, 4.0)
+    assert (parallel.state.i_L, parallel.state.u_C, parallel.output.i) == (4.0, 5.0, 0.0)
+
+
+def test_zero_contribution_passive_values_use_the_absent_representation():
+    for zero, absent in (
+        (SeriesRLC(R=0.0, L=0.0, C=1.0, phases=1), SeriesRLC(C=1.0, phases=1)),
+        (ParallelRLC(R=1.0, C=0.0, phases=1), ParallelRLC(R=1.0, phases=1)),
+    ):
+        assert (zero.R, zero.L, zero.C) == (absent.R, absent.L, absent.C)
+        assert zero.state_names == absent.state_names
+        zero_model = peslite.Model({"component": zero}, {})
+        absent_model = peslite.Model({"component": absent}, {})
+        assert zero_model.state_labels() == absent_model.state_labels()
+        assert tuple(type(item).__name__ for item in zero._device_circuit.netlist.elements) == tuple(
+            type(item).__name__ for item in absent._device_circuit.netlist.elements
+        )
+
+
+def test_only_topologically_neutral_zero_values_are_absent():
+    assert (RLBranch().R, RLBranch().L) == (None, None)
+    assert Resistor(0.0).R is None
+    assert Capacitor(C=0.0).C == 0.0
+    assert ParallelRLC(R=0.0).R == 0.0
+    assert ParallelRLC(L=0.0).L == 0.0
+
+    series = SeriesRLC(C=1.0, phases=1)
+    parallel = ParallelRLC(R=1.0, phases=1)
+    assert not series.set_parameters(r=0.0, l=0.0)
+    assert not parallel.set_parameters(c=0.0)
+
+
+@pytest.mark.parametrize("component", (
+    SeriesRLC(C=0.0, phases=1),
+    ParallelRLC(L=0.0, phases=1),
+))
+def test_non_neutral_zero_storage_is_rejected_by_network_assembly(component):
+    with pytest.raises(ValueError, match="must be symmetric positive definite"):
+        peslite.Model({"component": component}, {})
 
 
 def test_electrical_ports_store_inward_current_and_numbered_names():
-    branch = RLBranch(0.1, 0.01)
+    branch = RLBranch(L=0.1, R=0.01)
 
     assert (branch.port1.component, branch.port1.name,
             branch.port1.voltage, branch.port1.current) == (
@@ -36,7 +181,7 @@ def test_electrical_ports_store_inward_current_and_numbered_names():
                 branch, "2", 0j, 0j,
             )
 
-    node = RCNode(0.1, 0.01)
+    node = Bus(0.1, 0.01)
     assert node.port.component is node
     assert node.port.name == "power"
     with pytest.raises(ValueError, match="scale must be positive"):
@@ -47,15 +192,12 @@ def test_inherited_branch_behavior_uses_the_declared_netlist_equations():
     class DerivedBranch(RLBranch):
         pass
 
-    branch = DerivedBranch(1.0, 0.0, i0=1.0, phases=1, unilateral=True)
+    branch = DerivedBranch(L=1.0, R=0.0, i0=1.0, phases=1)
     branch.port1.voltage, branch.port2.voltage = 0.0, 1.0
     branch.set_outputs(0.0)
 
     assert any(type(element).__name__ == "Inductor"
                for element in branch._device_circuit.netlist.elements)
-    if branch.commutation_margin() < 0.0:
-        branch.commutate(0.0)
-        branch.set_outputs(0.0)
     assert branch.output.i == 1.0
     assert branch.rhs(0.0) == (-1.0,)
     branch.open_breaker()
@@ -66,13 +208,47 @@ def test_inherited_branch_behavior_uses_the_declared_netlist_equations():
 
 
 def test_model_prepares_a_standalone_component_before_planning():
-    branch = RLBranch(1.0, 2.0, i0=3.0, phases=1)
+    branch = RLBranch(L=1.0, R=2.0, i0=3.0, phases=1)
     branch.port1.voltage, branch.port2.voltage = 5.0, 1.0
 
     model = peslite.Model({"branch": branch}, {})
 
     assert branch._device_circuit is not None
     assert model.rhs_list(0.0, [3.0]) == [-2.0]
+
+
+@pytest.mark.parametrize(
+    ("component", "states"),
+    [
+        (SeriesRLC(R=2.0, phases=1), ()),
+        (SeriesRLC(C=1.0e-3, phases=1), ("u_C",)),
+        (SeriesRLC(R=2.0, L=1.0e-3, C=2.0e-3, phases=1), ("i", "u_C")),
+        (ParallelRLC(R=2.0, phases=1), ()),
+        (ParallelRLC(L=1.0e-3, phases=1), ("i_L",)),
+        (ParallelRLC(R=2.0, L=1.0e-3, C=2.0e-3, phases=1), ("i_L", "u_C")),
+    ],
+)
+def test_series_and_parallel_rlc_share_the_netlist_model(component, states):
+    model = peslite.Model({"rlc": component}, {})
+
+    assert component.state_names == states
+    assert model.state_labels() == [f"rlc.{name}" for name in states]
+    assert tuple(item.state for item in component.storage) == states
+    model.rhs(0.0, model.get_initial_values())
+
+
+def test_rlc_constructors_accept_values_in_resistance_inductance_capacitance_order():
+    series = SeriesRLC(2.0, 1.0e-3, 2.0e-3)
+    parallel = ParallelRLC(3.0, 4.0e-3, 5.0e-3)
+    branch = RLBranch(6.0, 7.0e-3)
+    capacitor = Capacitor(8.0, 9.0e-3)
+    resistor = Resistor(10.0)
+
+    assert (series.R, series.L, series.C) == (2.0, 1.0e-3, 2.0e-3)
+    assert (parallel.R, parallel.L, parallel.C) == (3.0, 4.0e-3, 5.0e-3)
+    assert (branch.R, branch.L, branch.C) == (6.0, 7.0e-3, None)
+    assert (capacitor.R, capacitor.L, capacitor.C) == (8.0, None, 9.0e-3)
+    assert (resistor.R, resistor.L, resistor.C) == (10.0, None, None)
 
 
 def test_unit_delegates_sampling_to_adc_and_actuation_to_bridge():
@@ -102,7 +278,7 @@ def test_unit_delegates_sampling_to_adc_and_actuation_to_bridge():
     (1, 24.0, 5.0, 120.0), (3, 3.0 + 4.0j, 2.0 - 1.0j, 3.0),
 ])
 def test_port_power_reuses_the_declared_energy_convention(phases, voltage, current, expected):
-    branch = RLBranch(0.1, 0.01, phases=phases)
+    branch = RLBranch(L=0.1, R=0.01, phases=phases)
     branch.port1.voltage = branch.port2.voltage = voltage
     branch.port1.current = current
     branch.port2.current = -current
@@ -213,18 +389,3 @@ def test_duty_register_states_are_owned_by_pwm():
         assert {f"vsc.pwm.{part}d_{phase}" for phase in "abc"} <= names
     assert not any(".clock." in name or "pending." in name or "computation_delay" in name
                    for name in names)
-
-
-def test_components_import_only_control_solver_and_themselves():
-    allowed = {"components", "control", "defaults", "solver"}
-    for path in COMPONENTS.glob("*.py"):
-        imported = set()
-        rel = path.relative_to(COMPONENTS.parent).with_suffix("")
-        here = list(rel.parts[:-1])
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ImportFrom) and node.level:
-                base = here[:len(here) - (node.level - 1)]
-                target = base + (node.module.split(".") if node.module else [])
-                if target:
-                    imported.add(target[0])
-        assert imported <= allowed, f"{path.name} imports {sorted(imported - allowed)}"

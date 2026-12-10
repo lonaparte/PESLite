@@ -1,183 +1,263 @@
-"""Ideal AC and scalar DC sources connected through the component network."""
+"""AC/DC voltage and current sources."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import field, replace
 from typing import Any, Callable, ClassVar, Optional
 
 from ..solver.energy import Port, StoragePort
-from ..solver.model import Bag, ConfigError, Empty
-from .network import Element, NetworkComponent, _phase_convention, register_component_type
+from ..solver.model import Empty, record_type
+from ..assembly.elements import Element, _phase_convention
+from .passive import RLBranch
 
-__all__ = ["ACVoltageSource", "VoltageSource"]
+__all__ = [
+    "VoltageSource", "ACVoltageSource", "DCVoltageSource",
+    "CurrentSource", "ACCurrentSource", "DCCurrentSource",
+]
 
 
-class _SourceOutput(Bag):
-    __slots__ = ("e_g", "phi", "theta")
-
-
-class ACVoltageSource(NetworkComponent):
-    """Ideal single- or three-phase AC voltage source.
-
-    Three phases use ``E exp(j (w0 t + phi(t)))``; one phase uses its real cosine.
-    ``w0`` is in rad/s, ``e_peak`` in V and ``phi(t)`` is the relative angle in rad.
-    """
+class VoltageSource(Element):
+    """Common ideal voltage source and its existing series R-L branch."""
 
     state_names: ClassVar[tuple[str, ...]] = ()
     outputs_need_inputs: ClassVar[bool] = False
     storage: ClassVar[tuple[StoragePort, ...]] = ()
     has_source: ClassVar[bool] = True
-
-    def __init__(self, w0: float, e_peak: float,
-                 phi: Optional[Callable[[float], float]] = None, *, phases: int = 3) -> None:
+    def __init__(self, output: Any, *, R: float = 0.0, L: float | None = None,
+                 phases: int, breakable: bool) -> None:
         self.power_scale, zero, _ = _phase_convention(phases)
-        self.w0, self.e_peak, self.phases = w0, e_peak, phases
-        self.phi = phi
+        self.phases = phases
         self.state = Empty()
         self.input = Empty()
-        self.output = _SourceOutput()
-        self.output.e_g = zero
-        self.port = Port(
+        self.output = output
+        self.emf_port = Port(
             self, "power", voltage=zero, current=zero,
-            scale=self.power_scale, electrical_domain="ac",
+            scale=self.power_scale,
         )
-        self.ports = (self.port,)
-        self._output_equation = (self._set_three_phase_outputs if phases == 3
-                                 else self._set_single_phase_outputs)
-        if type(self).set_outputs is ACVoltageSource.set_outputs:
-            self.set_outputs = self._output_equation
+        self.ports = (self.emf_port,)
+        self.branch = RLBranch(R=R, L=L, phases=phases, breakable=breakable)
+        self.port = self.branch.port2
+
+    def set_parameters(self, *, voltage: float,
+                       r: float, l: float | None) -> bool:
+        """Apply source voltage and impedance through the shared parameter path."""
+        self.voltage = voltage
+        return self.branch.set_parameters(r=r, l=l)
+
+    def declare(self, nb, node, value=None):
+        """Declare the ideal source, using its output unless a bound value is supplied."""
+        from ..solver import netlist as nl
+
+        return nb.add(nl.VoltageSource(
+            node, None,
+            nb.value(self.output, "voltage") if value is None else value,
+        ))
+
+    def network(self, nb) -> None:
+        self.declare(nb, nb.node(self.emf_port))
+        nb.supplies(self)
+
+    def subsystems(self) -> dict[str, Any]:
+        return {self.name: self, f"{self.name}.branch": self.branch}
+
+    def port_bindings(self) -> tuple[tuple[str, Port], ...]:
+        internal = f"{self.name}.source"
+        return ((internal, self.emf_port),
+                (internal, self.branch.port1),
+                (self.bus, self.port))
+
+    def output_bindings(self) -> dict[str, tuple[Any, str]]:
+        return {f"{self.name}.i": (self.branch, "i")}
+
+    def signals(self) -> dict[str, float | complex]:
+        return {
+            f"{self.name}.i": self.branch.output.i,
+            **super().signals(),
+        }
+
+
+class ACVoltageSource(VoltageSource):
+    """Single- or three-phase sinusoidal voltage source behind a series R-L branch."""
+
+    class Params:
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        l: float = field(metadata={"quantity": "inductance", "aliases": ("x_pu",),
+                                   "exclusive_minimum": 0.0})
+        r: float = field(default=0.0, metadata={"quantity": "resistance", "minimum": 0.0})
+        v: float | None = field(default=None, metadata={"quantity": "voltage", "finite": True})
+        f: float | None = field(default=None, metadata={"exclusive_minimum": 0.0})
+        angle: float = field(default=0.0, metadata={"finite": True})
+
+        def resolved(self, base: Any, *, defaults: set[str] | None = None) -> "ACVoltageSource.Params":
+            derived = {name for name in ("v", "f") if getattr(self, name) is None}
+            if defaults is not None:
+                defaults.update(derived)
+            return replace(
+                self,
+                v=base.v_phase_peak if self.v is None else self.v,
+                f=base.f0 if self.f is None else self.f,
+            )
+
+    Output = record_type("ACVoltageSourceOutput", ("voltage", "phi", "theta"))
+    signal_fields = {"angle": "phi"}
+
+    def __init__(self, w0: float, e_peak: float,
+                 phi: Optional[Callable[[float], float]] = None, *,
+                 R: float = 0.0, L: float | None = None, phases: int = 3,
+                 breakable: bool = True) -> None:
+        _scale, zero, _ = _phase_convention(phases)
+        self.w0, self.voltage = w0, 0.0
+        self.phase = None
+        self.waveform = ((lambda angle: complex(math.cos(angle), math.sin(angle)))
+                         if phases == 3 else math.cos)
+        super().__init__(
+            self.Output(voltage=zero, phi=0.0, theta=0.0),
+            R=R, L=L, phases=phases, breakable=breakable,
+        )
+        self.set_parameters(voltage=e_peak, r=R, l=L, phase=phi)
+
+    def set_parameters(self, *, voltage: float, r: float,
+                       l: float | None, phase: Optional[Callable[[float], float]]) -> bool:
+        """Apply the AC magnitude, phase law and series impedance."""
+        self.phase = phase
+        return super().set_parameters(voltage=voltage, r=r, l=l)
 
     def set_outputs(self, t: float) -> None:
-        """Evaluate the phase representation selected when the source was constructed."""
-        self._output_equation(t)
-
-    def _set_single_phase_outputs(self, t: float) -> None:
-        phi = self.phi(t) if self.phi is not None else 0.0
+        phi = self.phase(t) if self.phase is not None else 0.0
         theta = self.w0 * t + phi
-        out = self.output
-        out.phi = phi
-        out.theta = theta
-        out.e_g = self.e_peak * math.cos(theta)
-
-    def _set_three_phase_outputs(self, t: float) -> None:
-        phi = self.phi(t) if self.phi is not None else 0.0
-        theta = self.w0 * t + phi
-        out = self.output
-        out.phi = phi
-        out.theta = theta
-        out.e_g = complex(self.e_peak * math.cos(theta), self.e_peak * math.sin(theta))
+        self.output.phi = phi
+        self.output.theta = theta
+        self.output.voltage = self.voltage * self.waveform(theta)
 
     @classmethod
     def uses_standard_outputs(cls, method: Any) -> bool:
-        """Whether ``method`` is one of the built-in phase-specialized source equations."""
-        return getattr(method, "__func__", None) in (
-            cls.set_outputs, cls._set_single_phase_outputs, cls._set_three_phase_outputs,
-        )
+        return getattr(method, "__func__", None) is cls.set_outputs
 
     def cpp_output_stage(self, generator: Any, method: Any):
-        """Use the configured native source scenario for the built-in waveform."""
         return (generator.source_output_lines(self)
                 if self.uses_standard_outputs(method) else None)
 
-    def rhs(self, t: float):
-        return ()
 
-    def voltage(self, t: float) -> complex | float:
-        """Evaluate and return the source's selected output equation."""
-        self._output_equation(t)
-        return self.output.e_g
+class DCVoltageSource(VoltageSource):
+    """Constant DC voltage source behind a series resistance."""
 
-    def network(self, nb):
-        """Declare an ideal voltage source from the port to ground."""
-        from ..solver import netlist as nl
+    class Params:
+        bus: str = field(metadata={"connection": True, "runtime": False})
+        v: float = field(metadata={"quantity": "voltage", "finite": True})
+        r: float = field(metadata={"quantity": "resistance", "exclusive_minimum": 0.0})
 
-        nb.add(nl.VoltageSource(
-            nb.node(self.port), None, nb.value(self.output, "e_g")
-        ))
-        nb.supplies(self)
+    type = "voltage_source"
+
+    Output = record_type("DCVoltageSourceOutput", ("voltage",))
+
+    def __init__(self, voltage: float, *, R: float = 0.0,
+                 breakable: bool = False) -> None:
+        super().__init__(
+            self.Output(voltage=0.0), R=R, phases=1,
+            breakable=breakable,
+        )
+        self.set_parameters(voltage=voltage, r=R, l=None)
+
+    @property
+    def voltage(self) -> float:
+        return self.output.voltage
+
+    @voltage.setter
+    def voltage(self, value: float) -> None:
+        self.output.voltage = value
 
 
-
-class _VoltageSourceOutput(Bag):
-    __slots__ = ("i",)
-
-
-class _VoltageSourceModel(NetworkComponent):
-    """Scalar voltage source behind a series resistance."""
+class CurrentSource(Element):
+    """Common ideal current source connected from ground into its power port."""
 
     state_names: ClassVar[tuple[str, ...]] = ()
     outputs_need_inputs: ClassVar[bool] = False
     storage: ClassVar[tuple[StoragePort, ...]] = ()
+    has_source: ClassVar[bool] = True
+    signal_fields = {"i": "current"}
 
-    def __init__(self, voltage: float, resistance: float) -> None:
-        self.voltage, self.resistance = voltage, resistance
+    def __init__(self, output: Any, *, phases: int) -> None:
+        self.power_scale, zero, _ = _phase_convention(phases)
+        self.phases = phases
         self.state = Empty()
         self.input = Empty()
-        self.output = _VoltageSourceOutput(i=0.0)
+        self.output = output
         self.port = Port(
-            self, "power", voltage=0.0, current=0.0,
-            electrical_domain="dc"
+            self, "power", voltage=zero, current=zero,
+            scale=self.power_scale,
         )
         self.ports = (self.port,)
 
-    def network(self, nb):
-        """Declare the source and its series resistance."""
+    def set_parameters(self, *, current: float) -> bool:
+        """Apply the commanded source current."""
+        previous = self.current
+        self.current = current
+        return previous != self.current
+
+    def declare(self, nb, node, value=None):
+        """Declare positive current, using its output unless a bound value is supplied."""
         from ..solver import netlist as nl
 
-        inner = nb.internal()
-        nb.add(nl.Resistor(nb.node(self.port), inner, self.resistance))
-        nb.add(nl.VoltageSource(
-            inner, None, nb.function(lambda _t: self.voltage)
+        return nb.add(nl.CurrentSource(
+            None, node,
+            nb.value(self.output, "current") if value is None else value,
         ))
-        nb.port_output(self, "i", self.port, "current")
-        nb.losses(self)
+
+    def network(self, nb) -> None:
+        self.declare(nb, nb.node(self.port))
         nb.supplies(self)
 
 
-@register_component_type
-class VoltageSource(Element):
-    """Scalar named-bus voltage source behind a positive series resistance."""
+class ACCurrentSource(CurrentSource):
+    """Single- or three-phase sinusoidal current source."""
 
-    @dataclass(frozen=True, kw_only=True)
-    class Params:
-        type: str = "voltage_source"
-        bus: str
-        v: float
-        r: float
+    Output = record_type("ACCurrentSourceOutput", ("current", "phi", "theta"))
+    signal_fields = {"i": "current", "angle": "phi"}
 
-        _quantities = {"v": "voltage", "r": "resistance"}
+    def __init__(self, w0: float, i_peak: float,
+                 phi: Optional[Callable[[float], float]] = None, *,
+                 phases: int = 3) -> None:
+        _scale, zero, _ = _phase_convention(phases)
+        self.w0, self.current = w0, 0.0
+        self.phase = None
+        self.waveform = ((lambda angle: complex(math.cos(angle), math.sin(angle)))
+                         if phases == 3 else math.cos)
+        super().__init__(
+            self.Output(current=zero, phi=0.0, theta=0.0),
+            phases=phases,
+        )
+        self.set_parameters(current=i_peak, phase=phi)
 
-        def __post_init__(self) -> None:
-            if not math.isfinite(self.v):
-                raise ConfigError(f"v must be finite, got {self.v}")
-            if not math.isfinite(self.r) or self.r <= 0.0:
-                raise ConfigError(f"r must be finite and positive, got {self.r}")
+    def set_parameters(self, *, current: float,
+                       phase: Optional[Callable[[float], float]]) -> bool:
+        """Apply the AC magnitude and optional phase law."""
+        self.phase = phase
+        return super().set_parameters(current=current)
 
-    type = "voltage_source"
+    def set_outputs(self, t: float) -> None:
+        phi = self.phase(t) if self.phase is not None else 0.0
+        theta = self.w0 * t + phi
+        self.output.phi = phi
+        self.output.theta = theta
+        self.output.current = self.current * self.waveform(theta)
 
-    def __init__(self, name: str, cfg: Any, buses: dict, p: Any) -> None:
-        if buses[cfg.bus].phases != 1:
-            raise ConfigError("a scalar voltage source needs a single-phase bus")
-        self.name, self.cfg = name, cfg
-        self.source = _VoltageSourceModel(cfg.v, cfg.r)
 
-    def subsystems(self) -> dict[str, Any]:
-        return {self.name: self.source}
+class DCCurrentSource(CurrentSource):
+    """Constant DC current source."""
 
-    @staticmethod
-    def connections() -> dict:
-        return {}
+    Output = record_type("DCCurrentSourceOutput", ("current",))
 
-    def port_bindings(self) -> tuple[tuple[str, Port], ...]:
-        return ((self.cfg.bus, self.source.port),)
+    def __init__(self, current: float) -> None:
+        super().__init__(
+            self.Output(current=0.0), phases=1,
+        )
+        self.set_parameters(current=current)
 
-    def signals(self) -> dict[str, float]:
-        return {f"{self.name}.i": self.source.output.i}
+    @property
+    def current(self) -> float:
+        return self.output.current
 
-    def retune(self, cfg: Any) -> bool:
-        changed = self.cfg.r != cfg.r
-        self.cfg = cfg
-        self.source.voltage, self.source.resistance = cfg.v, cfg.r
-        return changed
-
+    @current.setter
+    def current(self, value: float) -> None:
+        self.output.current = value
