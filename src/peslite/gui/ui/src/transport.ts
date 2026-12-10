@@ -23,7 +23,7 @@ export type CsvResponse = {
 export type RunStatus = { running: boolean; exitCode: number | null; path: string; log: string };
 export type DebugOperation = {
   kind: 'connect' | 'disconnect' | 'set'; source: string; target: string;
-  path: string; value: unknown;
+  path: string; value: unknown; scope?: string;
 };
 export type DebugPreview = {
   modelPath: string; modelText: string; preview: PreviewResponse;

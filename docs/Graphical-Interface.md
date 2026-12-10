@@ -43,6 +43,7 @@ The preview provides:
 - tabs for the circuit and detailed Unit or subsystem views;
 - collapsible groups, named ports and orthogonal connections;
 - source navigation from displayed objects and source-located diagnostics;
+- component and connection details while Ctrl (or Command on macOS) is held over them;
 - zoom, pan and fit controls;
 - an event timeline that shows connect and disconnect states at the selected time.
 
@@ -50,6 +51,10 @@ A `.pesdbg` file opens the referenced model with its added and removed control c
 running it uses the same source and report format as [`peslite debug`](Debugging.md).
 Opening a debug `report.json` shows its findings and can start the same accepted-step zoom or
 inside-out loop-test commands exposed by the CLI.
+
+The information card follows the pointer, or the keyboard focus when using Tab, and shows the
+definition path, parameters, ports, connections, events and active debug overrides. Releasing
+the modifier or moving away closes it.
 
 Simulation-file and view notation is defined in
 [Simulation Files](Simulation-Files.md#interface-views).

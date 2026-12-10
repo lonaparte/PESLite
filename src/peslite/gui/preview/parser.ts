@@ -1,6 +1,6 @@
 import type {
   Diagnostic, EventSegment, GraphEdge, GraphEvent, GraphGroup, GraphNode, GraphView,
-  ParameterBlock, PESModel, SourceLocation, SourceRange,
+  NodeDefinition, ParameterBlock, PESModel, SourceLocation, SourceRange,
 } from './types.js';
 import { NAME, PARAMETER_DOMAINS, PATH, QUOTED_KEY } from './grammar.js';
 
@@ -25,6 +25,13 @@ interface ParameterSection { kind: 'parameters'; line: number; end: number }
 type Section = ViewSection | ParameterSection;
 type LineSpan = [number, number];
 interface SourceLine { text: string; line: number }
+interface MappingDefinition {
+  name: string;
+  path: string;
+  depth: number;
+  value: Value;
+  definition: NodeDefinition;
+}
 
 function loc(line: number, column = 1): SourceLocation { return { line, column }; }
 function range(line: number, start = 1, end = start + 1): SourceRange {
@@ -251,6 +258,56 @@ function parseYamlMapping(lines: SourceLine[], diagnostics: Diagnostic[]): Parse
     return result;
   }
   return { value: relevant.length ? read(indent(relevant[0].text)) : {}, keyLines };
+}
+
+function displayLines(source: string, inline = false): string[] {
+  const rows = source.split(/\r\n|\n|\r/);
+  if (inline && rows.length === 1) {
+    const text = stripComment(rows[0]);
+    const at = colonOutsideFlow(text);
+    const value = at < 0 ? '' : text.slice(at + 1).trim();
+    return value && value !== '{}' ? [value] : [];
+  }
+  const body = rows.slice(1).map(stripComment).filter(text => text.trim());
+  if (!body.length) return [];
+  const level = Math.min(...body.map(indent));
+  return body.map(text => text.slice(level).trimEnd());
+}
+
+/** Index every YAML mapping entry once so graph nodes never need to parse source text again. */
+function mappingDefinitions(domain: string, parsed: ParsedMapping, end: number,
+                            lines: readonly string[]): MappingDefinition[] {
+  const result: MappingDefinition[] = [];
+  const visit = (mapping: Mapping, parent: string, parentEnd: number, depth: number): void => {
+    const locations = [...(parsed.keyLines.get(mapping) || [])].sort((a, b) => a[1] - b[1]);
+    locations.forEach(([name, start], index) => {
+      const stop = index + 1 < locations.length ? locations[index + 1][1] - 1 : parentEnd;
+      const value = mapping[name];
+      const path = `${parent}.${name}`;
+      const source = lines.slice(start - 1, stop).join('\n');
+      result.push({ name, path, depth, value, definition: {
+        path, range: { start: loc(start), end: loc(stop, (lines[stop - 1] || '').length + 1) },
+        parameters: displayLines(source, start === stop),
+      } });
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        visit(value as Mapping, path, stop, depth + 1);
+      }
+    });
+  };
+  visit(parsed.value, domain, end, 1);
+  return result;
+}
+
+function nativeDefinition(block: ParameterBlock,
+                          blocks: ReadonlyMap<string, ParameterBlock>): NodeDefinition {
+  const excluded = block.children.map(id => blocks.get(id)?.range)
+    .filter((item): item is SourceRange => item !== undefined);
+  const rows = block.source.split(/\r\n|\n|\r/).filter((_text, index) => {
+    const line = block.range.start.line + index;
+    return index === 0 || !excluded.some(item =>
+      line >= item.start.line && line <= item.end.line);
+  });
+  return { range: block.range, parameters: displayLines(rows.join('\n')) };
 }
 
 /** Split a schematic path into node references and -- / -> separators. */
@@ -572,6 +629,7 @@ export function parsePES(text: string): PESModel {
   const globals: ParameterBlock[] = [];
   const settings = new Map<string, ParsedMapping>();
   const settingLines = new Map<string, number>();
+  const definitions: MappingDefinition[] = [];
   const assigned = viewSpans(sections, lines);
   for (const section of sections) {
     if (section.kind === 'view') {
@@ -598,8 +656,10 @@ export function parsePES(text: string): PESModel {
           continue;
         }
         const mapping = (value || {}) as Mapping;
-        settings.set(name, { value: mapping, keyLines: parsed.keyLines });
+        const setting = { value: mapping, keyLines: parsed.keyLines };
+        settings.set(name, setting);
         settingLines.set(name, start);
+        definitions.push(...mappingDefinitions(name, setting, end, lines));
         globals.push({ id: `global:${name}`, name, type: 'global',
           source: lines.slice(start - 1, end).join('\n'),
           range: { start: loc(start), end: loc(end, (lines[end - 1] || '').length + 1) },
@@ -632,6 +692,37 @@ export function parsePES(text: string): PESModel {
       unit.controllerType = controllerType;
       unit.parameterBlock = definition.id;
     }
+  }
+  const blocks = new Map(views.flatMap(view => view.parameters).map(block => [block.id, block]));
+  const choose = (candidates: MappingDefinition[]): MappingDefinition | undefined => {
+    if (!candidates.length) return undefined;
+    const depth = Math.min(...candidates.map(item => item.depth));
+    const nearest = candidates.filter(item => item.depth === depth);
+    return nearest.length === 1 ? nearest[0] : undefined;
+  };
+  for (const view of views) for (const node of view.nodes) {
+    const written = node.parameterBlock ? blocks.get(node.parameterBlock) : undefined;
+    if (written) {
+      node.definition = nativeDefinition(written, blocks);
+      continue;
+    }
+    let candidate: MappingDefinition | undefined;
+    if (view === circuit) {
+      candidate = choose(definitions.filter(item => item.depth === 1 && item.name === node.name));
+    } else {
+      const owner = choose(definitions.filter(item => item.depth === 1 && item.name === view.name));
+      if (owner) candidate = choose(definitions.filter(item => item.name === node.name &&
+        item.path.startsWith(owner.path + '.')));
+    }
+    if (!candidate) continue;
+    node.definition = candidate.definition;
+    const values = candidate.value && typeof candidate.value === 'object' &&
+      !Array.isArray(candidate.value) ? candidate.value as Mapping : undefined;
+    if (!node.type && typeof values?.type === 'string') node.type = values.type;
+    if (!node.type && view !== circuit) node.type = candidate.name;
+    const control = values?.ctrl && typeof values.ctrl === 'object' && !Array.isArray(values.ctrl) ?
+      values.ctrl as Mapping : undefined;
+    if (!node.controllerType && typeof control?.type === 'string') node.controllerType = control.type;
   }
   const simulation = settings.get('simulation')?.value || {};
   const duration = typeof simulation.t_end === 'number' ? simulation.t_end : NaN;

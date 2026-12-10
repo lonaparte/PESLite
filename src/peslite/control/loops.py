@@ -598,7 +598,8 @@ class SyncLaw(Loop):
             self._measure_power = self._filtered_power
         else:
             self._measure_power = self._instantaneous_power
-        self._shared_blocks = frozenset(self._state_blocks.values())
+        # Names remain stable when the native exporter copies a loop and its blocks.
+        self._shared_blocks = frozenset(self._state_blocks)
 
     @staticmethod
     def _instantaneous_power(voltage, current):
@@ -642,8 +643,8 @@ class SyncLaw(Loop):
 
     def _rotate(self, voltage, v_ref, p, q):
         """Advance the shared frame while holding the concrete law's own states."""
-        for block in self._state_blocks.values():
-            if block not in self._shared_blocks:
+        for name, block in self._state_blocks.items():
+            if name not in self._shared_blocks:
                 block.hold()
         frame = self.angle.state
         magnitude = abs(voltage * _into(frame))

@@ -17,6 +17,13 @@ export interface ParameterBlock {
   parent?: string;
   children: string[];
 }
+export interface NodeDefinition {
+  /** Canonical path in the simulation file, when the definition comes from a parameter domain. */
+  path?: string;
+  /** Source range and display-ready parameter lines resolved by the parser. */
+  range: SourceRange;
+  parameters: string[];
+}
 export interface GraphNode {
   id: string;
   name: string;
@@ -26,6 +33,9 @@ export interface GraphNode {
   source: SourceRange;
   ports: string[];
   parameterBlock?: string;
+  definition?: NodeDefinition;
+  /** Host-provided remarks such as debug overrides. */
+  notes?: string[];
 }
 export interface GraphEdge {
   id: string;

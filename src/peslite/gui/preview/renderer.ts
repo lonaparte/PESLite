@@ -1,3 +1,4 @@
+import { edgeInfo, nodeInfo } from './info.js';
 import { parsePES } from './parser.js';
 import { layoutView, normalizeLayout } from './layout.js';
 import { chooseSides, pathData, routeEdge } from './routing.js';
@@ -41,9 +42,11 @@ interface Endpoint { key: string; group: boolean; point: LayoutNode }
 interface DragState {
   pointer: number; startX: number; startY: number; ids: string[];
   base: Map<string, NodeOffset>; positions: Map<string, { x: number; y: number }>;
-  scale: number; moved: boolean;
+  scale: number; moved: boolean; activate: () => void;
 }
 interface PanState { pointer: number; x: number; y: number; panX: number; panY: number }
+type InfoTarget = { element: SVGElement } &
+  ({ kind: 'node'; node: GraphNode } | { kind: 'edge'; edge: GraphEdge });
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
   const result = document.createElement(tag);
@@ -62,6 +65,9 @@ function button(label: string, action: () => void, className?: string): HTMLButt
   result.textContent = label;
   result.addEventListener('click', action);
   return result;
+}
+function pick(rect: { left: number; top: number; width: number; height: number }) {
+  return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
 }
 function formatTime(value: number): string { return Number(value.toPrecision(5)).toString(); }
 function clamp(value: number, minimum: number, maximum: number): number {
@@ -148,6 +154,17 @@ const STYLES = `
 .pes-preview .pp-diagnostics-warning { background:#fff8e1; color:#6f5200; }
 .pes-preview .pp-diagnostics button { border:0; background:none; color:inherit; padding:0 3px; text-align:left; }
 .pes-preview .pp-empty { padding:28px; color:#647887; }
+.pes-preview .pp-hint { color:#6b7f90; font-size:11px; white-space:nowrap; }
+.pes-preview .pp-info { position:absolute; z-index:5; max-width:380px; min-width:180px; padding:8px 10px;
+  background:#fff; border:1px solid #9cc0d8; border-radius:7px; box-shadow:0 6px 18px rgba(20,60,90,.18);
+  pointer-events:none; font-size:12px; line-height:1.45; }
+.pes-preview .pp-info[hidden] { display:none; }
+.pes-preview .pp-info-title { font-weight:700; color:#174564; margin-bottom:4px; overflow-wrap:anywhere; }
+.pes-preview .pp-info-rows { display:grid; grid-template-columns:auto 1fr; gap:1px 10px; margin:0; }
+.pes-preview .pp-info-rows dt { color:#60778a; }
+.pes-preview .pp-info-rows dd { margin:0; overflow-wrap:anywhere; }
+.pes-preview .pp-info pre { font:11px/1.45 ui-monospace,monospace; margin:6px 0 0; padding:6px 8px;
+  white-space:pre-wrap; background:#f5f9fc; border-radius:5px; }
 `;
 
 class Renderer implements PESPreviewInstance {
@@ -172,6 +189,16 @@ class Renderer implements PESPreviewInstance {
   private panDrag: PanState | null = null;
   private suppressClickUntil = 0;
   private destroyed = false;
+  private viewport: HTMLDivElement | null = null;
+  private infoCard: HTMLDivElement | null = null;
+  private hovered: InfoTarget | null = null;
+  private focused: InfoTarget | null = null;
+  private shown: InfoTarget | null = null;
+  private inspecting = false;
+  private pointer: { x: number; y: number } | null = null;
+  private readonly onModifierKey = (event: KeyboardEvent) =>
+    this.setInspecting(event.ctrlKey || event.metaKey);
+  private readonly onWindowBlur = () => this.setInspecting(false);
 
   constructor(container: HTMLElement, options: PESPreviewOptions = {}) {
     if (!container || typeof container.appendChild !== 'function') {
@@ -186,6 +213,9 @@ class Renderer implements PESPreviewInstance {
     stylesheet.textContent = STYLES;
     this.root.appendChild(stylesheet);
     container.appendChild(this.root);
+    document.addEventListener?.('keydown', this.onModifierKey);
+    document.addEventListener?.('keyup', this.onModifierKey);
+    if (typeof window !== 'undefined') window.addEventListener?.('blur', this.onWindowBlur);
     this.render();
   }
 
@@ -248,6 +278,10 @@ class Renderer implements PESPreviewInstance {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    document.removeEventListener?.('keydown', this.onModifierKey);
+    document.removeEventListener?.('keyup', this.onModifierKey);
+    if (typeof window !== 'undefined') window.removeEventListener?.('blur', this.onWindowBlur);
+    this.shown?.element.removeAttribute?.('aria-describedby');
     this.root.remove();
     this.graphSvg = null;
     this.layouts.clear();
@@ -308,6 +342,9 @@ class Renderer implements PESPreviewInstance {
     strip.appendChild(button('›', () => scroll(220), 'pp-arrow'));
     toolbar.appendChild(strip);
     const tools = element('div', 'pp-tools');
+    const hint = element('span', 'pp-hint');
+    hint.textContent = 'Hold Ctrl over a block for details';
+    tools.appendChild(hint);
     tools.appendChild(button('−', () => this.changeZoom(1 / 1.18)));
     tools.appendChild(button('+', () => this.changeZoom(1.18)));
     tools.appendChild(button('Fit', () => {
@@ -441,6 +478,8 @@ class Renderer implements PESPreviewInstance {
     this.activeView = view;
     this.activeLayout = this.layouts.get(view.name)!;
     const viewport = element('div', 'pp-viewport');
+    this.viewport = viewport;
+    this.hovered = this.focused = this.shown = null;
     const picture = svg('svg', { class: 'pp-svg', role: 'img', 'aria-label': `${view.name} schematic`,
       preserveAspectRatio: 'xMidYMin meet' });
     this.graphSvg = picture;
@@ -456,10 +495,17 @@ class Renderer implements PESPreviewInstance {
         panX: this.pan.x, panY: this.pan.y };
       picture.setPointerCapture(event.pointerId);
     });
-    picture.addEventListener('pointermove', event => this.movePointer(event));
-    picture.addEventListener('pointerup', event => this.endPointer(event.pointerId));
-    picture.addEventListener('pointercancel', event => this.endPointer(event.pointerId));
-    viewport.appendChild(picture); this.root.appendChild(viewport);
+    picture.addEventListener('pointermove', event => { this.movePointer(event); this.trackPointer(event); });
+    picture.addEventListener('pointerleave', () => { this.hovered = null; this.updateInfo(); });
+    picture.addEventListener('pointerup', event => this.endPointer(event.pointerId, true));
+    picture.addEventListener('pointercancel', event => this.endPointer(event.pointerId, false));
+    viewport.appendChild(picture);
+    const card = element('div', 'pp-info');
+    card.id = this.markerId.replace('arrow', 'info');
+    card.setAttribute('role', 'tooltip');
+    card.hidden = true;
+    this.infoCard = card;
+    viewport.appendChild(card); this.root.appendChild(viewport);
   }
 
   private drawScene(view: GraphView): void {
@@ -497,13 +543,15 @@ class Renderer implements PESPreviewInstance {
       const label = svg('text', { class: 'pp-group-text', x: String(box.x + 9),
         y: String(box.y + (folded ? 27 : 19)) });
       label.textContent = `${folded ? '⊞' : '⊟'} ${group.name}`; item.appendChild(label);
-      item.addEventListener('pointerdown', event => this.beginDrag(event, this.groupNodes(group, groupsById)));
-      item.addEventListener('click', () => {
+      const toggle = () => {
         if (Date.now() < this.suppressClickUntil) return;
         const key = `${view.name}:${group.id}`;
         if (folded) this.collapsedGroups.delete(key); else this.collapsedGroups.add(key);
         this.render();
-      });
+      };
+      item.addEventListener('pointerdown', event =>
+        this.beginDrag(event, this.groupNodes(group, groupsById), toggle));
+      item.addEventListener('click', toggle);
       scene.appendChild(item);
     }
     const disconnected = new Set(this.model.timeline[segmentAt(this.model.timeline, this.time)]?.disconnected || []);
@@ -534,6 +582,7 @@ class Renderer implements PESPreviewInstance {
           }
         });
       }
+      this.inspectable(line, { kind: 'edge', edge, element: line });
       scene.appendChild(line);
       if (!from.group && edge.fromPort) ports.set(`${edge.from}:${edge.fromPort}`, { anchor: a, label: edge.fromPort });
       if (!to.group && edge.toPort) ports.set(`${edge.to}:${edge.toPort}`, { anchor: b, label: edge.toPort });
@@ -554,12 +603,12 @@ class Renderer implements PESPreviewInstance {
         type.textContent = node.controllerType ? `${node.type}, ${node.controllerType}` : node.type;
         item.appendChild(type);
       }
-      item.addEventListener('pointerdown', event => this.beginDrag(event, [node.id]));
       const select = () => {
         if (Date.now() < this.suppressClickUntil) return;
         this.options.onNodeSelect?.(node, view.name);
         if (!this.navigate(node.name)) this.options.onSourceSelect?.(node.source.start);
       };
+      item.addEventListener('pointerdown', event => this.beginDrag(event, [node.id], select));
       item.addEventListener('click', select);
       item.addEventListener('keydown', event => {
         if (event.key === 'Enter' || event.key === ' ') {
@@ -567,10 +616,82 @@ class Renderer implements PESPreviewInstance {
           select();
         }
       });
+      this.inspectable(item, { kind: 'node', node, element: item });
       scene.appendChild(item);
     }
     for (const { anchor, label } of ports.values()) this.drawPort(scene, anchor, label);
     picture.appendChild(scene);
+  }
+
+  private inspectable(item: SVGElement, target: InfoTarget): void {
+    item.addEventListener('pointerenter', event => { this.hovered = target; this.trackPointer(event); });
+    item.addEventListener('pointerleave', () => {
+      if (this.hovered?.element !== item) return;
+      this.hovered = null; this.updateInfo();
+    });
+    item.addEventListener('focus', () => { this.focused = target; this.updateInfo(); });
+    item.addEventListener('blur', () => {
+      if (this.focused?.element !== item) return;
+      this.focused = null; this.updateInfo();
+    });
+  }
+
+  private trackPointer(event: PointerEvent): void {
+    this.pointer = { x: event.clientX, y: event.clientY };
+    this.inspecting = !!(event.ctrlKey || event.metaKey);
+    this.updateInfo();
+  }
+
+  private setInspecting(active: boolean): void {
+    if (active === this.inspecting) return;
+    this.inspecting = active; this.updateInfo();
+  }
+
+  private updateInfo(): void {
+    const card = this.infoCard, view = this.activeView;
+    if (!card) return;
+    const target = this.inspecting && !this.drag?.moved ? this.hovered || this.focused : null;
+    if (target === this.shown) { if (target) this.placeInfo(); return; }
+    this.shown?.element.removeAttribute?.('aria-describedby');
+    this.shown = target;
+    if (!view || !target) { card.hidden = true; return; }
+    const info = target.kind === 'node' ? nodeInfo(this.model, view, target.node, this.time) :
+      edgeInfo(this.model, view, target.edge, this.time);
+    while (card.lastElementChild) card.lastElementChild.remove();
+    const title = element('div', 'pp-info-title'); title.textContent = info.title; card.appendChild(title);
+    const rows = element('dl', 'pp-info-rows');
+    for (const row of info.rows) {
+      const label = element('dt'); label.textContent = row.label; rows.appendChild(label);
+      const value = element('dd'); value.textContent = row.value; rows.appendChild(value);
+    }
+    card.appendChild(rows);
+    if (info.parameters.length) {
+      const parameters = element('pre');
+      parameters.textContent = info.parameters.join('\n') + (info.omitted ?
+        `\n… ${info.omitted} more line${info.omitted === 1 ? '' : 's'}` : '');
+      card.appendChild(parameters);
+    }
+    card.hidden = false;
+    target.element.setAttribute('aria-describedby', card.id);
+    this.placeInfo();
+  }
+
+  private placeInfo(): void {
+    const card = this.infoCard, viewport = this.viewport, target = this.shown;
+    if (!card || !viewport || !target) return;
+    const bounds = viewport.getBoundingClientRect();
+    const box = target === this.hovered && this.pointer ?
+      { left: this.pointer.x, top: this.pointer.y, width: 0, height: 0, gap: 14 } :
+      { ...pick(target.element.getBoundingClientRect()), gap: 8 };
+    const width = card.offsetWidth || 0, height = card.offsetHeight || 0;
+    const visibleWidth = viewport.clientWidth || bounds.width;
+    const visibleHeight = viewport.clientHeight || bounds.height;
+    const x = box.left - bounds.left, y = box.top - bounds.top;
+    let left = x + box.width + box.gap, top = y + (box.height ? 0 : box.gap);
+    if (left + width > visibleWidth - 4) left = Math.max(4, x - box.gap - width);
+    if (top + height > visibleHeight - 4) top = Math.max(4, visibleHeight - height - 4);
+    card.style.left = `${left + (viewport.scrollLeft || 0)}px`;
+    card.style.top = `${top + (viewport.scrollTop || 0)}px`;
   }
 
   private groupNodes(group: GraphGroup, groups: Map<string, GraphGroup>, seen = new Set<string>()): string[] {
@@ -580,7 +701,7 @@ class Renderer implements PESPreviewInstance {
       this.groupNodes(groups.get(member)!, groups, seen) : [member]);
   }
 
-  private beginDrag(event: PointerEvent, ids: string[]): void {
+  private beginDrag(event: PointerEvent, ids: string[], activate: () => void): void {
     event.stopPropagation();
     if (!this.activeView || !this.graphSvg) return;
     const offsets = this.layout.views[this.activeView.name] || {};
@@ -589,7 +710,8 @@ class Renderer implements PESPreviewInstance {
       base: new Map(ids.map(id => [id, { ...(offsets[id] || { dx: 0, dy: 0 }) }])),
       positions: new Map([...this.activeLayout!.nodes].map(([id, point]) =>
         [id, { x: point.x, y: point.y }])),
-      scale: this.activeLayout!.width / Math.max(bounds.width, 1) / this.zoom, moved: false };
+      scale: this.activeLayout!.width / Math.max(bounds.width, 1) / this.zoom, moved: false,
+      activate };
     this.graphSvg.setPointerCapture(event.pointerId);
   }
 
@@ -611,7 +733,7 @@ class Renderer implements PESPreviewInstance {
       else delete this.layout.views[this.activeView.name];
       const layout = layoutView(this.activeView, offsets);
       this.layouts.set(this.activeView.name, layout); this.activeLayout = layout;
-      this.applyViewBox(); this.drawScene(this.activeView);
+      this.applyViewBox(); this.drawScene(this.activeView); this.updateInfo();
       return;
     }
     if (this.panDrag && event.pointerId === this.panDrag.pointer && this.activeLayout) {
@@ -634,13 +756,12 @@ class Renderer implements PESPreviewInstance {
     return [dx, dy];
   }
 
-  private endPointer(pointer: number): void {
+  private endPointer(pointer: number, released: boolean): void {
     if (this.drag?.pointer === pointer) {
-      const moved = this.drag.moved; this.drag = null;
-      if (moved) {
-        this.suppressClickUntil = Date.now() + 100;
-        this.options.onLayoutChange?.(this.getLayout()); this.render();
-      }
+      const { moved, activate } = this.drag; this.drag = null;
+      if (released && !moved) activate();
+      if (released || moved) this.suppressClickUntil = Date.now() + 100;
+      if (moved) { this.options.onLayoutChange?.(this.getLayout()); this.render(); }
     }
     if (this.panDrag?.pointer === pointer) this.panDrag = null;
   }

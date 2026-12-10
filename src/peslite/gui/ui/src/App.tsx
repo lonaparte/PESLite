@@ -93,7 +93,7 @@ function GraphPane({ text, path, response, operations, layout, onLayout, onSelec
 }
 
 function debugModel(model: PESModel, operations: DebugOperation[]): PESModel {
-  const views = model.views.map(view => ({ ...view, nodes: [...view.nodes],
+  const views = model.views.map(view => ({ ...view, nodes: view.nodes.map(node => ({ ...node })),
     edges: view.edges.map(edge => ({ ...edge })) }));
   const controlViews = views.filter(view => view.name !== 'circuit');
   const endpoint = (written: string, preferred?: string) => {
@@ -106,10 +106,31 @@ function debugModel(model: PESModel, operations: DebugOperation[]): PESModel {
     const [node, ...port] = local.split('.');
     return { view, node, port: port.join('.') || undefined };
   };
+  const setting = (operation: DebugOperation) => {
+    if (operation.scope) {
+      const view = controlViews.find(item => item.name === operation.scope);
+      const local = operation.path.startsWith(operation.scope + '.') ?
+        operation.path.slice(operation.scope.length + 1) : operation.path;
+      const [name, ...field] = local.split('.');
+      const node = view?.nodes.find(item => item.id === name);
+      if (node) return { node, field: field.join('.') };
+    }
+    const matches = views.flatMap(view => view.nodes)
+      .filter(node => node.definition?.path &&
+        (operation.path === node.definition.path || operation.path.startsWith(node.definition.path + '.')))
+      .sort((a, b) => b.definition!.path!.length - a.definition!.path!.length);
+    const node = matches[0], path = node?.definition?.path;
+    return node && path ? { node, field: operation.path.slice(path.length + 1) } : null;
+  };
   operations.forEach((operation, index) => {
-    if (operation.kind === 'set') return;
-    const target = endpoint(operation.target);
-    const source = endpoint(operation.source, target?.view.name);
+    if (operation.kind === 'set') {
+      const target = setting(operation);
+      if (target?.field) target.node.notes = [...(target.node.notes || []),
+        `${target.field} = ${JSON.stringify(operation.value)}`];
+      return;
+    }
+    const target = endpoint(operation.target, operation.scope);
+    const source = endpoint(operation.source, target?.view.name ?? operation.scope);
     if (!source || !target || source.view !== target.view) return;
     const view = target.view;
     if (operation.kind === 'disconnect') {
@@ -119,9 +140,9 @@ function debugModel(model: PESModel, operations: DebugOperation[]): PESModel {
       return;
     }
     if (!view.nodes.some(node => node.id === source.node)) {
-      view.nodes.push({ id: source.node, name: source.node, type: 'Debug source', firstLine: 1,
+      view.nodes.push({ id: source.node, name: source.node, type: 'Debug source', firstLine: 0,
         source: { start: { line: 1, column: 1 }, end: { line: 1, column: 1 } },
-        ports: source.port ? [source.port] : [] });
+        ports: source.port ? [source.port] : [], notes: ['test signal of the debug plan'] });
     }
     view.edges.push({ id: `debug:${index}`, from: source.node, to: target.node,
       fromPort: source.port, toPort: target.port, directed: true, debug: 'connect', line: 1,

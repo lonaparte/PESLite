@@ -119,6 +119,7 @@ def test_debug_plan_is_a_workspace_file_and_previews_its_model(tmp_path):
     assert [operation["kind"] for operation in result["operations"]] == [
         "disconnect", "connect",
     ]
+    assert {operation["scope"] for operation in result["operations"]} == {"vsc"}
     assert result["watch"] == ["vsc.effective.re", "vsc.effective.im", "vsc.effective.abs"]
     assert saved["document"]["status"] == "passed"
 

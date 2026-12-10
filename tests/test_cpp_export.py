@@ -788,6 +788,35 @@ def test_generated_cpp_runs_gfm_function_owned_power_filter(mode, tmp_path):
     assert max(abs(actual[key] - expected[key]) for key in ("id_pu", "iq_pu", "vd_pu", "vq_pu")) <= tolerance
 
 
+def test_generated_cpp_keeps_filtering_power_of_a_stopped_gfm(tmp_path):
+    """A stopped continuous synchronization law holds only its own dynamic states."""
+    compiler = _compiler()
+    if compiler is None:
+        pytest.skip("no C++17 compiler installed")
+    params = _quick_gfm("averaging").replace(**{
+        "units.vsc.ctrl.loops.PSC.power_filter.bandwidth": 50.0,
+        "events.stop_vsc": {"type": "disconnect", "target": "vsc", "t": 0.01},
+        "simulation.t_end": 0.02,
+    })
+    _source, cpp_out, python_out = _run_generated(params, tmp_path / "stop", compiler)
+
+    def rows(path):
+        with path.open(newline="", encoding="utf-8") as stream:
+            return {float(row["t"]): row for row in csv.DictReader(stream)}
+
+    expected, actual = rows(python_out / "states.csv"), rows(cpp_out / "states.csv")
+    assert actual.keys() == expected.keys()
+    p, v_int = "vsc.ctrl.PSC.p_pu", "vsc.ctrl.PSC.v_int_pu"
+    stopped, end = expected[0.01], expected[0.02]
+    assert abs(float(end[p])) < 0.1 * abs(float(stopped[p]))
+    assert float(end[v_int]) == pytest.approx(float(stopped[v_int]), rel=1e-3)
+    for t, row in expected.items():
+        for key in (p, "vsc.ctrl.PSC.q_pu", "vsc.ctrl.PSC.theta", v_int):
+            assert float(actual[t][key]) == pytest.approx(
+                float(row[key]), rel=1e-4, abs=1e-7
+            ), (t, key)
+
+
 @pytest.mark.parametrize("bridge_type,source,reference,load", (
     ("half_bridge", 48.0, 24.0, 6.0),
     ("half_bridge", 48.0, 24.0, 600.0),

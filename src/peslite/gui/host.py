@@ -227,7 +227,7 @@ class Host:
                 "preview": _native_preview(source, model),
                 "operations": [
                     {"kind": item.kind, "source": item.source, "target": item.target,
-                     "path": item.path, "value": item.value}
+                     "path": item.path, "value": item.value, "scope": item.scope}
                     for item in plan.operations
                 ],
                 "sources": list(plan.sources), "probes": dict(plan.probes),
