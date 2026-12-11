@@ -1166,11 +1166,9 @@ class _UnitAssembly:
 
     def include(self, other: "_UnitAssembly") -> None:
         """Merge one child assembly while preserving its single public unit mapping."""
-        _check_unique(self.units, other.units, "assembled unit name")
-        _check_unique(self.subsystems, other.subsystems, "assembled subsystem name")
-        self.units.update(other.units)
+        _merge_unique(self.units, other.units, "assembled unit name")
         self.components += other.components
-        self.subsystems.update(other.subsystems)
+        _merge_unique(self.subsystems, other.subsystems, "assembled subsystem name")
         self.signal_sources += other.signal_sources
         self.attached_ports += other.attached_ports
         _merge_unique(self.endpoints, other.endpoints, "unit endpoint")

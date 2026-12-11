@@ -164,11 +164,22 @@ class Element:
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Normalize local parameters and register concrete element declarations."""
         super().__init_subclass__(**kwargs)
-        if "Params" in cls.__dict__:
-            name = cls.__dict__.get("type")
-            cls.Params = _parameter_type(cls.__dict__["Params"], type_name=name)
-        if "type" in cls.__dict__ and "Params" in cls.__dict__:
-            _register_element_class(cls)
+        if "Params" not in cls.__dict__:
+            return
+        name = cls.__dict__.get("type")
+        cls.Params = _parameter_type(cls.__dict__["Params"], type_name=name)
+        if name is None:
+            return
+        if cls.__dict__.get("__init__") is None and "network" in cls.__dict__:
+            definition = cls
+
+            def constructor(element_name, cfg, buses, all_params):
+                return _ConfiguredComponent(
+                    definition, element_name, cfg, buses, all_params,
+                )
+        else:
+            constructor = cls
+        register_component(cls.Params, constructor)
 
     @classmethod
     def parameter_targets(cls) -> dict[str, Any]:
@@ -177,7 +188,7 @@ class Element:
         if params is None:
             return {}
         return {
-            item.name: item for item in fields(_parameter_type(params))
+            item.name: item for item in fields(params)
             if item.metadata.get("bind") is not None
         }
 
@@ -444,26 +455,24 @@ def _component_model(name: str, model: Any,
     return ComponentModel(model, retuner)
 
 
-def _register_component(name: str, params: type,
-                        implementation: ComponentModel | Mapping[str, ComponentModel],
-                        selector: str | None = None) -> None:
+def register_component(params: type,
+                       constructor: Callable | Mapping[str, type | ComponentModel],
+                       retuner: Callable | None = None, *, selector: str | None = None) -> None:
+    """Register one fixed model or a set of assembly-time selectable models."""
+    params = _parameter_type(params)
+    type_field = params.__dataclass_fields__.get("type")
+    name = None if type_field is None else type_field.default
     if not isinstance(name, str) or not name:
         raise TypeError("a component type needs a name")
-    if not is_dataclass(params) or "type" not in params.__dataclass_fields__:
-        raise TypeError(f"component type {name!r}: parameters need a dataclass type field")
-    if params.__dataclass_fields__["type"].default != name:
-        raise TypeError(f"component type {name!r}: type must default to {name!r}")
-    if isinstance(implementation, ComponentModel):
-        if selector is not None:
-            raise TypeError(f"component type {name!r}: a single model has no selector")
-        default, models = implementation, {}
-    else:
-        if not implementation:
+    if isinstance(constructor, Mapping):
+        models = {
+            model_name: _component_model(name, model)
+            for model_name, model in constructor.items()
+        }
+        if not models:
             raise TypeError(f"component type {name!r}: models cannot be empty")
-        models = dict(implementation)
-        for model_name in models:
-            if not isinstance(model_name, str) or not model_name:
-                raise TypeError(f"component type {name!r}: model names must be nonempty strings")
+        if any(not isinstance(model_name, str) or not model_name for model_name in models):
+            raise TypeError(f"component type {name!r}: model names must be nonempty strings")
         if selector not in params.__dataclass_fields__:
             raise TypeError(f"component type {name!r}: unknown model selector {selector!r}")
         selected = params.__dataclass_fields__[selector].default
@@ -472,42 +481,15 @@ def _register_component(name: str, params: type,
                 f"component type {name!r}: default model {selected!r} is not registered"
             )
         default = None
+    else:
+        if selector is not None:
+            raise TypeError(f"component type {name!r}: a single model has no selector")
+        default, models = _component_model(name, constructor, retuner), {}
     _register(
         ELEMENT_TYPES, name,
         ComponentDefinition(name, params, default, models, selector),
         "component",
     )
-
-
-def register_component(params: type,
-                       constructor: Callable | Mapping[str, type | ComponentModel],
-                       retuner: Callable | None = None, *, selector: str | None = None) -> None:
-    """Register one fixed model or a set of assembly-time selectable models."""
-    params = _parameter_type(params)
-    type_field = params.__dataclass_fields__.get("type")
-    name = None if type_field is None else type_field.default
-    if isinstance(constructor, Mapping):
-        implementation = {
-            model_name: _component_model(name, model)
-            for model_name, model in constructor.items()
-        }
-    else:
-        implementation = _component_model(name, constructor, retuner)
-    _register_component(name, params, implementation, selector)
-
-
-def _register_element_class(cls: type) -> None:
-    """Register one concrete Element from its class-owned parameter declaration."""
-    name = cls.__dict__["type"]
-    params = _parameter_type(cls.__dict__["Params"], type_name=name)
-    cls.Params = params
-    if cls.__dict__.get("__init__") is None and "network" in cls.__dict__:
-        constructor = lambda element_name, cfg, buses, all_params: _ConfiguredComponent(
-            cls, element_name, cfg, buses, all_params,
-        )
-        register_component(params, constructor)
-        return
-    register_component(params, cls)
 
 
 def register_topology(cls: type) -> type:
