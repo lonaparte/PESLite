@@ -1218,25 +1218,18 @@ def set_source_parameters(source: ACVoltageSource, cfg: Any,
     )
 
 
-def _part(parts: Mapping[str, Any], name: str, suffix: str = "") -> Any:
-    key = f"{name}.{suffix}" if suffix else name
-    return parts.get(key)
-
-
-def _assemble_dclink(name: str, cfg: Any, parts: Mapping[str, Any]) -> Any:
-    """Construct the ordinary DC-link component attached to a Unit's DC port."""
-    link = _part(parts, name, "dclink") or _parameterized(
-        lambda c: make_dclink(c.dclink), cfg,
-    )
+def _assemble_converter(converter, power_components, name: str, cfg: Any, system: "System",
+                        parts: Mapping[str, Any]) -> _UnitAssembly:
+    """Assemble a converter and bind its electrical parts to the public ports."""
+    link = parts.get(f"{name}.dclink") or _parameterized(lambda c: make_dclink(c.dclink), cfg)
     link.name, link.cfg, link.model = f"{name}.dclink", cfg.dclink, link
     link.assembled_port_bindings = ((f"{name}.bus.dc", link.port),)
     link.assembled_series_connections = {}
-    return link
-
-
-def _converter_assembly(name: str, cfg: Any, unit: Unit, dclink: Any,
-                        power_components: tuple[str, ...]) -> _UnitAssembly:
-    """Finish the common public-port assembly around one physical converter."""
+    unit = parts.get(name) or converter(
+        name, cfg, system.p.simulation,
+        system.buses[cfg.bus] if cfg.bus is not None else None,
+        link, ctrl=parts.get(f"{name}.ctrl"), modulator=parts.get(f"{name}.modulator"),
+    )
     spec = unit_type(cfg.type)
     power_bus = cfg.bus or unit.power_bus
     ports = {
@@ -1247,50 +1240,17 @@ def _converter_assembly(name: str, cfg: Any, unit: Unit, dclink: Any,
         unit.dc_bus: (ports["dc"],),
         power_bus: (ports["power"],),
         f"{name}.dclink": (ports["dc"],),
-        **{f"{name}.{part}": (ports["power"],) for part in power_components},
+        **{f"{name}.{part}": (ports["power"],) for part in power_components
+           if getattr(unit, part) is not None},
     }
     return _UnitAssembly(
         units={name: unit},
-        components=(dclink,),
+        components=(link,),
         ports=ports,
         default_port=spec.default_port,
         unit_port_bindings=bindings,
     )
 
-
-def _assemble_vsc(name: str, cfg: Any, system: "System",
-                  parts: Mapping[str, Any]) -> _UnitAssembly:
-    dclink = _assemble_dclink(name, cfg, parts)
-    unit = _part(parts, name) or VSC(
-        name,
-        cfg,
-        system.p.simulation,
-        system.buses[cfg.bus],
-        dclink,
-        ctrl=_part(parts, name, "ctrl"),
-        modulator=_part(parts, name, "modulator"),
-    )
-    return _converter_assembly(name, cfg, unit, dclink, ("branch_f",))
-
-
-def _assemble_dc_converter(name: str, cfg: Any, system: "System",
-                           parts: Mapping[str, Any]) -> _UnitAssembly:
-    dclink = _assemble_dclink(name, cfg, parts)
-    unit = _part(parts, name) or DCConverter(
-        name,
-        cfg,
-        system.p.simulation,
-        system.buses[cfg.bus] if cfg.bus is not None else None,
-        dclink,
-        ctrl=_part(parts, name, "ctrl"),
-        modulator=_part(parts, name, "modulator"),
-    )
-    power_components = []
-    if unit.branch_f is not None:
-        power_components.append("branch_f")
-    if unit.conduction is not None:
-        power_components.append("conduction")
-    return _converter_assembly(name, cfg, unit, dclink, tuple(power_components))
 
 def _assemble_unit(name: str, cfg: Any, system: "System",
                    parts: Mapping[str, Any]) -> _UnitAssembly:
@@ -1856,7 +1816,7 @@ register_unit_type(
     measurement_channels=frozenset(("u_g", "i_c", "u_dc")),
     current_channel="i_c",
     validator=_unit,
-    assembler=_assemble_vsc,
+    assembler=partial(_assemble_converter, VSC, ("branch_f",)),
 )
 register_unit_type(
     "dc_converter",
@@ -1869,5 +1829,5 @@ register_unit_type(
     measurement_channels=frozenset(("current", "voltage", "vin", "power")),
     current_channel="current",
     validator=_dc_converter,
-    assembler=_assemble_dc_converter,
+    assembler=partial(_assemble_converter, DCConverter, ("branch_f", "conduction")),
 )

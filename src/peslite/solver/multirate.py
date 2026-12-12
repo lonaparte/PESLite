@@ -317,6 +317,7 @@ class MultirateSolver(_Advancing):
         self._mask_outer = (
             self.outer.mask if self.outer is not None else np.zeros(model.n_states, dtype=bool)
         )
+        self._inner_indices = np.flatnonzero(self._mask_inner)
         self._mask_moving = ~self._mask_outer
         self._outer_labels = [
             label for label, member in zip(model.state_labels(), self._mask_outer) if member
@@ -637,6 +638,22 @@ class MultirateSolver(_Advancing):
         self._track_flow(t0 + H)
         return np.where(self._mask_moving, out, y0) if self._anchor is not None else out
 
+    def _system_path(self, t0, span, y0, y1, k0, k1):
+        """Interpolate the other groups along the system step, leaving inner slots free."""
+        mask = self._mask_inner
+        start = np.where(mask, 0.0, y0)
+        end = np.where(mask, 0.0, y1)
+        slope0 = np.where(mask, 0.0, span * k0)
+        slope1 = np.where(mask, 0.0, span * k1)
+
+        def system_at(t):
+            u = (t - t0) / span
+            u2, u3 = u * u, u * u * u
+            return ((2 * u3 - 3 * u2 + 1) * start + (u3 - 2 * u2 + u) * slope0
+                    + (-2 * u3 + 3 * u2) * end + (u3 - u2) * slope1)
+
+        return system_at
+
     def _solve_inner(
         self,
         t0: float,
@@ -649,23 +666,11 @@ class MultirateSolver(_Advancing):
     ) -> list[NDArray[np.float64]]:
         """Integrate the inner state vector while interpolating every other state."""
         assert self._inner_solver is not None
-        mask = self._mask_inner
-        indices = np.flatnonzero(mask)
-        span = count * h
-        start = np.where(mask, 0.0, y0)
-        end = np.where(mask, 0.0, y1)
-        slope0 = np.where(mask, 0.0, span * k0)
-        slope1 = np.where(mask, 0.0, span * k1)
+        indices = self._inner_indices
+        system_at = self._system_path(t0, count * h, y0, y1, k0, k1)
 
         def derivatives(t: float, inner: NDArray[np.float64]) -> NDArray[np.float64]:
-            fraction = (t - t0) / span
-            square, cube = fraction * fraction, fraction * fraction * fraction
-            state = (
-                (2 * cube - 3 * square + 1) * start
-                + (cube - 2 * square + fraction) * slope0
-                + (-2 * cube + 3 * square) * end
-                + (cube - square) * slope1
-            )
+            state = system_at(t)
             state[indices] = inner
             return self._f_inner(t, self._place_outer(t, state))[indices]
 
@@ -693,18 +698,7 @@ class MultirateSolver(_Advancing):
         """Run ``m`` inner steps on interpolated system states; return the ``m + 1`` step-end states."""
         c, a, _b = TABLEAUS[self.method]
         mask_i = self._mask_inner
-        H = m * h
-        s0 = np.where(mask_i, 0.0, y0)
-        s1 = np.where(mask_i, 0.0, y1)
-        m0 = np.where(mask_i, 0.0, H * k0)
-        m1 = np.where(mask_i, 0.0, H * k1)
-
-        def system_at(t: float) -> NDArray[np.float64]:
-            u = (t - t0) / H
-            u2, u3 = u * u, u * u * u
-            return ((2 * u3 - 3 * u2 + 1) * s0 + (u3 - 2 * u2 + u) * m0
-                    + (-2 * u3 + 3 * u2) * s1 + (u3 - u2) * m1)
-
+        system_at = self._system_path(t0, m * h, y0, y1, k0, k1)
         traj = [y0]
         y, t = y0, t0
         start = 0

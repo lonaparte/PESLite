@@ -275,20 +275,6 @@ jobs:
           print("ONNX Runtime:", onnxruntime.__version__)
           PY
 
-      - name: Verify packaged example configuration
-        run: |
-          python - <<'PY'
-          from peslite.solver.simulation import _config_path
-
-          path = _config_path("gfl-example")
-          print("gfl-example.pes:", path)
-
-          if not path.is_file():
-              raise SystemExit("gfl-example.pes is missing from the installed wheel")
-
-          print("Packaged config OK")
-          PY
-
       - name: Test installed CLI
         run: |
           peslite --help
@@ -397,13 +383,13 @@ jobs:
           import peslite
           import onnx
           import onnxruntime
-          from peslite.addons.components.cable import CableModel
+          from peslite.components.cable import CableModel
           import peslite.gui
 
           print("Installed from:", peslite.__file__)
           print("Version:", peslite.__version__)
           print("Simulation:", peslite.Simulation)
-          print("Built-in addon:", CableModel)
+          print("Cable model:", CableModel)
           print("ONNX:", onnx.__version__)
           print("ONNX Runtime:", onnxruntime.__version__)
           assert find_spec("peslite.gui") is not None

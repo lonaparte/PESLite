@@ -1829,13 +1829,8 @@ class Circuit:
         """Scalar equation programs shared by evaluation and dependency planning."""
         net = self.netlist
         topology = net.topology() if topology is None else topology
-        dynamic = any(transformer.constant is None for transformer in net._transformers)
-        if dynamic:
-            derivatives = net._dynamic_scalar_function(topology, "derivatives")
-            outputs = lambda selected: net._dynamic_scalar_function(  # noqa: E731
-                topology, "outputs", selected
-            )
-        elif self.form == "device":
+        dynamic = net._dynamic_ratios
+        if self.form == "device" and not dynamic:
             derivatives = self.scalar_derivatives
             outputs = self.scalar_output_evaluator
         else:
@@ -1918,7 +1913,7 @@ class Circuit:
             if any(item is None for item in structural):
                 structural = None
         if structural:
-            dynamic = any(transformer.constant is None for transformer in net._transformers)
+            dynamic = net._dynamic_ratios
             derivative_dependencies = tuple(
                 key for key in self.inputs
                 if any(key in dependencies for _outputs, dependencies in structural)
@@ -2078,17 +2073,12 @@ class Circuit:
         if (holder[1] is topology and holder[2] is not None
                 and self._margin_evaluator_key == margin_key):
             return True
-        dynamic = any(
-            transformer.constant is None for transformer in self.netlist._transformers
-        )
+        dynamic = self.netlist._dynamic_ratios
         key = (topology.mode.key, margin_key[1])
         binding = None if dynamic else self._device_bindings.get(key)
         if binding is None:
-            binding = topology, self.netlist.scalar_margin_evaluator(topology), (
-                self.netlist._dynamic_scalar_function(topology)
-                if dynamic
-                else self.netlist._scalar_function(topology, "all")
-            )
+            binding = (topology, self.netlist.scalar_margin_evaluator(topology),
+                       self.netlist._scalar_function(topology))
             if not dynamic:
                 self._device_bindings[key] = binding
         topology, margin, evaluate = binding
@@ -2317,7 +2307,7 @@ class Circuit:
         if self._bound_device_topology() is not None:
             return
         self.netlist.freeze_topology()
-        if any(transformer.constant is None for transformer in self.netlist._transformers):
+        if self.netlist._dynamic_ratios:
             self._refresh_device_evaluator()
 
     def release_topology(self) -> None:
@@ -2327,8 +2317,7 @@ class Circuit:
     def _bound_device_topology(self) -> Optional[Topology]:
         """Return the fixed topology already selected by the device runtime, if any."""
         runtime = self._device_runtime
-        if (runtime is None or runtime[1] is None
-                or any(transformer.constant is None for transformer in self.netlist._transformers)):
+        if runtime is None or runtime[1] is None or self.netlist._dynamic_ratios:
             return None
         return runtime[1]
 
@@ -2337,16 +2326,8 @@ class Circuit:
     ) -> tuple[Any, ...]:
         """Select the compiled mode after held circuit inputs changed at a boundary."""
         if any((id(record), field) in self._mode_targets for record, field in targets):
-            boundary = self._boundary_mode()
-            previous = self._boundary_signature
-            if (previous is not None
-                    and boundary[0] == previous[0]
-                    and boundary[1] != previous[1]
-                    and self._commutate_state_diodes()):
-                self._boundary_signature = boundary
-                return (self._commit_transitions(t)
-                        if t is not None and self._transition_consumers else ())
-            self._refresh_device_evaluator()
+            if not self._commutate_state_diodes(self._boundary_mode()):
+                self._refresh_device_evaluator()
             if t is not None and self._transition_consumers:
                 return self._commit_transitions(t)
         return ()
@@ -2454,12 +2435,7 @@ class Circuit:
         """Find the consistent diode pattern and jump the states into it (charge and flux conservation);
         then let the components mirror the conduction (``NetlistBuilder.commutation``)."""
         boundary = self._boundary_mode()
-        previous_boundary = self._boundary_signature
-        if (previous_boundary is not None
-                and boundary[0] == previous_boundary[0]
-                and boundary[1] != previous_boundary[1]
-                and self._commutate_state_diodes()):
-            self._boundary_signature = boundary
+        if self._commutate_state_diodes(boundary):
             if self._transition_consumers:
                 self._commit_transitions(t)
             return
@@ -2554,9 +2530,11 @@ class Circuit:
             self._transition_states[key] = after
         return tuple(changed)
 
-    def _commutate_state_diodes(self) -> bool:
+    def _commutate_state_diodes(self, boundary: tuple) -> bool:
         """Apply a gate-only mode change through proved current relations."""
-        if not self._state_diode_groups or self._hooks:
+        previous = self._boundary_signature
+        if (not self._state_diode_groups or self._hooks or previous is None
+                or boundary[0] != previous[0] or boundary[1] == previous[1]):
             return False
         topology = self.netlist.select_state_diode_mode(
             self._states(), self._state_diode_groups
@@ -2566,6 +2544,7 @@ class Circuit:
         self._consistent = topology.mode.key
         self._consistent_constraints = topology.constraint_key()
         self._refresh_device_mode(topology)
+        self._boundary_signature = boundary
         return True
 
     def consistent_state(self, t: float) -> None:

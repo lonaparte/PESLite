@@ -2762,6 +2762,7 @@ class Netlist:
         self._diode_branches: Optional[tuple[int, ...]] = None
         self._diode_output_bases: Optional[tuple[int, ...]] = None
         self._transformers: list[Transformer] = []
+        self._dynamic_ratios = False
         self._gates: list[tuple[int, Callable[[], bool]]] = []  # (diode, gate) of device positions
         self._gated_state: tuple[bool, ...] = ()
         self._gate_resistance_sensitive = False
@@ -2773,7 +2774,6 @@ class Netlist:
         self._structures: "OrderedDict[tuple, Topology]" = OrderedDict()  # by switch and diode pattern
         self._invalid_structures: "OrderedDict[tuple, tuple[str, tuple[int, ...], bool]]" = OrderedDict()
         self._scalar_functions: "OrderedDict[tuple[tuple, str, Optional[tuple[int, ...]]], Callable]" = OrderedDict()
-        self._dynamic_scalar_functions: "OrderedDict[tuple, Callable]" = OrderedDict()
         self._dynamic_scalar_equation_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._scalar_margin_functions: "OrderedDict[tuple, Callable]" = OrderedDict()
         self._state_diode_relations: dict[int, Optional[tuple[int, float]]] = {}
@@ -2865,6 +2865,7 @@ class Netlist:
                 self._diode_output_bases = None
             elif isinstance(el, Transformer):
                 self._transformers.append(el)
+                self._dynamic_ratios |= el.constant is None
         self._plan = None
         self._diode_branches = None
         self._diode_output_bases = None
@@ -2878,7 +2879,6 @@ class Netlist:
         self._invalid_structures.clear()
         self._parts.clear()
         self._scalar_functions.clear()
-        self._dynamic_scalar_functions.clear()
         self._dynamic_scalar_equation_cache.clear()
         self._scalar_margin_functions.clear()
         self._state_diode_relations.clear()
@@ -2925,9 +2925,7 @@ class Netlist:
         """
         if (not self._diodes
                 or any(relation is None for relation in self._state_diode_relations.values())
-                or any(
-                    transformer.constant is None for transformer in self._transformers
-                )):
+                or self._dynamic_ratios):
             return ()
         topology = self.topology() if topology is None else topology
         structure = topology.mode.structure_key
@@ -3253,8 +3251,7 @@ class Netlist:
             else:
                 topology = self.topology()
                 self._frozen_mode, self._frozen_topology = topology.mode, topology
-            if (self.form == "device"
-                    and all(transformer.constant is not None for transformer in self._transformers)):
+            if self.form == "device" and not self._dynamic_ratios:
                 key = self._frozen_mode.key, "all", None
                 if key in self._scalar_functions:
                     self._frozen_scalar = self._scalar_function(self.topology(), "all")
@@ -3623,27 +3620,26 @@ class Netlist:
         )
         return evaluate
 
-    def _scalar_function(self, top: Topology, part: str,
+    def _scalar_function(self, top: Topology, part: str = "all",
                          selected: Optional[Sequence[int]] = None) -> Callable:
         selected_key = None if selected is None else tuple(sorted(set(map(int, selected))))
-        return _lru(self._scalar_functions, (top.mode.key, part, selected_key),
-                    lambda: self._compile_scalar(top, part, selected_key), 3 * self.cache_size)
+        key = self._dynamic_structure_key(top) if self._dynamic_ratios else top.mode.key
+        compile_stage = self._compile_dynamic_scalar if self._dynamic_ratios else self._compile_scalar
+        return _lru(self._scalar_functions, (key, part, selected_key),
+                    lambda: compile_stage(top, part, selected_key), 3 * self.cache_size)
 
     def _scalar_topology_at(self) -> Topology:
         top = self._scalar_topology
         if top is None:
             top = self.topology()
-            if (not self._switches and not self._diodes
-                    and all(transformer.constant is not None for transformer in self._transformers)):
+            if not (self._switches or self._diodes or self._dynamic_ratios):
                 self._scalar_topology = top
         return top
 
     def evaluate_scalar_derivatives(self, t: float, y: Sequence[float]) -> tuple:
         """Evaluate the generated state equations in the caller's state layout."""
         top = self._scalar_topology_at()
-        derivative = (self._dynamic_scalar_function(top)(t, y)[0]
-                      if any(transformer.constant is None for transformer in self._transformers)
-                      else self._scalar_function(top, "derivatives")(t, y))
+        derivative = self._scalar_function(top, "derivatives")(t, y)
         return self._place_scalar_derivatives(derivative, len(y))
 
     def scalar_evaluators(self) -> tuple[Callable, Callable, Callable]:
@@ -3652,8 +3648,7 @@ class Netlist:
         Fixed topologies use the compiled state space; mode-dependent networks retain the ordinary
         topology evaluator. Every circuit therefore uses the same primitive equations.
         """
-        if (not self._switches and not self._diodes
-                and all(item.constant is not None for item in self._transformers)):
+        if not (self._switches or self._diodes or self._dynamic_ratios):
             top = self._scalar_topology_at()
             derivatives = self._scalar_function(top, "derivatives")
             if not self._ordered:
@@ -3669,9 +3664,6 @@ class Netlist:
 
         def evaluate(t: float, y: Sequence[float]) -> tuple:
             top = self._scalar_topology_at()
-            if any(transformer.constant is None for transformer in self._transformers):
-                outputs = self._dynamic_scalar_function(top)(t, y)[1]
-                return tuple(outputs[row] for row in rows)
             return self._scalar_function(top, "outputs", rows)(t, y)
 
         return evaluate
@@ -3683,8 +3675,6 @@ class Netlist:
     def evaluate_scalar_outputs(self, t: float, y: Sequence[float]) -> tuple:
         """Evaluate only the generated electrical outputs of the present topology."""
         top = self._scalar_topology_at()
-        if any(transformer.constant is None for transformer in self._transformers):
-            return self._dynamic_scalar_function(top)(t, y)[1]
         return self._scalar_function(top, "outputs")(t, y)
 
     def _dynamic_structure_key(self, top: Topology) -> tuple:
@@ -3838,23 +3828,8 @@ class Netlist:
         )
         return evaluate
 
-    def _dynamic_scalar_function(
-        self, top: Topology, part: str = "all", selected: Optional[Sequence[int]] = None,
-    ) -> Callable:
-        selected_key = None if selected is None else tuple(sorted(set(map(int, selected))))
-        return _lru(self._dynamic_scalar_functions, (self._dynamic_structure_key(top), part, selected_key),
-                    lambda: self._compile_dynamic_scalar(top, part, selected_key), 3 * self.cache_size)
-
     def evaluate_scalar_raw(self, t: float, y: Sequence[float], *, record: bool = True) -> tuple[tuple, tuple]:
         """Evaluate generated scalar equations without allocating solver-facing arrays."""
-        if any(transformer.constant is None for transformer in self._transformers):
-            top = self._frozen_topology or self._scalar_topology_at()
-            evaluate = self._dynamic_scalar_function(top)
-            derivative, output, inputs, rates = evaluate(t, y)
-            if record:
-                x = tuple(y[int(index)] for index in self.states)
-                self._last = _Evaluation(top, t, x, inputs, rates, None, output)
-            return self._place_scalar_derivatives(derivative, len(y)), output
         top = self._frozen_topology or self._scalar_topology_at()
         evaluate = self._frozen_scalar or self._scalar_function(top, "all")
         derivative, output, inputs, rates = evaluate(t, y)
@@ -4122,9 +4097,7 @@ class Netlist:
     ) -> tuple[Any, ...]:
         """All electrical outputs without coercing numeric or equation-valued scalars."""
         top = self.topology() if topology is None else topology
-        return (self._dynamic_scalar_function(top)(t, y)[1]
-                if any(transformer.constant is None for transformer in self._transformers)
-                else self._scalar_function(top, "outputs")(t, y))
+        return self._scalar_function(top, "outputs")(t, y)
 
     def _scalar_port_power(self, out: Sequence[Any], element: Element, port: int) -> Any:
         """Power absorbed at one element port from a scalar output vector."""
@@ -4270,10 +4243,7 @@ class Netlist:
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Evaluate all electrical outputs and inputs in an already selected topology."""
         if self.form == "device":
-            evaluator = (self._dynamic_scalar_function(topology)
-                         if any(item.constant is None for item in self._transformers)
-                         else self._scalar_function(topology, "all"))
-            result = evaluator(t, y)
+            result = self._scalar_function(topology)(t, y)
             return np.asarray(result[1], dtype=float), np.asarray(result[2], dtype=float)
         x, inputs = np.asarray(y, dtype=float)[self.states], self.inputs(t)
         rates = self.rates(t, topology.needs_rate) if topology.any_rate else np.zeros(self.n_u)
@@ -4380,7 +4350,7 @@ class Netlist:
             output, inputs = self._outputs_in_topology(top, float(t), y)
         else:
             inputs = self.source_values(t)
-            output = self._scalar_function(top, "outputs")(t, y)
+            output = self.scalar_output_values(t, y, topology=top)
         return self._scalar_impulse_flags(top, y, inputs, output)
 
     def _margins(

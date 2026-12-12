@@ -24,6 +24,7 @@ class VoltageSource(Element):
     outputs_need_inputs: ClassVar[bool] = False
     storage: ClassVar[tuple[StoragePort, ...]] = ()
     has_source: ClassVar[bool] = True
+
     def __init__(self, output: Any, *, R: float = 0.0, L: float | None = None,
                  phases: int, breakable: bool) -> None:
         self.power_scale, zero, _ = _phase_convention(phases)
@@ -107,15 +108,13 @@ class ACVoltageSource(VoltageSource):
                  R: float = 0.0, L: float | None = None, phases: int = 3,
                  breakable: bool = True) -> None:
         _scale, zero, _ = _phase_convention(phases)
-        self.w0, self.voltage = w0, 0.0
-        self.phase = None
+        self.w0, self.voltage, self.phase = w0, e_peak, phi
         self.waveform = ((lambda angle: complex(math.cos(angle), math.sin(angle)))
                          if phases == 3 else math.cos)
         super().__init__(
             self.Output(voltage=zero, phi=0.0, theta=0.0),
             R=R, L=L, phases=phases, breakable=breakable,
         )
-        self.set_parameters(voltage=e_peak, r=R, l=L, phase=phi)
 
     def set_parameters(self, *, voltage: float, r: float,
                        l: float | None, phase: Optional[Callable[[float], float]]) -> bool:
@@ -154,10 +153,9 @@ class DCVoltageSource(VoltageSource):
     def __init__(self, voltage: float, *, R: float = 0.0,
                  breakable: bool = False) -> None:
         super().__init__(
-            self.Output(voltage=0.0), R=R, phases=1,
+            self.Output(voltage=voltage), R=R, phases=1,
             breakable=breakable,
         )
-        self.set_parameters(voltage=voltage, r=R, l=None)
 
     @property
     def voltage(self) -> float:
@@ -219,15 +217,13 @@ class ACCurrentSource(CurrentSource):
                  phi: Optional[Callable[[float], float]] = None, *,
                  phases: int = 3) -> None:
         _scale, zero, _ = _phase_convention(phases)
-        self.w0, self.current = w0, 0.0
-        self.phase = None
+        self.w0, self.current, self.phase = w0, i_peak, phi
         self.waveform = ((lambda angle: complex(math.cos(angle), math.sin(angle)))
                          if phases == 3 else math.cos)
         super().__init__(
             self.Output(current=zero, phi=0.0, theta=0.0),
             phases=phases,
         )
-        self.set_parameters(current=i_peak, phase=phi)
 
     def set_parameters(self, *, current: float,
                        phase: Optional[Callable[[float], float]]) -> bool:
@@ -249,10 +245,7 @@ class DCCurrentSource(CurrentSource):
     Output = record_type("DCCurrentSourceOutput", ("current",))
 
     def __init__(self, current: float) -> None:
-        super().__init__(
-            self.Output(current=0.0), phases=1,
-        )
-        self.set_parameters(current=current)
+        super().__init__(self.Output(current=current), phases=1)
 
     @property
     def current(self) -> float:

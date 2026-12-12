@@ -587,10 +587,12 @@ class ControlGraph:
                    for source in sources):
                 affected.update(group)
         self.partial_nodes = frozenset(affected)
-        self._rewire()
-        self._prepare_probes(probes, types)
-        if self.continuous:
-            self._prepare_flow()
+        self._probe_sources = tuple((alias, source, types[source].complex_value)
+                                    for alias, source in probes.items())
+        self.probe_names = tuple(
+            name for alias, _, complex_value in self._probe_sources
+            for name in ((f"{alias}.re", f"{alias}.im", f"{alias}.abs") if complex_value else (alias,))
+        )
         self._every = (() if self.continuous else
                        tuple((name, int(self.period_stride(T, self._T)))
                              for name, T in self.periods.items()))
@@ -598,11 +600,9 @@ class ControlGraph:
                                  frozenset(name for name, every in self._every)
                                  if all(every == 1 for _name, every in self._every) else None)
         self._due = self.due if not self._frozen else self._due_without_frozen
-        self._sample_runner = (
-            self._compile_sample_runner()
-            if self._every_interrupt is not None and not (self._frozen or self._tracking)
-            else None
-        )
+        self._rewire()
+        if self.continuous:
+            self._prepare_flow()
         angles = []
         for name, node in self.nodes.items():
             node_states = node.get_state()
@@ -675,19 +675,13 @@ class ControlGraph:
             wiring = tuple((port,) + self._resolve(self.connections[f"{name}.{port}"]) for port in node.inputs)
             self._wiring[name] = wiring
         self._output_source = {port: self._resolve(source) for port, source in self.outputs.items()}
-
-    def _prepare_probes(self, sources: Mapping[str, str],
-                        types: Mapping[str, SignalType]) -> None:
-        """Bind the resolved overlay probes and expose a stable scalar log schema."""
-        probes = []
-        names = []
-        for alias, source in sources.items():
-            complex_value = types[source].complex_value
-            probes.append((alias, self._resolve(source), complex_value))
-            names.extend((f"{alias}.re", f"{alias}.im", f"{alias}.abs")
-                         if complex_value else (alias,))
-        self._probes = tuple(probes)
-        self.probe_names = tuple(names)
+        self._probes = tuple((alias, self._resolve(source), complex_value)
+                             for alias, source, complex_value in self._probe_sources)
+        self._sample_runner = (
+            self._compile_sample_runner()
+            if self._every_interrupt is not None and not (self._frozen or self._tracking)
+            else None
+        )
 
     def probe_values(self, meas) -> dict[str, float]:
         """Read scalar overlay probes from the already evaluated graph."""
@@ -860,8 +854,9 @@ class ControlGraph:
             cfg = self._pending.pop(0)
             ctrl = cfg.ctrl
             bindings = _reference_bindings(ctrl)
-            if (ctrl.references != self.cfg.ctrl.references
-                    or bindings != _reference_bindings(self.cfg.ctrl)):
+            rewire = (ctrl.references != self.cfg.ctrl.references
+                      or bindings != _reference_bindings(self.cfg.ctrl))
+            if rewire:
                 self.reference_bindings = dict(bindings)
                 self.references = _reference_values(
                     ctrl.references, attributes=self._reference_validator is not None,
@@ -872,23 +867,25 @@ class ControlGraph:
                                   *self._overlay_bindings.items())
                 self._reference_time = None
                 self._rewire()
-                if self.continuous:
-                    self._prepare_flow()
-                elif self._every_interrupt is not None:
-                    self._sample_runner = self._compile_sample_runner()
             changed = [name for name in self.nodes
                        if ctrl.loops[name] != self.cfg.ctrl.loops[name]]
             self.cfg = cfg
             for name in changed:
                 self._retune(name)
+            if self.continuous and (rewire or changed):
+                self._prepare_flow()
+            if self.on_retune is not None:
+                for name in changed:
+                    self.on_retune(name)
 
     def _retune(self, name):
         """Rebuild one loop and continue from the old instance's state."""
         old = self.nodes[name]
         params = self.cfg.ctrl.loops[name]
         fresh = LOOP_TYPES[params.type](params, self.cfg, self.startup)
+        state = old.get_state()
         if self.continuous:
-            old_schema = set(old.get_state())
+            old_schema = set(state)
             new_schema = set(fresh.get_state())
             if new_schema != old_schema:
                 raise ConfigError(
@@ -896,7 +893,7 @@ class ControlGraph:
                     f"from {sorted(old_schema)} to {sorted(new_schema)}"
                 )
         try:
-            fresh.set_state(old.get_state())
+            fresh.set_state(state)
         except (KeyError, ValueError) as exc:
             raise ConfigError(
                 f"ctrl.loops.{name}: with the parameters of a set event it has other "
@@ -904,10 +901,6 @@ class ControlGraph:
         fresh.retuned(old)
         self.nodes[name] = fresh
         self._samples[name] = self._sample_method(name, fresh)
-        if self.continuous:
-            self._prepare_flow()
-        if self.on_retune is not None:
-            self.on_retune(name)
 
     def _resolve(self, source):
         if source in self._boundary_sources:
@@ -955,18 +948,7 @@ class ControlGraph:
         self._reference_time = t
 
     def _gather(self, wiring, meas):
-        values = self.values  # _read, inlined: this runs at every loop update
-        out = {}
-        for port, kind, key in wiring:
-            if kind == _HELD:
-                out[port] = values[key]
-            elif kind == _MEASURED:
-                out[port] = getattr(meas, key)
-            elif kind == _REFERENCE:
-                out[port] = self.references[key]
-            else:
-                out[port] = key
-        return out
+        return {port: self._read(kind, key, meas) for port, kind, key in wiring}
 
     def _store(self, name, outputs, *, real=float, complex=complex):
         specs = self._out_specs[name]

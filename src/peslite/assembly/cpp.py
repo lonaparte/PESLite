@@ -1675,13 +1675,9 @@ def _bit_key(codes: Iterable[str]) -> str:
                       for index, code in enumerate(codes)) or "0"
 
 
-def _varying_ratios(net: Any) -> bool:
-    return any(transformer.constant is None for transformer in net._transformers)
-
-
 def _externally_switched(net: Any) -> bool:
     """Whether commands or run-time ratios, not only diodes, can select a network mode."""
-    return bool(net._switches or net._gates or _varying_ratios(net))
+    return bool(net._switches or net._gates or net._dynamic_ratios)
 
 
 def _while_gated(gates: Mapping[int, Any], values: Sequence[Any], gated: Any) -> tuple:
@@ -4189,7 +4185,7 @@ class _ModelGenerator:
     ):
         """Select Python-compiled affine maps for the current exact network mode."""
         net = circuit.netlist
-        if not net._diodes or circuit._cpp_coefficients or _varying_ratios(net):
+        if not net._diodes or circuit._cpp_coefficients or net._dynamic_ratios:
             return None
         selected = self._runtime_mode_decomposition(circuit)
         if selected is not None:

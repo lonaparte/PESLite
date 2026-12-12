@@ -236,10 +236,12 @@ class Loop:
                              for name, binding in derivative_bindings().items()})
         return bindings if list(bindings) == list(self.get_state()) else None
 
-    def flow_state_bindings(self):
+    def _state_attributes(self):
         names = self.state_names
-        attrs = names if isinstance(names, Mapping) else {name: name for name in names}
-        bindings = {name: (self, attr) for name, attr in attrs.items()}
+        return names.items() if isinstance(names, Mapping) else zip(names, names)
+
+    def flow_state_bindings(self):
+        bindings = {name: (self, attr) for name, attr in self._state_attributes()}
         for prefix, block in self._state_blocks.items():
             own = block.state_bindings()
             if own is None:
@@ -248,9 +250,7 @@ class Loop:
         return bindings if set(self.get_state()) == set(bindings) else None
 
     def get_state(self) -> dict[str, Any]:
-        names = self.state_names
-        attrs = names if isinstance(names, Mapping) else {name: name for name in names}
-        state = {name: getattr(self, attr) for name, attr in attrs.items()}
+        state = {name: getattr(self, attr) for name, attr in self._state_attributes()}
         state.update(gather(self._state_blocks))
         return state
 
@@ -258,11 +258,9 @@ class Loop:
         unknown = set(values) - set(self.get_state())
         if unknown:
             raise KeyError(f"{type(self).__name__} has no state(s) {sorted(unknown)}")
-        block_states = set(gather(self._state_blocks))
-        scatter(self._state_blocks, {name: value for name, value in values.items()
-                                     if name in block_states})
-        assign(self, {name: value for name, value in values.items()
-                      if name not in block_states}, self.state_names)
+        names = self.state_names
+        scatter(self._state_blocks, {k: v for k, v in values.items() if k not in names})
+        assign(self, {k: v for k, v in values.items() if k in names}, names)
 
     def reset_integrator(self) -> None:
         for block in self._state_blocks.values():

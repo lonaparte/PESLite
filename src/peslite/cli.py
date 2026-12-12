@@ -335,6 +335,23 @@ def _load_command_params(args, extra_overrides: Mapping[str, Any] | None = None
     return config, p.replace(**changes) if changes else p, model, interface_text
 
 
+def _add_run_arguments(ap):
+    ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
+    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                    help="stop after this much wall time")
+    ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT",
+                    help="stop after this many solver RHS evaluations")
+
+
+def _parse_run_args(ap, argv):
+    args = _parse_command_args(ap, argv)
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0.0):
+        ap.error("--timeout must be finite and positive")
+    if args.max_rhs is not None and args.max_rhs <= 0:
+        ap.error("--max-rhs must be positive")
+    return args
+
+
 def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     """Run a simulation file and save its states, summary and configured signals."""
     ap = _command_parser(
@@ -346,11 +363,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     ap.add_argument("--out", default=None,
                     help="output directory (default: output/<file name>, or "
                          "a bridge-mode suffix with --switching/--pwm-averaging/--averaging)")
-    ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
-    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
-                    help="stop after this much wall time")
-    ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT",
-                    help="stop after this many solver RHS evaluations")
+    _add_run_arguments(ap)
     ap.add_argument("--progress", action=argparse.BooleanOptionalAction, default=None,
                     help="show or hide the terminal progress bar")
     ap.add_argument("--watch", action="append", default=None, metavar="NAME",
@@ -386,13 +399,9 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
         plots.add_argument("--plot-no-grid", dest="grid", action="store_false", help="disable the background grid"),
         plots.add_argument("--plot-no-legend", dest="legend", action="store_false", help="disable the legend"),
     ]
-    args = _parse_command_args(ap, argv)
+    args = _parse_run_args(ap, argv)
 
     plot_options = {action.dest: getattr(args, action.dest) for action in presentation}
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0.0):
-        ap.error("--timeout must be finite and positive")
-    if args.max_rhs is not None and args.max_rhs <= 0:
-        ap.error("--max-rhs must be positive")
     if args.json and (args.progress is not None or args.watch):
         ap.error("--json cannot be combined with terminal progress options")
     if args.plot is None and any(plot_options[action.dest] != action.default for action in presentation):
@@ -768,13 +777,6 @@ def _debug_run_result(config: Path, run_dir: Path, report: Mapping[str, Any],
     ))
 
 
-def _validate_debug_limits(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0.0):
-        parser.error("--timeout must be finite and positive")
-    if args.max_rhs is not None and args.max_rhs <= 0:
-        parser.error("--max-rhs must be positive")
-
-
 def _stage_limits(parser: argparse.ArgumentParser, written: list[str], *, option: str,
                   default: float, valid: Callable[[float], bool]
                   ) -> tuple[float, dict[str, float]]:
@@ -812,6 +814,15 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
             raise ConfigError("the debug command requires the standard peslite installation") from None
         raise
 
+    def saved_run(args):
+        config, p, _model, interface_text = _load_command_params(args, {
+            "simulation.progress.enable": False,
+        })
+        source = debug_root(config, _RESULTS) / args.run
+        if source.is_symlink() or not source.is_dir():
+            raise ConfigError(f"unknown debug run ID: {args.run!r}")
+        return config, p, interface_text, source
+
     values = list(argv or ())
     history_command = values.pop(0) if values and values[0] in {"ls", "rm", "zoom", "loops"} else None
     if history_command == "loops":
@@ -837,11 +848,8 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
                         metavar="[STAGE=]FRACTION")
         ap.add_argument("--skip-events", action="store_true",
                         help="omit case events after the operating point")
-        ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
-        ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
-        ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
-        args = _parse_command_args(ap, values)
-        _validate_debug_limits(ap, args)
+        _add_run_arguments(ap)
+        args = _parse_run_args(ap, values)
         overshoot, stage_overshoot = _stage_limits(
             ap, args.overshoot, option="--overshoot", default=25.0,
             valid=lambda value: value >= 0.0,
@@ -851,12 +859,7 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
             valid=lambda value: 0.0 < value < 1.0,
         )
         try:
-            config, p, _model, interface_text = _load_command_params(args, {
-                "simulation.progress.enable": False,
-            })
-            source = debug_root(config, _RESULTS) / args.run
-            if source.is_symlink() or not source.is_dir():
-                raise ConfigError(f"unknown debug run ID: {args.run!r}")
+            config, p, interface_text, source = saved_run(args)
             directory, report = debug_loops(
                 config, p, interface_text, source, units=tuple(args.unit),
                 stage_names=tuple(args.stage), at=args.at, period=args.period,
@@ -899,18 +902,10 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
         ap.add_argument("--finding", help="finding ID; defaults to the run assessment primary")
         ap.add_argument("--before", type=float, metavar="SECONDS")
         ap.add_argument("--after", type=float, metavar="SECONDS")
-        ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
-        ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
-        ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
-        args = _parse_command_args(ap, values)
-        _validate_debug_limits(ap, args)
+        _add_run_arguments(ap)
+        args = _parse_run_args(ap, values)
         try:
-            config, p, _model, interface_text = _load_command_params(args, {
-                "simulation.progress.enable": False,
-            })
-            source = debug_root(config, _RESULTS) / args.run
-            if source.is_symlink() or not source.is_dir():
-                raise ConfigError(f"unknown debug run ID: {args.run!r}")
+            config, p, interface_text, source = saved_run(args)
             plan = zoom_plan(source, p, finding=args.finding,
                              before=args.before, after=args.after)
             run_dir, report = execute_debug(
@@ -989,11 +984,8 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
                     help="observe a typed graph source or input; repeatable")
     ap.add_argument("--analysis", action="append", default=[], metavar="NAME",
                     help="add small_signal, or retain a named analysis configured in .pesdbg")
-    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
-    ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
-    ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
-    args = _parse_command_args(ap, values)
-    _validate_debug_limits(ap, args)
+    _add_run_arguments(ap)
+    args = _parse_run_args(ap, values)
     try:
         config, p, _model, interface_text = _load_command_params(args, {
             "simulation.progress.enable": False,
@@ -1109,25 +1101,17 @@ def _json_command(command: str, invoke: Callable[[], int | _CommandOutcome]) -> 
 def main(argv=None) -> int:
     """Create, run, list, validate, inspect, export or debug a PESLite simulation."""
     values = list(sys.argv[1:] if argv is None else argv)
-    commands = {"run", "ls", "create", "validate", "inspect", "export", "debug"}
-    explicit_command = bool(values and values[0] in commands)
-    command = values.pop(0) if explicit_command else "run"
-    json_output = "--json" in values
-    if command == "run":
-        invoke = lambda: _run_main(values, prog="peslite run" if explicit_command else "peslite")
-    elif command == "ls":
-        invoke = lambda: _ls_main(values)
-    elif command == "validate":
-        invoke = lambda: _validate_main(values)
-    elif command == "inspect":
-        invoke = lambda: _inspect_main(values)
-    elif command == "create":
-        invoke = lambda: _create_main(values)
-    elif command == "debug":
-        invoke = lambda: _debug_main(values)
-    else:
-        invoke = lambda: _export_main(values)
-    if json_output:
+    commands = {
+        "run": _run_main, "ls": _ls_main, "create": _create_main, "validate": _validate_main,
+        "inspect": _inspect_main, "export": _export_main, "debug": _debug_main,
+    }
+    explicit = bool(values and values[0] in commands)
+    command = values.pop(0) if explicit else "run"
+
+    def invoke():
+        return commands[command](values) if explicit else _run_main(values, prog="peslite")
+
+    if "--json" in values:
         return _json_command(command, invoke)
     try:
         return int(invoke())

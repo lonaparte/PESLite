@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Literal, Mapping, Optional, Sequence
 import numpy as np
 
 from ...assembly.syntax import _parameterized, register_unit_type, unit_type
-from ...assembly.system import _UnitAssembly, _assemble_unit, _part
+from ...assembly.system import _UnitAssembly, _assemble_unit
 from ...assembly.elements import GROUND, Element, resolve_endpoints
 from ...components.pwm import PhaseClock
 from ...solver import Bag, ConfigError, Empty, OutputMethod, Port, StoragePort
@@ -1402,7 +1402,7 @@ class _WPTSignals:
 
 def _assemble_wpt(name: str, cfg: Any, system: "System",
                   parts: Mapping[str, Any]) -> _UnitAssembly:
-    if _part(parts, name) is not None:
+    if parts.get(name) is not None:
         raise ConfigError(
             f"parts.{name}: a composite WPT unit is assembled from its primary and secondary parts"
         )

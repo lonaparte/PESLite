@@ -10,6 +10,7 @@ import sys
 import tempfile
 import tomllib
 from email.parser import Parser
+from itertools import combinations
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -82,54 +83,53 @@ def _manifest() -> tuple[dict[str, set[Path]], dict]:
     return groups, data["distributions"]
 
 
-def selections() -> dict[str, set[Path]]:
-    """Return and validate the files owned by every code distribution."""
+def _check_ownership(files):
+    for left, right in combinations(files, 2):
+        overlap = files[left] & files[right]
+        if overlap:
+            raise RuntimeError(f"{left} and {right} both own {sorted(map(str, overlap))}")
+
+
+def _build_plan():
+    """Resolve and validate source and staging files once per build."""
     groups, distributions = _manifest()
     selected = {}
     for name, config in distributions.items():
         files = set().union(*(groups[group] for group in config.get("include", ())))
         files.difference_update(*(groups[group] for group in config.get("exclude", ())))
         selected[name] = files
-    code = tuple(distributions)
-    for index, left in enumerate(code):
-        for right in code[index + 1:]:
-            overlap = selected[left] & selected[right]
-            if overlap:
-                raise RuntimeError(f"{left} and {right} both own {sorted(map(str, overlap))}")
-    if set().union(*(selected[name] for name in code)) != groups["all"]:
+    if set().union(*selected.values()) != groups["all"]:
         raise RuntimeError("the code distributions do not own every source file exactly once")
     staged = {name: selected[name] | _configured_files(config)
               for name, config in distributions.items()}
-    names = tuple(distributions)
-    for index, left in enumerate(names):
-        for right in names[index + 1:]:
-            overlap = staged[left] & staged[right]
-            if overlap:
-                raise RuntimeError(f"{left} and {right} both stage {sorted(map(str, overlap))}")
-    return selected
+    _check_ownership(staged)
+    return distributions, selected, staged
+
+
+def selections() -> dict[str, set[Path]]:
+    """Return and validate the files owned by every code distribution."""
+    return _build_plan()[1]
 
 
 def stage(name: str, destination: str | Path) -> Path:
     """Create one self-contained build tree without changing the source checkout."""
-    _groups, distributions = _manifest()
-    selected = selections()
+    distributions, _, staged = _build_plan()
     if name not in distributions:
         raise KeyError(f"unknown distribution {name!r}; expected {sorted(distributions)}")
+    return _stage(distributions[name], staged[name], destination)
+
+
+def _stage(config: dict, files: set[Path], destination: str | Path) -> Path:
     target = Path(destination).resolve()
     if target.exists():
         if any(target.iterdir()):
             raise FileExistsError(f"staging directory is not empty: {target}")
     else:
         target.mkdir(parents=True)
-    config = distributions[name]
     shutil.copy2(ROOT / config["project"], target / "pyproject.toml")
     for support in SUPPORT_FILES:
         shutil.copy2(ROOT / support, target / support)
-    for relative in sorted(selected[name]):
-        output = target / relative
-        output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / relative, output)
-    for relative in sorted(_configured_files(config)):
+    for relative in sorted(files):
         output = target / relative
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / relative, output)
@@ -151,15 +151,15 @@ def _run_build_steps(project: Path, config: dict) -> None:
 
 def build(output: str | Path, *, isolation: bool = True) -> None:
     """Build every declared wheel and source archive sequentially."""
-    _groups, distributions = _manifest()
+    distributions, _, staged = _build_plan()
     destination = Path(output).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    for name in distributions:
+    for name, config in distributions.items():
         package_output = destination / name
         package_output.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f"peslite-{name}-") as temporary:
-            project = stage(name, Path(temporary) / name)
-            _run_build_steps(project, distributions[name])
+            project = _stage(config, staged[name], Path(temporary) / name)
+            _run_build_steps(project, config)
             command = [sys.executable, "-m", "build", "--outdir", str(package_output)]
             if not isolation:
                 command.append("--no-isolation")
@@ -189,7 +189,7 @@ def _wheel(path: Path) -> tuple[str, set[str]]:
 
 def check(directory: str | Path = "dist") -> None:
     """Validate the built wheel matrix and its disjoint installed ownership."""
-    _groups, distributions = _manifest()
+    groups, distributions = _manifest()
     expected = set(distributions)
     root = Path(directory)
     wheels = dict(_wheel(path) for path in sorted(root.glob("*/*.whl")))
@@ -202,12 +202,7 @@ def check(directory: str | Path = "dist") -> None:
         if len(artifacts) != 2:
             raise RuntimeError(f"{distribution} must have one wheel and one source archive")
 
-    names = tuple(expected)
-    for index, left in enumerate(names):
-        for right in names[index + 1:]:
-            overlap = wheels[left] & wheels[right]
-            if overlap:
-                raise RuntimeError(f"{left} and {right} both own {sorted(overlap)}")
+    _check_ownership(wheels)
 
     required: dict[str, list[str]] = {
         "peslite-core": [
@@ -230,15 +225,8 @@ def check(directory: str | Path = "dist") -> None:
         ],
         "peslite-full": [],
     }
-    with ADDON_MANIFEST.open("rb") as stream:
-        addons = tomllib.load(stream)
-    for name, addon in addons.items():
-        distribution = "peslite" if addon["installation"] == "standard" else "peslite-full"
-        required[distribution].extend(
-            f"peslite/addons/{directory}/{name}.py"
-            for field, directory in ADDON_DIRECTORIES.items()
-            if addon[field]
-        )
+    for distribution, group in (("peslite", "addons"), ("peslite-full", "full-addons")):
+        required[distribution].extend(path.relative_to("src").as_posix() for path in groups[group])
     for distribution, paths in required.items():
         for path in paths:
             if path not in wheels[distribution]:

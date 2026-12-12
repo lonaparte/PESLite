@@ -39,6 +39,14 @@ def _positive_integer(value, name):
     return int(value)
 
 
+def _horizons(prediction, control):
+    prediction = _positive_integer(prediction, "prediction_horizon")
+    control = prediction if control is None else _positive_integer(control, "control_horizon")
+    if control > prediction:
+        raise ValueError("control_horizon must not exceed prediction_horizon")
+    return prediction, control
+
+
 def _positive(value, name):
     value = float(value)
     if not np.isfinite(value) or value <= 0:
@@ -535,11 +543,7 @@ class CCSMPC:
         if not isinstance(model, LinearModel):
             raise TypeError("model must be a LinearModel")
         self.model = model
-        self.prediction_horizon = _positive_integer(prediction_horizon, "prediction_horizon")
-        self.control_horizon = (self.prediction_horizon if control_horizon is None
-                                else _positive_integer(control_horizon, "control_horizon"))
-        if self.control_horizon > self.prediction_horizon:
-            raise ValueError("control_horizon must not exceed prediction_horizon")
+        self.prediction_horizon, self.control_horizon = _horizons(prediction_horizon, control_horizon)
         self.nx, self.nu, self.ny = model.A.shape[0], model.B.shape[1], model.C.shape[0]
         self._cost = _QuadraticStageCost(
             self.ny, self.nu, tracking_weight, input_weight, rate_weight,
@@ -734,11 +738,7 @@ class FCSMPC:
         self.actions.setflags(write=False)
         action_scale = np.ptp(self.actions, axis=0)
         self._action_scale = np.where(action_scale > 0.0, action_scale, 1.0)
-        self.prediction_horizon = _positive_integer(prediction_horizon, "prediction_horizon")
-        self.control_horizon = (self.prediction_horizon if control_horizon is None
-                                else _positive_integer(control_horizon, "control_horizon"))
-        if self.control_horizon > self.prediction_horizon:
-            raise ValueError("control_horizon must not exceed prediction_horizon")
+        self.prediction_horizon, self.control_horizon = _horizons(prediction_horizon, control_horizon)
         if not callable(prediction) or not callable(objective) or (constraint is not None and not callable(constraint)):
             raise TypeError("prediction, objective and optional constraint must be callable")
         if not isinstance(vectorized, (bool, np.bool_)):

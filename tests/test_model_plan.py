@@ -178,6 +178,10 @@ def test_generated_source_cache_follows_model_lifetime(cyclic):
     before = cached_models()
     live = Model({"live": _Feedthrough()}, {})
     filename = live.rhs_list.__code__.co_filename
+    cleanups = weakref.getweakrefcount(live)
+    for _ in range(3):
+        live.rebuild_evaluation_plan()
+    assert weakref.getweakrefcount(live) == cleanups
     assert linecache.getlines(filename) == live.compiled_source.splitlines(keepends=True)
     released = []
     for _ in range(32):
