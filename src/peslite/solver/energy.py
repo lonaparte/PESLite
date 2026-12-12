@@ -197,17 +197,8 @@ class EnergySpec:
     has_source: bool = False
 
 
-def _power_law(sub: Any, name: str):
-    """Read the configured method, including equations bound to an individual component."""
-    method = getattr(sub, name)
-    implementation = getattr(method, "__func__", None)
-    if implementation is not None:
-        return implementation
-    return lambda owner: getattr(owner, name)()
-
-
-def _state_energy_law(sub: Any, name: str):
-    """Read a stored-energy method whose arguments follow the owning subsystem."""
+def _energy_law(sub: Any, name: str):
+    """Read an energy method, including equations bound to an individual component."""
     method = getattr(sub, name)
     implementation = getattr(method, "__func__", None)
     if implementation is not None:
@@ -239,12 +230,12 @@ def spec_of(sub: Any) -> EnergySpec:
             kind="declared",
             storage=tuple(getattr(sub, "storage", ())),
             ports=tuple(getattr(sub, "ports", ())),
-            dissipated=_power_law(sub, "dissipated_power"),
-            supplied=_power_law(sub, "supplied_power"),
+            dissipated=_energy_law(sub, "dissipated_power"),
+            supplied=_energy_law(sub, "supplied_power"),
             energy_states=energy_states,
-            stored_energy=(_state_energy_law(sub, "stored_energy")
+            stored_energy=(_energy_law(sub, "stored_energy")
                            if callable(stored) else None),
-            stored_energy_rate=(_state_energy_law(sub, "stored_energy_rate")
+            stored_energy_rate=(_energy_law(sub, "stored_energy_rate")
                                 if callable(rate) else None),
             has_source=bool(getattr(sub, "has_source", False)),
         )
