@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Mapping, Protocol, Sequence
 
 import numpy as np
-from scipy.interpolate import RegularGridInterpolator
 
 from ...assembly.elements import Element
 from ...solver import Bag, ConfigError, Empty, OutputMethod, Port
@@ -416,6 +415,8 @@ class LossTable:
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "_names", tuple(self.axes))
         object.__setattr__(self, "_grid", tuple(grid))
+        from scipy.interpolate import RegularGridInterpolator
+
         object.__setattr__(self, "_interpolator", RegularGridInterpolator(
             grid, values, method="linear", bounds_error=self.out_of_range == "error",
             fill_value=None,

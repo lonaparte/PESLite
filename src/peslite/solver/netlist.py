@@ -45,6 +45,8 @@ from scipy.linalg import lapack
 from scipy.sparse import csgraph
 from scipy.sparse.linalg import splu
 
+from .model import _compile_generated
+
 __all__ = ["Node", "Element", "Resistor", "Inductor", "Capacitor", "VoltageSource",
            "CurrentSource", "CurrentState", "Dissipation", "Transformer", "Switch", "Diode", "Netlist", "Mode", "Topology", "StateSpace",
            "Grouping", "ConductionError", "FORMS", "QUANTITIES"]
@@ -1628,8 +1630,8 @@ class _Projector:
             f"    return _array(({projected},)), _array(({multipliers},)), {loss}"
         )
         namespace = {"_array": np.asarray, "_rtol": _NOOP_RTOL}
-        exec(compile("def project(y, u):\n" + "\n".join(lines) + "\n",
-                     "<peslite state projection>", "exec"), namespace)
+        source = "def project(y, u):\n" + "\n".join(lines) + "\n"
+        exec(_compile_generated(source, "<peslite state projection>"), namespace)
         return namespace["project"]
 
     def __call__(self, y: NDArray[np.float64], u: NDArray[np.float64]
@@ -3608,8 +3610,8 @@ class Netlist:
                   if part == "outputs" else ", ".join(map(_tuple_source, (dx, outputs, u_names, du_names))))
         statements = tuple(lines)
         lines.append("    return " + result)
-        exec(compile("def evaluate(t, y):\n" + "\n".join(lines) + "\n",
-                     "<peslite scalar circuit equations>", "exec"), env)
+        source = "def evaluate(t, y):\n" + "\n".join(lines) + "\n"
+        exec(_compile_generated(source, "<peslite scalar circuit equations>"), env)
         evaluate = env["evaluate"]
         evaluate._peslite_scalar_program = (
             statements,
@@ -3817,7 +3819,7 @@ class Netlist:
                   _tuple_source(derivative_text if part == "derivatives" else output_text))
         lines = ["def evaluate(t, y):", *preamble,
                  *(f"    {line}" for line in shared), f"    return {result}"]
-        exec(compile("\n".join(lines) + "\n", "<peslite dynamic circuit equations>", "exec"), env)
+        exec(_compile_generated("\n".join(lines) + "\n", "<peslite dynamic circuit equations>"), env)
         evaluate = env["evaluate"]
         evaluate._peslite_scalar_program = (
             tuple((*preamble, *(f"    {line}" for line in shared))),
@@ -4416,7 +4418,7 @@ class Netlist:
             expression = (expressions[0] if len(expressions) == 1
                           else "min(" + ", ".join(expressions) + ")")
             source = f"def margin(output):\n    return float({expression})\n"
-            exec(compile(source, "<peslite diode margin>", "exec"), namespace)
+            exec(_compile_generated(source, "<peslite diode margin>"), namespace)
             evaluator = namespace["margin"]
         self._scalar_margin_functions[key] = evaluator
         while len(self._scalar_margin_functions) > self.cache_size:

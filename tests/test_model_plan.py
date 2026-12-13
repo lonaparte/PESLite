@@ -169,6 +169,28 @@ def test_stateless_output_only_connection_is_not_evaluated_by_rhs():
     assert source.calls == 1
 
 
+def test_identical_plans_share_code_but_bind_independent_subsystems():
+    first, second = _Feedthrough(offset=2.0), _Feedthrough(offset=5.0)
+    left = Model({"part": first}, {})
+    right = Model({"part": second}, {})
+    code = left.rhs_list.__code__
+    assert right.rhs_list.__code__ is code
+    left.rhs_list(0.0, [])
+    right.rhs_list(0.0, [])
+    assert (first.output.x, second.output.x) == (2.0, 5.0)
+
+    second.output_stages = (OutputMethod("set_outputs", ("x", "feedback"), ("x",), rhs=False),)
+    right.rebuild_evaluation_plan()
+    changed = right.rhs_list.__code__.co_filename
+    assert changed != code.co_filename
+    assert linecache.getlines(changed) == right.compiled_source.splitlines(True)
+    assert linecache.getlines(code.co_filename) == left.compiled_source.splitlines(True)
+    del second.output_stages
+    right.rebuild_evaluation_plan()
+    assert right.rhs_list.__code__ is code
+    assert changed not in linecache.cache
+
+
 @pytest.mark.parametrize("cyclic", [False, True])
 def test_generated_source_cache_follows_model_lifetime(cyclic):
     def cached_models():
@@ -184,9 +206,9 @@ def test_generated_source_cache_follows_model_lifetime(cyclic):
     assert weakref.getweakrefcount(live) == cleanups
     assert linecache.getlines(filename) == live.compiled_source.splitlines(keepends=True)
     released = []
-    for _ in range(32):
+    for name in ("live", "temporary") * 16:
         part = _Feedthrough()
-        temporary = Model({"temporary": part}, {})
+        temporary = Model({name: part}, {})
         if cyclic:
             part.owner = temporary
         released.append(weakref.ref(temporary))

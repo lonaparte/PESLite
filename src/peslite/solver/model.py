@@ -24,6 +24,7 @@ import weakref
 from collections import Counter, deque
 from dataclasses import Field, dataclass, field
 from functools import lru_cache
+from hashlib import blake2b
 from types import MethodType
 from typing import (Any, Callable, ClassVar, Iterable, Mapping, Protocol, Sequence,
                     get_args, get_origin, get_type_hints, runtime_checkable)
@@ -1100,9 +1101,18 @@ class _PlanCodeEmitter:
                                 for name, expression in zip(values, expressions))], values
 
 
-def _function(signature: str, body: list[str]) -> list[str]:
-    """Source lines for a generated function."""
-    return [f"def {signature}:"] + ["    " + line for line in body or ["pass"]]
+@lru_cache(maxsize=128)
+def _compile_generated(source: str, filename: str):
+    """Share bytecode across builds while each execution binds its own namespace."""
+    return compile(source, filename, "exec")
+
+
+def _straight_line_source(programs: Sequence[tuple[str, Sequence[str]]]) -> str:
+    lines = []
+    for signature, body in programs:
+        lines.append(f"def {signature}:")
+        lines.extend("    " + line for line in body or ("pass",))
+    return "\n".join(lines) + "\n"
 
 
 def _compile_straight_line(
@@ -1110,12 +1120,19 @@ def _compile_straight_line(
     programs: Sequence[tuple[str, Sequence[str]]],
 ) -> str:
     """Compile ordered straight-line functions and return their generated source."""
-    source = "\n".join(
-        line for signature, body in programs
-        for line in _function(signature, list(body))
-    ) + "\n"
-    exec(compile(source, filename, "exec"), env)
+    source = _straight_line_source(programs)
+    exec(_compile_generated(source, filename), env)
     return source
+
+
+_source_users: Counter[str] = Counter()
+
+
+def _release_source(filename: str) -> None:
+    _source_users[filename] -= 1
+    if not _source_users[filename]:
+        del _source_users[filename]
+        linecache.cache.pop(filename, None)
 
 
 def _signal_error(a: Any, b: Any) -> tuple[float, float]:
@@ -2121,21 +2138,27 @@ class Model:
             for d, is_c in zip(got, flags):
                 packed += [f"{d}.real", f"{d}.imag"] if is_c else [d]
 
-        filename = f"<peslite model {id(self):#x}>"
-        source = _compile_straight_line(env, filename, (
+        source = _straight_line_source((
             ("_load(v)", load),
             ("_outputs(t)", plan),
             ("_zoh_outputs(t)", zoh_plan),
             ("rhs_list(t, v)", load + derivative_plan + derive
              + [f"return [{', '.join(packed)}]"]),
         ))
-        linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
-        self.compiled_source = source
+        filename = f"<peslite model {blake2b(source.encode(), digest_size=16).hexdigest()}>"
+        exec(_compile_generated(source, filename), env)
+        if source != getattr(self, "compiled_source", None):
+            if hasattr(self, "_source_cleanup"):
+                self._source_cleanup()
+            _source_users[filename] += 1
+            self._source_cleanup = weakref.finalize(self, _release_source, filename)
+            self.compiled_source = source
+        if filename not in linecache.cache:
+            linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
         names = ("_load", "_outputs", "_zoh_outputs", "rhs_list")
         compiled = tuple(env[name] for name in names)
         previous = getattr(self, "_compiled_plan_functions", None)
         if previous is None:
-            weakref.finalize(self, linecache.cache.pop, filename, None)
             active = compiled
             for name, function in zip(names, active):
                 setattr(self, name, function)
