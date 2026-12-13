@@ -339,6 +339,7 @@ class Structure:
                  labels: Sequence[str] = ()) -> None:
         self.groups = [np.asarray(g, dtype=np.intp) for g in groups if len(g)]
         self.interface = np.asarray(interface, dtype=np.intp)
+        self.networks = ()
         self.labels = list(labels) if labels else [f"group {k}" for k in range(len(self.groups))]
 
     @classmethod
@@ -419,6 +420,7 @@ class LinearSystem:
         self._blocks: list[_Block] = []
         self._factors: dict[Any, Any] = {}
         self._parts: dict[Any, Any] = {}  # per-group factorizations, reused while their entries hold
+        self._network = None
         self._mode: Any = None
         self._modes: "OrderedDict[Any, NDArray[np.float64]]" = OrderedDict()
         self._exact = np.zeros(0, dtype=bool)
@@ -426,7 +428,7 @@ class LinearSystem:
     # ---------------------------------------------------------------- Jacobian
     def invalidate(self) -> None:
         """Forget every Jacobian and factorization (parameters changed)."""
-        self.J = None
+        self.J = self._network = None
         self._factors.clear()
         self._parts.clear()
         self._mode = None
@@ -491,6 +493,21 @@ class LinearSystem:
         self.n_jacobians += cols.size
         return out
 
+    def _bind_networks(self, f, t, y, f0):
+        """Keep exact, independent network columns implicit in their sparse equations."""
+        plans = self.structure.networks
+        indices, topologies = zip(*(plan.implicit_block() for plan in plans))
+        if any(top.gauge_singular for top in topologies):
+            return False
+        key = topologies, self.mode_key() if self.mode_key is not None else None
+        if self._network is not None and self._network[0] == key:
+            return True
+        rest = np.setdiff1d(np.arange(y.size), np.concatenate(indices))
+        columns = self._columns(f, t, y, f0, rest) if rest.size else None
+        self._network = key, indices, rest, columns
+        self._factors.clear()
+        return True
+
     def ensure(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64]) -> None:
         """Form the Jacobian at ``(t, y)`` unless one is held."""
         if not self._blocks or self._blocks[0].direction.size != y.size:
@@ -516,6 +533,10 @@ class LinearSystem:
 
     def update(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64]) -> None:
         """The iteration stopped contracting: find the current topology or form ``J`` again."""
+        if self._network is not None:
+            self._network = None
+            self._bind_networks(f, t, y, f0)
+            return
         if self.J is None:
             return self.ensure(f, t, y, f0)
         self._refresh_exact()
@@ -687,6 +708,36 @@ class _ShiftFactor:
         return x
 
 
+class _NetworkShift:
+    """Eliminate the remaining states first. Their equations do not read network states."""
+
+    def __init__(self, shift, owner):
+        (topologies, _mode), indices, self.rest, columns = owner._network
+        self.solvers = [(index, top.shifted_state_solver(shift))
+                        for index, top in zip(indices, topologies)]
+        owner.n_factorizations += len(self.solvers)
+        if self.rest.size:
+            factor, self.solve_rest = _lu_backend()
+            self.coupling = shift * columns
+            self.lu = factor(np.eye(self.rest.size) - self.coupling[self.rest], check_finite=False)
+            owner.n_factorizations += 1
+
+    def solve(self, r):
+        x = np.empty_like(r)
+        if self.rest.size:
+            x[self.rest] = self.solve_rest(self.lu, r[self.rest], check_finite=False)
+            r = r + self.coupling @ x[self.rest]
+        for index, solve in self.solvers:
+            x[index] = solve(r[index])
+        return x
+
+    def step(self, r, t, inputs):
+        x, dx = np.empty_like(r), np.empty_like(r)
+        for (index, solve), source in zip(self.solvers, inputs):
+            x[index], dx[index] = solve(r[index], source(t))
+        return x, dx
+
+
 class _Factor:
     """Diagonalize a real RK tableau and solve once per real mode or conjugate pair.
 
@@ -722,9 +773,8 @@ class _Factor:
                 # Eigenvectors have arbitrary phases. Pair them before transforming real residuals.
                 vectors[:, partner] = vectors[:, stage].conjugate()
                 shift = h * value
-            factor = _ShiftFactor(
-                J, structure, shift, owner, (h, method, factor_index)
-            )
+            factor = (_NetworkShift(shift, owner) if owner._network is not None else
+                      _ShiftFactor(J, structure, shift, owner, (h, method, factor_index)))
             factor_index += 1
             if partner is None:
                 self.real.append((stage, factor))
@@ -778,9 +828,28 @@ class ImplicitSolver(_Advancing):
         before = lin.n_rhs
         f0 = f(t0, y)
         self.n_rhs += 1
-        lin.ensure(f, t0, y, f0)
-        for k in range(n):
-            y, f0 = self._step(f, t0 + k * h, y, h, f0, 0)
+        model = getattr(f, "__self__", None)
+        direct = None
+        if (lin.structure is not None and lin.structure.networks and model is not None
+                and f == getattr(model, "rhs", None)
+                and lin._bind_networks(f, t0, y, f0)):
+            (topologies, _), _, rest, _ = lin._network
+            if self.method == "trapezoidal" and not rest.size:
+                inputs = [p.step_inputs(model, top) for p, top in zip(lin.structure.networks, topologies)]
+                if all(inputs):
+                    direct = lin.factor(h, self.method).real[0][1]
+        else:
+            if lin._network is not None:
+                lin.invalidate()
+            lin.ensure(f, t0, y, f0)
+        if direct is not None:
+            for k in range(n):
+                end = t0 + (k + 1) * h
+                y, f0 = direct.step(y + (h * 0.5) * f0, end, inputs)
+                _accepted(end, y)
+        else:
+            for k in range(n):
+                y, f0 = self._step(f, t0 + k * h, y, h, f0, 0)
         self.n_rhs += lin.n_rhs - before
         return SolverStep(t1, y, self.n_rhs)
 

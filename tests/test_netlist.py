@@ -688,7 +688,11 @@ def test_export_planning_covers_default_device_circuits_and_diode_modes():
     circuit, = direct.system.circuits
     decompositions = tuple(value for value in circuit._mode_decompositions.values() if value)
     assert decompositions
-    assert decompositions[-1].variables == (("closed", 0), ("closed", 1))
+    # The grid connection is fixed, the converter breaker can still trip.
+    variable, = decompositions[-1].variables
+    assert variable[0] == "closed"
+    switch = circuit.netlist._switches[variable[1]]
+    assert switch.closed.record is direct.system.units["vsc"].branch_f
 
     diode = peslite.Simulation(peslite.load(
         EXAMPLES / "buck-example.pes", **QUIET,
@@ -1038,3 +1042,52 @@ def test_symbolic_factors_replay_the_joint_elimination():
         assert nl._symbolic_source(factors.solve(right)) == nl._symbolic_source(joint)
     with pytest.raises(ValueError):
         factors.solve([0.0, 0.0, 0.0])
+
+
+@pytest.mark.parametrize("shift", [2.5e-5, 1.0e-5 + 4.0e-6j])
+def test_shifted_network_retains_source_rates_and_coupled_states(shift):
+    net = Netlist("nodal")
+    a, b, c = Node(), Node(), Node()
+    net.add(VoltageSource(a, None, lambda t: 10.0 + t),
+            Capacitor(a, None, 1e-6, [0]), Resistor(a, b, 2.0),
+            Inductor(branches=[(b, None), (c, None)], state=[2, 1],
+                     L=[[1e-3, 0.1e-3], [0.1e-3, 2e-3]]),
+            Resistor(c, None, 3.0))
+    topology = net.topology()
+    solve = topology.shifted_state_solver(shift)
+    assert topology._state_space is None
+    r = np.array([3.0, -0.5, 0.1])
+    space = topology.state_space
+    matrix = np.eye(3) - shift * space.A
+    np.testing.assert_allclose(solve(r), np.linalg.solve(matrix, r), atol=1e-12)
+    u, du = np.array([5.0]), np.array([7.0])
+    x, dx = solve(r, np.concatenate((u, du)))
+    np.testing.assert_allclose(x, r + shift * dx)
+    np.testing.assert_allclose(dx, space.A @ x + space.B @ u + space.B1 @ du, atol=1e-10)
+
+
+def test_network_inputs_share_voltage_and_current_waveforms_and_preserve_custom_laws():
+    from peslite.assembly.elements import circuit_structure, lower
+    from peslite.components.source import ACCurrentSource, DCCurrentSource, DCVoltageSource
+    from peslite.solver.model import Model
+
+    ac = ACVoltageSource(300.0, 20.0)
+    dc = DCVoltageSource(12.0)
+    current = ACCurrentSource(310.0, 5.0, phases=1)
+    held = DCCurrentSource(1.0)
+    custom = ACCurrentSource(320.0, 2.0, phi=lambda t: 0.1 * t * t, phases=1)
+    parts = dict(ac=ac, dc=dc, current=current, held=held, custom=custom)
+    ports = {"a": [ac.emf_port], "b": [dc.emf_port, current.port, held.port, custom.port]}
+    declarations = {id(sub): compile_network(sub) for sub in parts.values()}
+    subs, links, zoh, circuit = lower("nodal", parts, {}, {}, ports, declarations)
+    model = Model(subs, links, zoh, linear_structure=lambda m: circuit_structure(m, [circuit]))
+    y = model.get_initial_values()
+    net = circuit.netlist
+    for level in (1.0, 3.0):
+        held.set_parameters(current=level)
+        model.sync(0.0, y)
+        inputs = circuit._structure_plan.step_inputs(model, net.topology())
+        for t in (0.001, 0.03):
+            values = inputs(t).copy()
+            model.sync(t, y)
+            np.testing.assert_allclose(values, net.inputs(t), rtol=1e-14, atol=1e-14)

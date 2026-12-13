@@ -9,11 +9,11 @@ import pytest
 from peslite.assembly import cpp
 from peslite.assembly.cpp import (_ALGEBRAIC_SOLVER, _ControlGenerator, _ModelGenerator,
                                   _RuntimeParameters, _number, _uses_implementation)
+from peslite.assembly.elements import NetworkView
 from peslite.components import Bag
 from peslite.components.dclink import DCLink
-from peslite.components.source import DCVoltageSource
+from peslite.components.source import ACCurrentSource, ACVoltageSource, DCVoltageSource
 from peslite.components.passive import RLBranch
-from peslite.components.source import ACVoltageSource
 from peslite.solver.model import Empty, Model
 from peslite.control import DUTY_RATIO, Loop
 from peslite.control.blocks import PI
@@ -125,6 +125,19 @@ def test_generated_rhs_caches_guarded_shared_expressions_without_closures():
     assert "_ready ?" in body
     assert "_ready = true" in body
     assert "[&]() -> double" not in body
+
+
+def test_guarded_equation_does_not_expand_shared_dependencies_per_reference():
+    terms = {"std::sqrt(x)": ("term_0", True, "real")}
+    for i in range(1, 15):
+        terms[f"term_{i-1}() + term_{i-1}()"] = (f"term_{i}", True, "real")
+    lines = _ModelGenerator._term_declarations(
+        "term_", terms, ["return x > 0 ? term_14() : 0;"], closures=False,
+    )
+    body = "\n".join(lines)
+    assert body.count("std::sqrt(x)") == 1
+    assert body.index("x > 0") < body.index("std::sqrt(x)")
+    assert "[&]" not in body
 
 
 @pytest.mark.parametrize("value", [-1.0, 0.0, 2.0])
@@ -288,15 +301,16 @@ def test_native_inherited_source_keeps_the_existing_adapter():
 
 
 @pytest.mark.parametrize("phases", [1, 3])
-def test_native_ac_source_preserves_the_connected_phase_representation(phases, tmp_path):
-    source = ACVoltageSource(2.0 * np.pi * 50.0, 325.0, phases=phases)
-    model = Model({"source": source}, {})
+@pytest.mark.parametrize("kind", [ACVoltageSource, ACCurrentSource])
+def test_native_ac_source_preserves_the_connected_phase_representation(phases, kind, tmp_path):
+    source = kind(2.0 * np.pi * 50.0, 325.0, phi=lambda t: 0.3 + t, phases=phases)
+    model = Model({"source": NetworkView(source)}, {})
     times = (0.0, 1.0e-3, 2.5e-3)
-    actual = _run_model(model, [(source.output, "voltage")], tmp_path, times=times)
+    actual = _run_model(model, [(source.output, source.quantity)], tmp_path, times=times)
     expected = []
     for time in times:
         source.set_outputs(time)
-        expected.append(source.output.voltage)
+        expected.append(getattr(source.output, source.quantity))
     np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-14)
 
 

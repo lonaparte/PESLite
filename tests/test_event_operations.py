@@ -372,3 +372,17 @@ def test_controller_retune_preserves_states_and_prepares_flow_once(tmp_path, mod
     assert graph.nodes["SRFPLL"].kp == 10.0
     assert graph.nodes["DCVoltageControl"].kp == -0.4
     assert all(np.isfinite(values[-1]) for values in result.states.values())
+
+
+def test_branch_can_switch_without_any_scheduled_event():
+    system = peslite.System(from_dict({
+        "base": _tree()["base"],
+        "buses": {"bus": {"phases": 1, "c": 1e-3}},
+        "branches": {"line": {"bus1": "bus", "bus2": "ground", "r": 10.0, "l": 1e-3}},
+        "simulation": {"t_end": 1e-3},
+    }))
+    for connected in (True, False, True):
+        system.switch("line", connected, 0.0)
+        system.reconcile_circuits(0.0)
+        derivative = system.model.rhs_list(0.0, [10.0, 0.0])
+        assert derivative[1] == pytest.approx(10000.0 if connected else 0.0)

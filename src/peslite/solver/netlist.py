@@ -2281,6 +2281,56 @@ class Topology:
             return np.zeros(0)
         return self.lu.solve(self._K @ (np.concatenate((x, u, du)) if self.any_rate else np.concatenate((x, u))))
 
+    def shifted_state_solver(self, shift: complex):
+        """Factor x = r + shift * dx using the same derivative MNA as solve().
+
+        With P selecting dx from z, solve (M - shift Ky P) z = K [r, u, du].
+        Keep P as extra rows during elimination so the reduced equations also
+        recover the derivatives without a second network solve.
+        """
+        n = self._net_shape[0]
+        pick = sp.csr_matrix((np.ones(n), (np.arange(n), self.xd_index)), shape=(n, self.n_z))
+        system = sp.csr_matrix(self.M) - shift * (self.Ky @ pick)
+        inputs = sp.csr_matrix(self._K)
+        rows = sp.bmat([[system, -inputs], [pick, None]], format="csr")
+        size = self.n_z
+        nodes = self._store[0].n_e
+        # A local equation with one branch unknown gives a direct substitution
+        # in terms of node voltages and history. Leave coupled rows to sparse LU.
+        while size > nodes:
+            local = rows[nodes:size, nodes:size]
+            local.eliminate_zeros()
+            eq = np.flatnonzero(np.diff(local.indptr) == 1)
+            if not eq.size:
+                break
+            col, first = np.unique(local.indices[local.indptr[eq]], return_index=True)
+            eq, col = eq[first] + nodes, col + nodes
+            other = np.ones(rows.shape[0], dtype=bool)
+            other[eq] = False
+            keep = np.ones(rows.shape[1], dtype=bool)
+            keep[col] = False
+            scale = np.asarray(rows[eq, col]).ravel()
+            substitution = rows[eq][:, keep].multiply((1.0 / scale)[:, None])
+            reduced = rows[other]
+            rows = reduced[:, keep] - reduced[:, col] @ substitution
+            size -= col.size
+        lu = _factor(rows[:size, :size], "shifted network")
+        drive = -rows[:size, size:]
+        observe = rows[size:, :size]
+        history = rows[size:, size:]
+
+        state_drive, state_history = drive[:, :n], history[:, :n]
+
+        def solve(r, sources=None):
+            data = r if sources is None else np.concatenate((r, sources))
+            rhs = state_drive if sources is None else drive
+            direct = state_history if sources is None else history
+            dx = observe @ lu.solve(rhs @ data) + direct @ data
+            x = r + shift * dx
+            return x if sources is None else (x, dx)
+
+        return solve
+
     @property
     def state_space(self) -> StateSpace:
         """The dense state space of the mode, formed from the same factorization on first use."""
@@ -2294,6 +2344,13 @@ class Topology:
                 T = lu.solve(K, lu.plan.shared("state_space", K))
             else:
                 T = lu.solve(K) if self.n_z else np.zeros((0, K.shape[1]))
+            if self.dependent.any():
+                # Preserve direct constraints exactly. A roundoff current in an
+                # open branch would otherwise trigger another projection at once.
+                equations = sp.csr_matrix(self.M)
+                rows = np.flatnonzero(np.diff(equations.indptr) == 1)
+                entries = equations.indptr[rows]
+                T[equations.indices[entries]] = K[rows] / equations.data[entries, None]
             T[:, n_x + n_u:][:, ~self._rate_columns] = 0.0
             X, O = T[self.xd_index], self.S_out @ T
             a, b = slice(0, n_x), slice(n_x, n_x + n_u)
@@ -2768,7 +2825,8 @@ class Netlist:
         self._gates: list[tuple[int, Callable[[], bool]]] = []  # (diode, gate) of device positions
         self._gated_state: tuple[bool, ...] = ()
         self._gate_resistance_sensitive = False
-        self.states = np.zeros(0, dtype=np.intp)
+        self._state_indices: dict[int, None] = {}
+        self._states = np.zeros(0, dtype=np.intp)
         self._ordered = True  # the states are y[0:n_x] in order
         self.n_e = self.n_bd = self.n_x = self.n_u = 0
         self.impulsive_supply = 0.0
@@ -2819,16 +2877,28 @@ class Netlist:
             self.n_e += node.dim
         return v
 
+    @property
+    def states(self) -> NDArray[np.intp]:
+        """State indices in insertion order, materialized after assembly."""
+        if self._states.size != len(self._state_indices):
+            self._states = np.fromiter(self._state_indices, dtype=np.intp)
+        return self._states
+
     def add(self, *elements: Element) -> Element:
         """Add primitives; returns the (first) element."""
         for el in elements:
-            if not isinstance(el, Element) or any(el is e for e in self.elements):
+            if not isinstance(el, Element) or id(el) in self._ports:
                 raise ValueError(f"{el!r} is not a new netlist element")
             if not el.name:
                 el.name = f"{type(el).__name__.lower()}{len(self.elements)}"
             state = getattr(el, "state", None)
-            if state is not None and np.intersect1d(state, self.states).size:
-                raise ValueError(f"{el.name}: state indices {np.intersect1d(state, self.states).tolist()} are taken")
+            if state is not None:
+                indices = state.tolist()
+                taken = self._state_indices.keys() & indices
+                if taken:
+                    raise ValueError(f"{el.name}: state indices {sorted(taken)} are taken")
+                self._ordered = self._ordered and indices == list(range(self.n_x, self.n_x + len(indices)))
+                self._state_indices.update(dict.fromkeys(indices))
             self.elements.append(el)
             ids = []
             for port, (a, b) in enumerate(el.ports):
@@ -2843,8 +2913,6 @@ class Netlist:
                 self._branches.append(br)
             self._ports[id(el)] = ids
             if state is not None:
-                self.states = np.concatenate([self.states, state])
-                self._ordered = bool(np.array_equal(self.states, np.arange(self.states.size)))
                 if isinstance(el, Capacitor):
                     self._capacitors.append(el)
                 elif not isinstance(el, CurrentState):
@@ -3351,7 +3419,12 @@ class Netlist:
     def inputs(self, t: float) -> NDArray[np.float64]:
         """The source values ``u`` at ``t``."""
         u = np.empty(self.n_u)
-        for value, o, d, name in self._source_slots:
+        self.fill_inputs(t, u, self._source_slots)
+        return u
+
+    @staticmethod
+    def fill_inputs(t, u, slots):
+        for value, o, d, name in slots:
             v = value(t)
             if d == 1 and isinstance(v, (float, int)):
                 u[o] = v
@@ -3359,7 +3432,6 @@ class Netlist:
                 u[o], u[o + 1] = v.real, v.imag
             else:
                 u[o:o + d] = _vector(v, d, name)
-        return u
 
     def source_values(self, t: Any) -> tuple[Any, ...]:
         """Source values without coercing equation values to numbers."""

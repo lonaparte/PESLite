@@ -15,6 +15,7 @@ from typing import (Any, Callable, Mapping, Optional, Sequence, Union, get_args,
                     get_origin, get_type_hints)
 
 import numpy as np
+import scipy.sparse as sp
 
 from ..solver.energy import Energetic, Port, StoragePort, spec_of
 from ..solver.model import (ConfigError, Empty, _complex, _parameter_type, _real,
@@ -1525,7 +1526,17 @@ class Circuit:
                     f"{type(comp).__name__}.{field}: combined netlist quantities differ in dimension"
                 )
             value(self.published[id(comp), field], terms, dimensions.pop() if dimensions else 1)
-        self.publications = tuple(publications)
+        self.publications = {key: (dim, terms) for key, dim, terms in publications}
+        targets = {key: [(self.output, key)] for key in self.publications}
+        for port, _group, voltage, current in self.port_values:
+            for key, field in ((voltage, "voltage"), (current, "current")):
+                if key in targets:
+                    targets[key].append((port, field))
+        components = {id(component): component for component in self.components}
+        for (owner, field), key in self.published.items():
+            if owner in components and key in targets:
+                targets[key].append((components[owner].output, field))
+        self._publication_targets = targets
         selected = (tuple(range(net.n_out)) if self.form == "device" else
                     tuple(sorted({index for _key, _dimension, terms in publications
                                   for _factor, output in terms
@@ -1534,17 +1545,10 @@ class Circuit:
         position = {index: k for k, index in enumerate(selected)}
         lines: list[str] = []
         env: dict[str, Any] = {}
-        computed: dict[str, str] = {}
-        for key, dimension, terms in publications:
-            parts = [
-                " + ".join(
-                    f"{factor!r} * o[{position[output.start + k]}]"
-                    for factor, output in terms
-                ) or "0.0"
-                for k in range(dimension)
-            ]
-            expression = (f"({parts[0]}) + 1j * ({parts[1]})" if dimension == 2 else parts[0])
-            self._append_publication_writes(key, expression, lines, env, "runtime", computed)
+        self._append_publications(
+            tuple(self.publications), {i: f"o[{k}]" for i, k in position.items()},
+            lines, env, "runtime",
+        )
         lines.extend(f"output.{output} = input.{input_}" for input_, output in self.passthrough)
         env.update(input=self.input, output=self.output)
         _compile_straight_line(env, "<peslite circuit outputs>", (("publish(o)", lines),))
@@ -1768,8 +1772,7 @@ class Circuit:
         namespace: dict[str, Any], label: str,
     ) -> None:
         """Append direct circuit-output and physical-port writes for scalar netlist rows."""
-        publications = {key: (dimension, terms)
-                        for key, dimension, terms in self.publications}
+        publications = self.publications
 
         def scaled(factor: float, expression: str) -> str:
             return f"({expression})" if factor == 1.0 else f"{factor!r} * ({expression})"
@@ -1799,17 +1802,6 @@ class Circuit:
         and the body's own locals and write only output records, so an equal expression has the
         same value and reuses the local.
         """
-        targets: list[tuple[Any, str]] = [(self.output, key)]
-        for port, _group, voltage_key, current_key in self.port_values:
-            if key == voltage_key:
-                targets.append((port, "voltage"))
-            if key == current_key:
-                targets.append((port, "current"))
-        components = {id(component): component for component in self.components}
-        for (owner, field), published in self.published.items():
-            component = components.get(owner)
-            if component is not None and published == key:
-                targets.append((component.output, field))
         known = computed.get(expression)
         if known is not None:
             expression = known
@@ -1818,7 +1810,7 @@ class Circuit:
             body.append(f"{value} = {expression}")
             computed[expression] = value
             expression = value
-        for target, field in targets:
+        for target, field in self._publication_targets[key]:
             token = f"_circuit_output_{label}_{len(namespace)}"
             namespace[token] = target
             body.append(f"{token}.{field} = {expression}")
@@ -1898,8 +1890,7 @@ class Circuit:
         numeric = self.form != "device"
         if not numeric and net._diodes:
             return False
-        publications = {key: (dimension, terms)
-                        for key, dimension, terms in self.publications}
+        publications = self.publications
         if set(publications) | {output for _input, output in self.passthrough} != set(self.outputs):
             return False
         conservative = dependency_topologies is None
@@ -2036,17 +2027,19 @@ class Circuit:
         self._stage_signature = signature
         return True
 
-    def plan_export(self) -> None:
+    def plan_export(self, fixed=frozenset(), mode_budget: int | None = None) -> None:
         """Make one dependency plan safe for every binary-device mode."""
         net = self.netlist
         variables = (
-            *(("closed", index) for index in range(len(net._switches))),
+            *(("closed", index) for index, switch in enumerate(net._switches)
+              if not isinstance(switch.closed, _BoundValue)
+              or (id(switch.closed.record), switch.closed.field) not in fixed),
             *(("conducting", index) for index in range(len(net._diodes))),
         )
         if not variables:
             return
         topology = net.topology()
-        decomposition = _mode_decomposition(self, variables, topology.mode)
+        decomposition = _mode_decomposition(self, variables, topology.mode, mode_budget)
         previous = self._stage_signature
         planned = None if decomposition is None else decomposition.topologies
         if not self._compile_equation_stages(dependency_topologies=planned):
@@ -3365,14 +3358,84 @@ class _CircuitPlan:
     __slots__ = ("circuit", "local_to_model", "transform", "inverse", "states", "exact",
                  "skipped", "groups", "labels", "interface")
 
-    def __init__(self, circuit: Circuit, local_to_model: np.ndarray, transform: np.ndarray,
-                 inverse: np.ndarray, states: np.ndarray, exact: np.ndarray, skipped: np.ndarray,
+    def __init__(self, circuit: Circuit, local_to_model: np.ndarray,
+                 transform: Optional[sp.csr_matrix], inverse: Optional[sp.csr_matrix],
+                 states: np.ndarray, exact: np.ndarray, skipped: np.ndarray,
                  groups: Sequence[set[int]], labels: Sequence[str], interface: set[int]) -> None:
         self.circuit = circuit
         self.local_to_model = local_to_model
-        self.transform, self.inverse = transform, inverse
+        self.transform, self.inverse = transform, inverse  # None is the identity
         self.states, self.exact, self.skipped = states, exact, skipped
         self.groups, self.labels, self.interface = tuple(groups), tuple(labels), frozenset(interface)
+
+    def implicit_block(self):
+        return self.local_to_model[self.states], self.circuit.netlist.topology()
+
+    def step_inputs(self, model, topology):
+        """Bind time-driven inputs for one fixed mode. Keep feedback in the model plan."""
+        circuit = self.circuit
+        net = circuit.netlist
+        if net._diodes or net._dynamic_ratios or circuit._mixtures:
+            return None
+        written = {field for owner, field in model.connections if owner is circuit}
+        if any(not isinstance(s.closed, _BoundValue) or
+               (s.closed.record is circuit.input and s.closed.field in written)
+               for s in net._switches):
+            return None
+        from ..components.source import PhaseLaw
+
+        dynamic, waves, slots = set(), [], []
+        for (src, _), slot in zip(net._sources, net._source_slots):
+            value, offset, dimension, _ = slot
+            for binding in (value, src.derivative):
+                if binding is None:
+                    continue
+                if not isinstance(binding, _BoundValue) or binding.record is not circuit.input:
+                    return None
+                written.discard(binding.field)
+            if src.derivative is not None:
+                dynamic.add(src.derivative.field)
+            link = model.connections.get((circuit, value.field))
+            if isinstance(link, tuple) and len(link) == 2 and not value.invert:
+                owner, name = link
+                source = getattr(owner, "equation_owner", owner)
+                if name == getattr(source, "quantity", None):
+                    if getattr(source.set_outputs, "_peslite_device_adapter", False):
+                        continue  # Held output. The initial RHS already loaded its value.
+                    law = getattr(source, "output_law", None)
+                    waveform = law() if law is not None else None
+                    if waveform is not None:
+                        peak, w0, phase = waveform
+                        waves.append((offset, dimension == 2, value.factor * peak, w0, *phase))
+                        continue
+            dynamic.add(value.field)
+            slots.append(slot)
+        if written:
+            return None
+        refresh = model.time_input_evaluator(circuit, dynamic) if dynamic else None
+        if dynamic and refresh is None:
+            return None
+        data = np.zeros(net.n_u * (2 if topology.any_rate else 1))
+        data[:net.n_u] = net.inputs(circuit.t)
+        if waves:
+            offsets, vector, peak, w0, *parts = map(np.asarray, zip(*waves))
+            phase = PhaseLaw(*parts)
+            imag = offsets[vector] + 1
+            imag_peak = peak[vector]
+
+        def inputs(t):
+            if refresh is not None:
+                refresh(t)
+                net.fill_inputs(t, data, slots)
+            if waves:
+                theta = w0 * t + phase(t)
+                data[offsets] = peak * np.cos(theta)
+                data[imag] = imag_peak * np.sin(theta[vector])
+            if topology.any_rate:
+                data[net.n_u:] = net.rates(t, topology.needs_rate)
+            return data
+
+        return inputs
 
 
 class _ModeDecomposition:
@@ -3451,11 +3514,10 @@ def circuit_structure(model: Any, circuits: Sequence[Circuit]):
         ))
 
         local = circuit.n_states
-        transform = np.eye(local)
-        inverse = np.eye(local)
-        for index, matrix, inv in circuit._transforms:
-            transform[np.ix_(index, index)] = matrix
-            inverse[np.ix_(index, index)] = inv
+        transform = inverse = None  # identity unless a component transforms its states
+        if circuit._transforms:
+            transform = _block_identity(local, ((index, T) for index, T, _ in circuit._transforms))
+            inverse = _block_identity(local, ((index, inv) for index, _, inv in circuit._transforms))
         unsafe = {
             int(index)
             for value, _offset, _dimension, _name in circuit.netlist._source_slots
@@ -3496,7 +3558,13 @@ def circuit_structure(model: Any, circuits: Sequence[Circuit]):
         if interior.size:
             groups.append(interior)
             labels.append(label)
-    return Structure(groups, np.array(sorted(all_interface), dtype=np.intp), labels)
+    structure = Structure(groups, np.array(sorted(all_interface), dtype=np.intp), labels)
+    structure.networks = tuple(
+        plan for circuit in circuits if (plan := circuit._structure_plan) is not None
+        and plan.states.size > _DENSE_GROUP and plan.transform is None
+        and plan.states.size == circuit.n_states == plan.exact.size == plan.skipped.size
+    )
+    return structure
 
 
 def circuit_mode_key(circuits: Sequence[Circuit]):
@@ -3537,7 +3605,18 @@ def _placed_linear_matrix(circuit: Circuit, matrix: np.ndarray) -> np.ndarray:
         placed[np.ix_(plan.states, plan.states)] = matrix
     else:
         raise ValueError("a circuit linear matrix does not match its state layout")
-    return plan.inverse @ placed @ plan.transform
+    if plan.transform is None:
+        return placed.copy() if placed is matrix else placed
+    return np.asarray(plan.inverse @ (placed @ plan.transform))
+
+
+def _block_identity(n: int, blocks) -> sp.csr_matrix:
+    """Sparse identity with dense square blocks placed on ``index x index``, in order."""
+    matrix = sp.identity(n, format="lil")
+    for index, block in blocks:
+        index = np.asarray(index, dtype=np.intp)
+        matrix[np.ix_(index, index)] = np.asarray(block, dtype=float)
+    return matrix.tocsr()
 
 
 def _circuit_exact_modes(circuits: Sequence[Circuit]):
@@ -3982,6 +4061,7 @@ def _mode_decomposition(
     circuit: Circuit,
     variables: Sequence[tuple[str, int]],
     reference: Mode,
+    budget: int | None = None,
 ) -> Optional[_ModeDecomposition]:
     """Find independent binary-device families from the circuit connections."""
     variables = tuple((str(field), int(index)) for field, index in variables)
@@ -4010,6 +4090,8 @@ def _mode_decomposition(
 
     try:
         structure = _ModeStructure(net, variables, base)
+        if budget is not None and sum((1 << len(c)) - 1 for c in structure.clusters) > budget:
+            raise RuntimeError("C++ export: circuit mode enumeration exceeds the tracing budget")
         modes: dict[frozenset[int], Mode] = {frozenset(): base}
         decomposition = _ModeDecomposition(
             structure.clusters, structure.equation_owners(net), modes, (),

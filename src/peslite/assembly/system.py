@@ -1740,10 +1740,18 @@ class System:
         for circuit in changed:
             circuit.plan_changed = False
 
-    def plan_export(self) -> None:
-        """Build a fixed model schedule that covers all compiled circuit modes."""
+    def plan_export(self, *, mode_budget: int | None = None) -> None:
+        """Specialize event-owned connections for the exported schedule and equations."""
+        commands = {path for change in self.p.changes for path in change.connections}
+        self.fixed_connections = {
+            (id(breaker), "breaker_open")
+            for section, members in (("branches", self.branches), ("sources", self.sources))
+            for name, member in members.items()
+            if f"{section}.{name}.connected" not in commands
+            for breaker in (getattr(member, "branch", member),)
+        }
         for circuit in self.circuits:
-            circuit.plan_export()
+            circuit.plan_export(self.fixed_connections, mode_budget)
         self.refresh_circuit_plan()
 
     def check_events(self, p: Params) -> None:

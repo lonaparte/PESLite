@@ -2444,9 +2444,14 @@ class _ModelGenerator:
             for component, callback in circuit._hooks:
                 owner = self.component_subsystem.get(id(component), component)
                 self._equation_method_roots.setdefault(id(owner), set()).add(callback.__name__)
+        fixed = getattr(self.system, "fixed_connections", ())
+
         def state_bindings(owner):
             read = getattr(owner, "equation_state_bindings", None)
-            return {} if read is None else read()
+            if read is None:
+                return {}
+            return {name: binding for name, binding in read().items()
+                    if (id(binding[0]), binding[1]) not in fixed}
 
         for sub in self.model.subsystems:
             bindings = state_bindings(sub)
@@ -3024,35 +3029,43 @@ class _ModelGenerator:
                 return f"std::array<double, {kind.partition(':')[2]}>"
             return _CPP_TYPES[kind]
 
+        members: dict[str | None, list[str]] = {}
+        for name in reversed(retained):
+            members.setdefault(scope[name], []).append(name)
+
         if not closures:
+            # Keep each guard's unconditional dependencies in its own scope.
+            # Expanding those assignments at every reference duplicates whole
+            # subgraphs, even though the generated values are cached at runtime.
+            inline.difference_update(members)
             ordered = tuple(reversed(retained))
-            eager_root = {name for name in eager if scope[name] is None}
-            cached = set(retained).difference(eager_root, inline)
 
             def written(match):
                 name = match[1]
-                if name in eager_root:
+                if name in eager:
                     return name
-                code, _kind = retained[name]
-                code = bind(code)
+                code = bind(retained[name][0])
+                assignments = [f"{item} = {bind(retained[item][0])}"
+                               for item in members.get(name, ()) if item in eager]
+                if assignments:
+                    code = "(" + ", ".join([*assignments, code]) + ")"
                 if name in inline:
                     return f"({code})"
                 return (f"({name}_ready ? {name}_value : "
                         f"({name}_value = {code}, {name}_ready = true, {name}_value))")
 
-            declarations = [
-                f"bool {name}_ready = false; {result(retained[name][1])} {name}_value{{}};"
-                for name in ordered if name in cached
-            ]
-            declarations.extend(
-                f"const auto {name} = {bind(retained[name][0])};"
-                for name in ordered if name in eager_root
-            )
+            declarations = []
+            for name in ordered:
+                code, kind = retained[name]
+                if name in eager:
+                    if scope[name] is None:
+                        declarations.append(f"const auto {name} = {bind(code)};")
+                    else:
+                        declarations.append(f"{result(kind)} {name}{{}};")
+                elif name not in inline:
+                    declarations.append(
+                        f"bool {name}_ready = false; {result(kind)} {name}_value{{}};")
             return [*declarations, *(bind(line) for line in lines)]
-
-        members: dict[str | None, list[str]] = {}
-        for name in reversed(retained):
-            members.setdefault(scope[name], []).append(name)
 
         def written(match):
             name = match[1]
@@ -3373,47 +3386,31 @@ class _ModelGenerator:
             return self.value(source, source_field)
         return _sum(f"({_number(gain)} * {self.value(out, name)})" for out, name, gain in fanin)
 
-    def _source_values(self, source: ACVoltageSource) -> tuple[str, str]:
-        entry = next(((name, item) for name, item in self.system.sources.items()
-                      if item is source), None)
-        wrapper = entry[1] if entry is not None else None
-        if wrapper is None:
-            return _number(source.voltage), "0.0"
-        source_name = entry[0]
-        self.event_parameter_bindings.update(
-            (f"sources.{source_name}.{field}", (False, None))
-            for field in ("v", "f", "angle")
-        )
-        scenario = _source_scenario(self.p, f"sources.{source_name}",
-                                    lambda q: q.sources[source_name])
-
-        def piecewise(starts, expressions):
-            result = expressions[0]
-            for start, expression in zip(starts[1:], expressions[1:]):
-                result = f"(event_time >= {_number(start)} ? {expression} : {result})"
-            return result
-
-        magnitudes = [_number(value) for value in scenario._v]
-        magnitude = piecewise(scenario._v_from, magnitudes)
-        phases = []
-        for start, (frequency, angle, phase) in zip(scenario._angle_from, scenario._angle):
-            frequency, angle = _number(frequency), _number(angle)
-            phases.append(f"({_number(phase)} + {angle} + 2.0 * pi * ({frequency} - "
-                          f"{_number(scenario.f0)}) * (t - {_number(max(start, 0.0))}))")
-        return magnitude, piecewise(scenario._angle_from, phases)
-
     def _source_equations(self, source, time="t"):
-        """The native source adapter shared by execution and initial-state presets."""
-        magnitude, phi = self._source_values(source)
-        phi = re.sub(r"\bt\b", f"({time})", phi)
-        magnitude = re.sub(r"\bt\b", f"({time})", magnitude)
-        theta = f"({_number(self.runtime.object(source).w0)} * ({time}) + ({phi}))"
-        voltage = (f"({magnitude}) * std::cos({theta})" if source.phases == 1 else
-                   f"({magnitude}) * Complex{{std::cos({theta}), std::sin({theta})}}")
+        """Use the same phase law for generated output stages and initial presets."""
+        actual = self.runtime.object(source)
+        name = getattr(source, "name", None)
+        t = _Expression(time, "real")
+        if self.system.sources.get(name) is source:
+            self.event_parameter_bindings.update(
+                (f"sources.{name}.{field}", (False, None)) for field in ("v", "f", "angle")
+            )
+            scenario = _source_scenario(self.p, f"sources.{name}", lambda q: q.sources[name])
+            peak, phase = scenario.pieces[0]
+            magnitude, phi = _number(peak), _number(phase(t))
+            for start, (peak, phase) in zip(scenario.starts[1:], scenario.pieces[1:]):
+                guard = f"event_time >= {_number(start)}"
+                magnitude = f"({guard} ? {_number(peak)} : {magnitude})"
+                phi = f"({guard} ? {_number(phase(t))} : {phi})"
+        else:
+            magnitude = _number(getattr(actual, source.quantity))
+            phi = _number(actual.phase(t)) if actual.phase is not None else "0.0"
+        theta = f"({_number(actual.w0)} * ({time}) + ({phi}))"
+        wave = (f"std::cos({theta})" if source.phases == 1 else
+                f"Complex{{std::cos({theta}), std::sin({theta})}}")
         return {"phi": _Expression(phi, "real"), "theta": _Expression(theta, "real"),
-                "voltage": _Expression(
-                    voltage, "real" if source.phases == 1 else "complex"
-                )}
+                source.quantity: _Expression(f"({magnitude}) * {wave}",
+                                             "real" if source.phases == 1 else "complex")}
 
     def _output(self, method: Any) -> list[str]:
         owner = method.__self__
@@ -3463,7 +3460,7 @@ class _ModelGenerator:
             )
         return attributes
 
-    def source_output_lines(self, source: ACVoltageSource) -> list[str]:
+    def source_output_lines(self, source: Any) -> list[str]:
         """Render one source's configured native waveform."""
         return [
             f"{self.value(source.output, field)} = {value.code};"
@@ -4205,7 +4202,9 @@ class _ModelGenerator:
             _Expression.of(value)
             for value in (*closed, *conducting, *(gates[index] for index in gate_indices))
         )
-        if all(value.code in ("true", "false") for value in mode_values):
+        variable = [i for i, value in enumerate(mode_values) if value.code not in ("true", "false")]
+        mode_values = tuple(mode_values[i] for i in variable)
+        if not mode_values:
             return None
         if len(mode_values) >= 8 * np.dtype(np.uintp).itemsize:
             raise TypeError("C++ export: a circuit has too many binary structural states")
@@ -4240,7 +4239,7 @@ class _ModelGenerator:
                 *mode_closed, *mode_conducting,
                 *(mode_gated[index] for index in gate_indices),
             )
-            encoded = sum(int(value) << index for index, value in enumerate(selected))
+            encoded = sum(int(selected[i]) << bit for bit, i in enumerate(variable))
             if encoded in descriptor["modes"]:
                 continue
             mode = Mode(mode_closed, mode_conducting, samples,
@@ -4426,7 +4425,7 @@ class _ModelGenerator:
             conducting.append(False)
 
         decomposition = _mode_decomposition(
-            circuit, variables, Mode(closed, conducting, ()),
+            circuit, variables, Mode(closed, conducting, ()), _TRACE_WORK_BUDGET,
         )
         return None if decomposition is None else (decomposition, tuple(flags))
 
@@ -4777,19 +4776,12 @@ class _ModelGenerator:
 
     def trace_netlist_outputs(self, owner: Any, circuit: Any,
                               fields: tuple[str, ...]) -> list[str]:
-        """Trace one dependency stage generated from a component's local netlist."""
-        def run():
-            with self._netlist_symbols(circuit):
-                self._trace_circuit_solve(circuit, _TIME)
-                for field in fields:
-                    setattr(
-                        owner.output,
-                        field,
-                        getattr(circuit.output, circuit.published[id(owner.component), field]),
-                    )
-                return tuple(getattr(owner.output, field) for field in fields)
-
-        return self._output_assignments(run, owner.output, fields)
+        """The dependency plan already scheduled the circuit producers before this view."""
+        return [
+            f"{self.value(owner.output, field)} = "
+            f"{self.value(circuit.output, circuit.published[id(owner.component), field])};"
+            for field in fields
+        ]
 
     def trace_netlist_rhs(self, circuit: Any, entries: tuple[tuple[int, bool], ...]) -> list[str]:
         """Trace state derivatives generated from the same component or circuit netlist."""
@@ -8194,7 +8186,7 @@ class _CppGenerator:
             name: _view(unit, cfg=self.runtime.copy(unit.cfg)) for name, unit in self.system.units.items()})
         t0 = self.p.simulation.initial.t
         for name, source in self.system.sources.items():
-            if ACVoltageSource.uses_standard_outputs(source.set_outputs):
+            if getattr(source, "uses_standard_outputs", lambda _: False)(source.set_outputs):
                 expression = model._source_equations(source, _number(t0))["voltage"]
             else:
                 def read():
@@ -9610,7 +9602,7 @@ def _prepare_export(simulation, variables, reusable, *, params=None):
 
 def _parameter_generator(prepared, name, variables, initializations, *, constants=None):
     """Combine target constants and common specialization in one shared parameter rebuild."""
-    prepared.system.plan_export()
+    prepared.system.plan_export(mode_budget=_TRACE_WORK_BUDGET)
     common = "common" in variables
     variables = tuple("all" if path == "common" else path for path in variables)
     generator = _CppGenerator(prepared, name, variables, initializations)

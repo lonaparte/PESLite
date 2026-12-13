@@ -463,3 +463,39 @@ def test_circuit_models_preserve_the_same_simulation_equations(method, tmp_path)
 def test_implicit_solver_settings_reject_ineffective_combinations(changes, message):
     with pytest.raises(ConfigError, match=message):
         peslite.load(EXAMPLES / "gfl-example.pes", **changes)
+
+
+@pytest.mark.parametrize("method", ["trapezoidal", "radau"])
+def test_network_steps_match_dense_after_source_and_topology_changes(method):
+    from peslite.assembly.syntax import from_dict
+
+    n = 26
+    params = from_dict({
+        "base": {"s_base": 1e6, "v_ll_rms": 690.0, "f0": 50.0},
+        "buses": {f"n{i}": {"c": 1e-4} for i in range(n)},
+        "branches": {
+            f"s{i}": {"bus1": f"n{i}", "bus2": f"n{i + 1}", "r": 0.1, "l": 1e-3}
+            for i in range(n - 1)
+        },
+        "sources": {"grid": {"bus": "n0", "l": 1e-3, "r": 0.02},
+                    "remote": {"bus": f"n{n - 1}", "l": 2e-3, "angle": 0.4}},
+        "events": {
+            "frequency": {"type": "set", "t": 2e-4, "set": {"sources.grid.f": 49.0}},
+            "open": {"type": "disconnect", "target": "s3", "t": 4e-4},
+            "phase": {"type": "set", "t": 6e-4, "set": {"sources.remote.angle": 0.1}},
+            "close": {"type": "connect", "target": "s3", "t": 8e-4},
+        },
+        "simulation": {"solver": {"method": method, "dt": 2e-5, "circuit_model": "nodal"},
+                       "t_end": 1e-3, "progress": {"enable": 0}, "energy_check": "off",
+                       "output": {"states": False, "signals": False, "energy": False}},
+    })
+    sparse, dense = peslite.Simulation(params), peslite.Simulation(params)
+    dense.system.model.linear_structure().networks = ()
+    for sim in (sparse, dense):
+        sim.run(out_dir=None)
+    assert sparse.solver.linear._network is not None
+    assert dense.solver.linear.J is not None
+    assert sparse.result.final_states() == pytest.approx(
+        dense.result.final_states(), abs=1e-8, rel=1e-9)
+    if method == "trapezoidal":
+        assert 0 < sparse.result.n_rhs < dense.result.n_rhs

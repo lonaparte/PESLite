@@ -2094,18 +2094,34 @@ class Model:
                     raise KeyError("an output requirement is not a model subsystem") from None
                 raise KeyError(f"{name}.output.{field}: no output producer")
             nodes.append(node)
-        selected = self._operation_closure(nodes)
+        return self._selected_evaluator(self._operation_closure(nodes), load_state=True)
+
+    def time_input_evaluator(self, subsystem, fields):
+        """Return the input plan if it depends on time and held values alone."""
+        seeds = []
+        for i, (kind, item) in enumerate(self._plan):
+            if kind == "algebraic":
+                if subsystem in self._plan_owners[i][0]:
+                    return None
+            elif kind == "copy" and item[0] is subsystem.input and item[1] in fields:
+                seeds.append(i)
+        selected = self._operation_closure(seeds)
+        for i in selected:
+            kind = self._plan[i][0]
+            owners, sources = self._plan_owners[i]
+            if kind == "algebraic" or any(sub.state_names for sub in (
+                    owners if kind == "output" else sources)):
+                return None
+        return self._selected_evaluator(selected, load_state=False)
+
+    def _selected_evaluator(self, selected, *, load_state):
         env: dict[str, Any] = {}
         emitter = _PlanCodeEmitter(env)
-        load = emitter.load(self._state_ops)
-        plan = [
-            line
-            for index in selected
-            for line in emitter.operation(self._plan[index])
-        ]
-        _compile_straight_line(
-            env, "<peslite selected outputs>", (("evaluate(t, v)", [*load, *plan]),)
-        )
+        lines = emitter.load(self._state_ops) if load_state else []
+        for index in selected:
+            lines.extend(emitter.operation(self._plan[index]))
+        signature = "evaluate(t, v)" if load_state else "evaluate(t)"
+        _compile_straight_line(env, "<peslite selected outputs>", ((signature, lines or ["pass"]),))
         return env["evaluate"]
 
     def _compile(self) -> None:
