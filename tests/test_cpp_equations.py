@@ -140,6 +140,15 @@ def test_guarded_equation_does_not_expand_shared_dependencies_per_reference():
     assert "[&]" not in body
 
 
+def test_distinct_guards_share_one_deferred_equation():
+    terms = {"std::sqrt(x)": ("term_0", True, "real")}
+    lines = ["a = x > 0 ? term_0() : 0;", "b = x > 1 ? 2 * term_0() : 0;"]
+    body = "\n".join(_ModelGenerator._term_declarations("term_", terms, lines, closures=False))
+    assert body.count("std::sqrt(x)") == 1
+    assert "x > 0 ? term_0()" in body
+    assert "x > 1 ? 2 * term_0()" in body
+
+
 @pytest.mark.parametrize("value", [-1.0, 0.0, 2.0])
 def test_shared_expressions_preserve_guarded_division_and_square_root(value, tmp_path):
     component = _RepeatedEquation()

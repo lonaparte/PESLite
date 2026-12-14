@@ -2971,7 +2971,7 @@ class _ModelGenerator:
         for line in lines:
             # Statement scopes may guard later lines. Only the leading straight-line
             # region is guaranteed to execute when this declaration scope is entered.
-            if re.search(r"[{}]|\b(?:if|for|while|switch|else|try|catch)\b", line):
+            if re.search(r"^\s*[{}]|\b(?:if|for|while|switch|else|try|catch)\b", line):
                 leading = False
             certain = leading and not guarded.search(line)
             for name in references.findall(line):
@@ -3010,6 +3010,10 @@ class _ModelGenerator:
                 eager.add(name)
                 inside = owner
             else:
+                # A deferred expression shared by different guards needs one
+                # definition. Inlining its body recursively expands the entire DAG.
+                if len(found) > 1:
+                    closures = True
                 depth[name] = depth[owner] + 1
                 inside = name
                 if len(found) == 1 and found[0][2] and found[0][0] == owner:

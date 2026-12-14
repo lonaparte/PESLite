@@ -128,7 +128,8 @@ def test_independent_rectifiers_export_additive_mode_tables(tmp_path):
         from_dict(tree), tmp_path / "rectifiers", compiler
     )
     generated = source.read_text(encoding="utf-8")
-    assert "const std::array<std::size_t, 4>& mode" in generated
+    # Each rectifier owns one variable mode. The unswitched supply owns none.
+    assert f"const std::array<std::size_t, {len(tree['units'])}>& mode" in generated
     assert _final_csv(cpp_out / "states.csv") == pytest.approx(
         _final_csv(python_out / "states.csv"), rel=1.0e-9, abs=1.0e-10
     )
