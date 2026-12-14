@@ -36,6 +36,7 @@ import numbers
 import operator
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
@@ -45,7 +46,7 @@ from scipy.linalg import lapack
 from scipy.sparse import csgraph
 from scipy.sparse.linalg import splu
 
-from .model import _compile_generated
+from .model import _compile_generated, _compile_straight_line
 
 __all__ = ["Node", "Element", "Resistor", "Inductor", "Capacitor", "VoltageSource",
            "CurrentSource", "CurrentState", "Dissipation", "Transformer", "Switch", "Diode", "Netlist", "Mode", "Topology", "StateSpace",
@@ -1274,9 +1275,22 @@ class _DenseSolve:
             return self.inverse.T @ b
         return lapack.dgetrs(self.lu, self.piv, b, trans=1)[0]
 
-def _factor(m: sp.spmatrix, what: str) -> object:
+def _factor(m: sp.spmatrix, what: str, *, prefer_diagonal: bool = False) -> object:
+    m = sp.csc_matrix(m)
+    if prefer_diagonal:
+        # Keep the default pivot threshold. Accept a different ordering after a
+        # componentwise backward-error check, once per factorization.
+        try:
+            lu = splu(m, diag_pivot_thresh=1.0, options={"SymmetricMode": True})
+            b = np.sin(np.arange(1, m.shape[0] + 1, dtype=float))
+            x = lu.solve(b)
+            scale = abs(m) @ np.abs(x) + np.abs(b)
+            if np.isfinite(scale).all() and np.all(np.abs(m @ x - b) <= _FLOAT_RTOL * scale):
+                return lu
+        except (RuntimeError, FloatingPointError):
+            pass
     try:
-        return splu(sp.csc_matrix(m))
+        return splu(m)
     except RuntimeError as exc:
         raise ValueError(f"the {what} is singular in this mode ({exc})") from None
 
@@ -2314,7 +2328,7 @@ class Topology:
             reduced = rows[other]
             rows = reduced[:, keep] - reduced[:, col] @ substitution
             size -= col.size
-        lu = _factor(rows[:size, :size], "shifted network")
+        lu = _factor(rows[:size, :size], "shifted network", prefer_diagonal=True)
         drive = -rows[:size, size:]
         observe = rows[size:, :size]
         history = rows[size:, size:]
@@ -2948,6 +2962,8 @@ class Netlist:
         self._structures.clear()
         self._invalid_structures.clear()
         self._parts.clear()
+        self.__dict__.pop("switch_positions", None)
+        self.__dict__.pop("_rate_sources", None)
         self._scalar_functions.clear()
         self._dynamic_scalar_equation_cache.clear()
         self._scalar_margin_functions.clear()
@@ -3148,7 +3164,7 @@ class Netlist:
             return None
 
         key = (
-            tuple(bool(switch.closed()) for switch in self._switches),
+            self.switch_positions(),
             tuple(gated),
             tuple(directions),
         )
@@ -3212,6 +3228,26 @@ class Netlist:
         """The diodes' margin residuals, in netlist order."""
         return np.asarray([diode.residual for diode in self._diodes])
 
+    @cached_property
+    def switch_positions(self):
+        """Read the current switch commands together, never cache their values."""
+        if not self._switches:
+            return tuple
+        env, terms = {}, []
+        for i, switch in enumerate(self._switches):
+            token = f"s{i}"
+            bind = getattr(switch.closed, "bound_expression", None)
+            if bind is None:
+                env[token] = switch
+                value = f"{token}.closed()"
+            else:
+                value = bind(env, token)
+            terms.append(f"bool({value})")
+        _compile_straight_line(env, "<peslite switches>", (
+            ("positions()", ["return " + _tuple_source(terms)]),
+        ))
+        return env["positions"]
+
     def mode(self) -> Mode:
         """The current switch positions, diode conduction and transformer ratios."""
         if self._frozen_mode is not None:
@@ -3227,7 +3263,7 @@ class Netlist:
                 if gated[j]:
                     conducting[j] = True
             self._gated_state = tuple(gated)
-        closed = tuple(bool(s.closed()) for s in self._switches)
+        closed = self.switch_positions()
         conducting = tuple(bool(value) for value in conducting)
         last = self._mode
         if (last is not None and last.closed == closed and last.conducting == conducting
@@ -3446,11 +3482,17 @@ class Netlist:
                 values[offset:offset + dimension] = source
         return tuple(values)
 
+    @cached_property
+    def _rate_sources(self):
+        """Keep explicit derivatives and time-dependent callbacks in the source plan."""
+        return {i: pair for i, pair in enumerate(self._sources)
+                if pair[0].derivative is not None or getattr(pair[0].value, "time_invariant", False) is not True}
+
     def source_rates(self, t: Any, needed: Optional[Sequence[bool]] = None) -> tuple[Any, ...]:
         """Source derivatives without coercing equation values to numbers (zero where ``needed``
-        is false); a source without a derivative is differentiated centrally."""
+        is false). Only time-dependent sources without a derivative need central differences."""
         rates: list[Any] = [0.0] * self.n_u
-        for index, (source, offset) in enumerate(self._sources):
+        for index, (source, offset) in self._rate_sources.items():
             if needed is not None and not needed[index]:
                 continue
             dimension = self._branch(source).dim
@@ -3474,7 +3516,7 @@ class Netlist:
     def rates(self, t: float, needed: Optional[NDArray[np.bool_]] = None) -> NDArray[np.float64]:
         """The source derivatives ``du/dt`` at ``t`` (zero where ``needed`` is false)."""
         du = np.zeros(self.n_u)
-        for j, (src, o) in enumerate(self._sources):
+        for j, (src, o) in self._rate_sources.items():
             if needed is not None and not needed[j]:
                 continue
             d = self._branch(src).dim
@@ -3563,14 +3605,10 @@ class Netlist:
                 complex_variables[branch.x] = (
                     f"_complex(y[{int(self.states[branch.x])}], y[{int(self.states[branch.x + 1])}])"
                 )
-        for source_index, ((source, _offset), (_value, offset, dimension, _name)) in enumerate(
-                zip(self._sources, self._source_slots)):
+        for source_index, (_, offset, dimension, _) in enumerate(self._source_slots):
             if dimension == 2:
                 complex_variables[self.n_x + offset] = f"_value_{source_index}"
-                complex_variables[self.n_x + self.n_u + offset] = (
-                    f"_rate_value_{source_index}" if source.derivative is not None
-                    else f"_rate_complex_{source_index}"
-                )
+                complex_variables[self.n_x + self.n_u + offset] = f"_rate_value_{source_index}"
 
         output_rows = {
             int(self._e_off[vertex])
@@ -3581,6 +3619,23 @@ class Netlist:
             if branch.dim == 2:
                 output_rows.update((self.n_e + branch.output, self.n_e + self.n_bd + branch.output))
         return complex_variables, derivative_rows, output_rows
+
+    def _emit_source_rate(self, index, dimension, lines, env):
+        rate = f"_rate_value_{index}"
+        derivative = self._sources[index][0].derivative
+        if derivative is not None:
+            env[f"_rate_{index}"] = derivative
+            lines.append(f"    {rate} = _rate_{index}(t)")
+        elif index in self._rate_sources:
+            callback = f"_source_{index}"
+            before, after = f"_before_{index}", f"_after_{index}"
+            lines.extend((f"    {before} = {callback}(t - {_DELTA_T!r})",
+                          f"    {after} = {callback}(t + {_DELTA_T!r})",
+                          f"    {rate} = ({after} - {before}) / {2.0 * _DELTA_T!r}"))
+        else:
+            zero = 0.0 if dimension <= 2 else (0.0,) * dimension
+            lines.append(f"    {rate} = {zero!r}")
+        return rate
 
     def _compile_scalar(self, top: Topology, part: str = "all",
                         selected: Optional[tuple[int, ...]] = None) -> Callable:
@@ -3638,8 +3693,7 @@ class Netlist:
                 if dimension == 2 else f"{value}[{k}]"
             ) for k in range(dimension) if column + k in scalar_columns)
 
-        for j, ((source, offset), (_value, _same, dimension, _name)) in enumerate(
-                zip(self._sources, self._source_slots)):
+        for j, (value_fn, offset, dimension, _name) in enumerate(self._source_slots):
             need_value = part == "all" or bool(np.any(
                 used[self.n_x + offset:self.n_x + offset + dimension]
             ))
@@ -3648,7 +3702,7 @@ class Netlist:
             if not need_value and not need_rate:
                 continue
             callback = f"_source_{j}"
-            env[callback] = source.value
+            env[callback] = value_fn
             if need_value:
                 value = f"_value_{j}"
                 lines.append(f"    {value} = {callback}(t)")
@@ -3659,18 +3713,7 @@ class Netlist:
                     for k in range(dimension):
                         lines.append(f"    du{offset + k} = 0.0")
                 continue
-            derivative = source.derivative
-            if derivative is not None:
-                rate = f"_rate_{j}"
-                env[rate] = derivative
-                rate_value = f"_rate_value_{j}"
-                lines.append(f"    {rate_value} = {rate}(t)")
-            else:
-                before, after = f"_before_{j}", f"_after_{j}"
-                lines.extend((f"    {before} = {callback}(t - {_DELTA_T!r})",
-                              f"    {after} = {callback}(t + {_DELTA_T!r})"))
-                rate_value = f"_rate_complex_{j}" if dimension == 2 else f"_rate_value_{j}"
-                lines.append(f"    {rate_value} = ({after} - {before}) / {2.0 * _DELTA_T!r}")
+            rate_value = self._emit_source_rate(j, dimension, lines, env)
             unpack(rate_value, "du", offset, dimension)
 
         for k, state in enumerate(self.states):
@@ -3826,20 +3869,8 @@ class Netlist:
             env[callback] = source.value
             preamble.append(f"    {value} = {callback}(t)")
             place(inputs, offset, dim, value)
-            if not top.needs_rate[index]:
-                continue
-            rate_value = f"_source_rate_value_{index}"
-            if source.derivative is not None:
-                env[derivative := f"_source_rate_{index}"] = source.derivative
-                preamble.append(f"    {rate_value} = {derivative}(t)")
-            else:
-                before, after = f"_source_before_{index}", f"_source_after_{index}"
-                preamble.extend((
-                    f"    {before} = {callback}(t - {_DELTA_T!r})",
-                    f"    {after} = {callback}(t + {_DELTA_T!r})",
-                    f"    {rate_value} = ({after} - {before}) / {2.0 * _DELTA_T!r}",
-                ))
-            place(rates, offset, dim, rate_value)
+            if top.needs_rate[index] and index in self._rate_sources:
+                place(rates, offset, dim, self._emit_source_rate(index, dim, preamble, env))
 
         states = [_Symbolic.value(f"y[{int(index)}]") for index in self.states]
         variables = [*states, *inputs, *(rates if top.any_rate else ())]

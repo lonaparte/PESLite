@@ -731,10 +731,10 @@ class _NetworkShift:
             x[index] = solve(r[index])
         return x
 
-    def step(self, r, t, inputs):
+    def step(self, r, inputs):
         x, dx = np.empty_like(r), np.empty_like(r)
         for (index, solve), source in zip(self.solvers, inputs):
-            x[index], dx[index] = solve(r[index], source(t))
+            x[index], dx[index] = solve(r[index], source)
         return x, dx
 
 
@@ -813,9 +813,32 @@ class ImplicitSolver(_Advancing):
         self.linear = linear if linear is not None else linear_system()
         self._A, self._c, self._e0 = _TABLEAUX[method]
         self.n_rhs = 0
+        self._endpoint = None
 
     def parameters_changed(self) -> None:
+        self._endpoint = None
         self.linear.invalidate()
+
+    def _direct_inputs(self, model):
+        (topologies, _), _, rest, _ = self.linear._network
+        if self.method == "trapezoidal" and not rest.size:
+            plans = self.linear.structure.networks
+            inputs = [p.step_inputs(model, top) for p, top in zip(plans, topologies)]
+            if all(inputs):
+                return inputs
+        return None
+
+    def _continue_network(self, f, t, y):
+        """Reuse the last direct derivative only if the equations and inputs still match."""
+        previous, time, state, rates, sources, network = self._endpoint
+        self._endpoint = None
+        if (f != previous or t != time or network is not self.linear._network
+                or not np.array_equal(y, state)):
+            return None, None
+        inputs = self._direct_inputs(f.__self__)
+        if inputs and all(np.array_equal(read(t), old) for read, old in zip(inputs, sources)):
+            return rates, inputs
+        return None, None
 
     def advance(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64], *,
                 max_step: float = math.inf) -> SolverStep:
@@ -826,47 +849,61 @@ class ImplicitSolver(_Advancing):
         y = np.array(y0, dtype=float)
         lin = self.linear
         before = lin.n_rhs
-        f0 = f(t0, y)
-        self.n_rhs += 1
-        model = getattr(f, "__self__", None)
-        direct = None
-        if (lin.structure is not None and lin.structure.networks and model is not None
-                and f == getattr(model, "rhs", None)
-                and lin._bind_networks(f, t0, y, f0)):
-            (topologies, _), _, rest, _ = lin._network
-            if self.method == "trapezoidal" and not rest.size:
-                inputs = [p.step_inputs(model, top) for p, top in zip(lin.structure.networks, topologies)]
-                if all(inputs):
-                    direct = lin.factor(h, self.method).real[0][1]
-        else:
-            if lin._network is not None:
-                lin.invalidate()
-            lin.ensure(f, t0, y, f0)
-        if direct is not None:
-            for k in range(n):
-                end = t0 + (k + 1) * h
-                y, f0 = direct.step(y + (h * 0.5) * f0, end, inputs)
+        f0 = inputs = None
+        if self._endpoint is not None:
+            f0, inputs = self._continue_network(f, t0, y)
+        if f0 is None:
+            f0 = f(t0, y)
+            self.n_rhs += 1
+            model = getattr(f, "__self__", None)
+            if (lin.structure is not None and lin.structure.networks and model is not None
+                    and f == getattr(model, "rhs", None)
+                    and lin._bind_networks(f, t0, y, f0)):
+                inputs = self._direct_inputs(model)
+            else:
+                if lin._network is not None:
+                    lin.invalidate()
+                lin.ensure(f, t0, y, f0)
+        # Recover nominal grid steps lost to timestamp subtraction. A genuine
+        # shorter interval keeps its own step and factorization.
+        nominal = min(self.dt, max_step)
+        span = t1 - t0
+        if (abs(span - n * nominal) <= max(math.ulp(t0), math.ulp(t1))
+                and math.isclose(span, n * nominal, rel_tol=1e-12)):
+            h = nominal
+        direct = lin.factor(h, self.method).real[0][1] if inputs else None
+        start = t0
+        for k in range(1, n + 1):
+            end = t1 if k == n else t0 + k * h
+            if direct is None:
+                y, f0 = self._step(f, start, end, y, h, f0, 0)
+            else:
+                sources = [read(end) for read in inputs]
+                y, f0 = direct.step(y + (h * 0.5) * f0, sources)
                 _accepted(end, y)
-        else:
-            for k in range(n):
-                y, f0 = self._step(f, t0 + k * h, y, h, f0, 0)
+            start = end
+        if direct is not None:
+            self._endpoint = f, t1, y.copy(), f0, sources, lin._network
         self.n_rhs += lin.n_rhs - before
         return SolverStep(t1, y, self.n_rhs)
 
-    def _step(self, f: RHS, t: float, y: NDArray[np.float64], h: float, f0: NDArray[np.float64],
-              depth: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    def _step(self, f: RHS, t: float, end: float, y: NDArray[np.float64], h: float,
+              f0: NDArray[np.float64], depth: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        # Both implicit tableaus have a final stage at the exact step boundary.
+        times = [t + c * h for c in self._c[:-1]] + [end]
         for _attempt in range(2):
-            result = self._newton(f, t, y, h, f0)
+            result = self._newton(f, times, y, h, f0)
             if result is not None:
-                _accepted(t + h, result[0])
+                _accepted(end, result[0])
                 return result
             self.linear.update(f, t, y, f0)
         if depth >= _MAX_SPLITS:
             raise RuntimeError(f"{self.method}: the Newton iteration does not converge at t = {t:.12g} s")
-        y_mid, f_mid = self._step(f, t, y, 0.5 * h, f0, depth + 1)
-        return self._step(f, t + 0.5 * h, y_mid, 0.5 * h, f_mid, depth + 1)
+        mid = t + 0.5 * h
+        y_mid, f_mid = self._step(f, t, mid, y, 0.5 * h, f0, depth + 1)
+        return self._step(f, mid, end, y_mid, 0.5 * h, f_mid, depth + 1)
 
-    def _newton(self, f: RHS, t: float, y: NDArray[np.float64], h: float,
+    def _newton(self, f: RHS, times: list[float], y: NDArray[np.float64], h: float,
                 f0: NDArray[np.float64]) -> Optional[tuple[NDArray[np.float64], NDArray[np.float64]]]:
         A, c, e0 = self._A, self._c, self._e0
         s = c.size
@@ -876,7 +913,7 @@ class ImplicitSolver(_Advancing):
         scale = _NEWTON_SCALE * (self.atol + self.rtol * np.maximum(np.abs(y), np.abs(y + Z[-1])))
         previous = None
         for _ in range(_NEWTON_ITERATIONS):
-            F = np.array([f(t + c[i] * h, y + Z[i]) for i in range(s)])
+            F = np.array([f(t, y + Z[i]) for i, t in enumerate(times)])
             self.n_rhs += s
             G = Z - h * (A @ F) - explicit
             dZ = -factor.solve(G)

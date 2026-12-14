@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import inspect
 import itertools
+import keyword
 import math
 import re
 import warnings
@@ -681,6 +682,7 @@ def _live_statements(statements: Sequence[str], expressions: Sequence[str]) -> l
 class _BoundValue:
     """A netlist value read directly from a component record."""
 
+    time_invariant = True  # A record read ignores the time argument.
     __slots__ = ("record", "field", "factor", "invert", "guaranteed_range")
 
     def __init__(self, record: Any, field: str, factor: float = 1.0, invert: bool = False,
@@ -693,6 +695,17 @@ class _BoundValue:
     def __call__(self, *_args: Any) -> Any:
         value = getattr(self.record, self.field)
         return not value if self.invert else self.factor * value
+
+    def bound_expression(self, env, token):
+        env[token] = self.record
+        field = self.field
+        value = (f"{token}.{field}" if field.isidentifier() and not keyword.iskeyword(field)
+                 else f"getattr({token}, {field!r})")
+        if self.invert:
+            return f"not {value}"
+        if self.factor == -1.0:
+            return f"-({value})"
+        return value if self.factor == 1.0 else f"{self.factor!r} * ({value})"
 
 
 class _CallableValue:
@@ -1707,15 +1720,7 @@ class Circuit:
         for name, value in source_namespace.items():
             if isinstance(value, _BoundValue):
                 token = f"_circuit_value_{len(bound_values)}"
-                namespace[token] = value.record
-                expression = f"{token}.{value.field}"
-                if value.invert:
-                    expression = f"not {expression}"
-                elif value.factor == -1.0:
-                    expression = f"-({expression})"
-                elif value.factor != 1.0:
-                    expression = f"{value.factor!r} * ({expression})"
-                bound_values[name] = expression
+                bound_values[name] = value.bound_expression(namespace, token)
             else:
                 namespace[name] = value.callback if isinstance(value, _CallableValue) else value
         state_values = self._state_expressions(namespace, "_circuit_state")
@@ -2457,7 +2462,7 @@ class Circuit:
     def _boundary_mode(self) -> tuple:
         """Discrete commands that can change the netlist constraints at an outer boundary."""
         return (
-            tuple(bool(switch.closed()) for switch in self.netlist._switches),
+            self.netlist.switch_positions(),
             tuple(None if diode.gate is None else bool(diode.gate())
                   for diode in self.netlist._diodes),
         )
@@ -3375,7 +3380,7 @@ class _CircuitPlan:
         """Bind time-driven inputs for one fixed mode. Keep feedback in the model plan."""
         circuit = self.circuit
         net = circuit.netlist
-        if net._diodes or net._dynamic_ratios or circuit._mixtures:
+        if net._diodes or net._dynamic_ratios or circuit._mixtures or net.topology() is not topology:
             return None
         written = {field for owner, field in model.connections if owner is circuit}
         if any(not isinstance(s.closed, _BoundValue) or
@@ -3401,7 +3406,8 @@ class _CircuitPlan:
                 source = getattr(owner, "equation_owner", owner)
                 if name == getattr(source, "quantity", None):
                     if getattr(source.set_outputs, "_peslite_device_adapter", False):
-                        continue  # Held output. The initial RHS already loaded its value.
+                        setattr(circuit.input, value.field, getattr(owner.output, name))
+                        continue
                     law = getattr(source, "output_law", None)
                     waveform = law() if law is not None else None
                     if waveform is not None:

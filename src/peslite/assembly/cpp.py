@@ -3984,7 +3984,7 @@ class _ModelGenerator:
                     lambda value=value: source_value(value, t), dimension, budget
                 )
             rates: list[Any] = [0.0] * net.n_u
-            for number, (source, offset) in enumerate(net._sources):
+            for number, (source, offset) in net._rate_sources.items():
                 if needed is not None and not needed[number]:
                     continue
                 dimension = net._branch(source).dim
@@ -4216,7 +4216,7 @@ class _ModelGenerator:
         gate_callbacks = dict(net._gates)
 
         def current_mode():
-            selected_closed = tuple(bool(switch.closed()) for switch in net._switches)
+            selected_closed = net.switch_positions()
             selected_gated = tuple(
                 bool(gate_callbacks[index]()) if index in gate_callbacks else False
                 for index in range(len(net._diodes))

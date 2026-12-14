@@ -466,11 +466,29 @@ def test_implicit_solver_settings_reject_ineffective_combinations(changes, messa
 
 
 @pytest.mark.parametrize("method", ["trapezoidal", "radau"])
-def test_network_steps_match_dense_after_source_and_topology_changes(method):
+def test_nominal_steps_share_factors_and_land_on_the_exact_boundary(method):
+    solver = ImplicitSolver(5e-5, method)
+    times = []
+
+    def rhs(t, y):
+        times.append(t)
+        return -y
+
+    y = np.array([1.0])
+    for i in range(20):
+        end = (i + 1) * solver.dt
+        y = solver(rhs, i * solver.dt, end, y).y
+        assert max(times) == end
+        if i == 0:
+            initial_count = solver.linear.n_factorizations
+    assert solver.linear.n_factorizations == initial_count
+
+
+def _network_params(method):
     from peslite.assembly.syntax import from_dict
 
     n = 26
-    params = from_dict({
+    return from_dict({
         "base": {"s_base": 1e6, "v_ll_rms": 690.0, "f0": 50.0},
         "buses": {f"n{i}": {"c": 1e-4} for i in range(n)},
         "branches": {
@@ -489,6 +507,11 @@ def test_network_steps_match_dense_after_source_and_topology_changes(method):
                        "t_end": 1e-3, "progress": {"enable": 0}, "energy_check": "off",
                        "output": {"states": False, "signals": False, "energy": False}},
     })
+
+
+@pytest.mark.parametrize("method", ["trapezoidal", "radau"])
+def test_network_steps_match_dense_after_source_and_topology_changes(method):
+    params = _network_params(method)
     sparse, dense = peslite.Simulation(params), peslite.Simulation(params)
     dense.system.model.linear_structure().networks = ()
     for sim in (sparse, dense):
@@ -499,3 +522,37 @@ def test_network_steps_match_dense_after_source_and_topology_changes(method):
         dense.result.final_states(), abs=1e-8, rel=1e-9)
     if method == "trapezoidal":
         assert 0 < sparse.result.n_rhs < dense.result.n_rhs
+
+
+def test_direct_network_reuses_only_unchanged_endpoints_and_nominal_steps():
+    sim = peslite.Simulation(_network_params("trapezoidal"))
+    solver, model = sim.solver, sim.system.model
+    y = initial = model.get_initial_values()
+    dt = solver.dt
+    for i in range(20):
+        y = solver(model.rhs, i * dt, (i + 1) * dt, y).y
+    assert solver.n_rhs == solver.linear.n_factorizations == 1
+    reference = ImplicitSolver(dt, linear=linear_system(model))
+    np.testing.assert_allclose(y, reference(model.rhs, 0.0, 20 * dt, initial).y)
+
+    # Manual changes can occur between calls without a scheduled event.
+    for i, change in enumerate(("state", "source", "switch"), start=20):
+        start, stop = i * dt, (i + 1) * dt
+        if change == "state":
+            y[0] += 1.0
+        elif change == "source":
+            sim.system.sources["grid"].voltage *= 0.5
+        else:
+            sim.system.switch("s3", False, start)
+        reference.parameters_changed()
+        expected = reference(model.rhs, start, stop, y).y
+        calls = solver.n_rhs
+        y = solver(model.rhs, start, stop, y).y
+        assert solver.n_rhs == calls + 1
+        np.testing.assert_allclose(y, expected)
+
+    count = solver.linear.n_factorizations
+    stop = 24 * dt - dt * 1e-10
+    result = solver(model.rhs, 23 * dt, stop, y)
+    assert solver.linear.n_factorizations == count + 1
+    np.testing.assert_allclose(result.y, reference(model.rhs, 23 * dt, stop, y).y)

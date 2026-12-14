@@ -38,6 +38,55 @@ def test_source_rate_uses_one_shared_central_difference_interval():
     assert actual == pytest.approx(4.0)
 
 
+def test_switch_plan_reads_live_bindings_and_callbacks_after_assembly():
+    net = Netlist()
+    builder = NetlistBuilder(net)
+    record = SimpleNamespace(open=False, gain=1)
+    node = Node()
+    assert net.switch_positions() == ()
+    net.add(Switch(node, None, builder.value(record, "open", invert=True)))
+    assert net.mode().closed == (True,)
+    net.add(Switch(node, None, builder.value(record, "gain", factor=-2)),
+            Switch(node, None, lambda: record.open))
+    assert net.mode().closed == (True, True, False)
+    record.open, record.gain = True, 0
+    assert net.mode().closed == (False, False, True)
+
+
+@pytest.mark.parametrize("form", ("device", *FORMS))
+def test_held_source_uses_zero_rate_unless_a_derivative_is_supplied(form):
+    net = Netlist(form)
+    builder = NetlistBuilder(net)
+    record = SimpleNamespace(voltage=2.0 + 1j, rate=1.0 - 3j)
+    a, b = Node(2), Node(2)
+    value = builder.value(record, "voltage")
+    net.add(VoltageSource(a, None, value), Capacitor(a, None, 1e-3, [0, 1]),
+            VoltageSource(b, None, value, builder.value(record, "rate")),
+            Capacitor(b, None, 1e-3, [2, 3]))
+    # No distinct central-difference samples are representable at this time.
+    t = 1e10
+    expected = [0.0, 0.0, 1.0, -3.0]
+    np.testing.assert_array_equal(net.rates(t), expected)
+    np.testing.assert_array_equal(net.source_rates(t), expected)
+    np.testing.assert_allclose(net.evaluate(t, np.array([2., 1., 2., 1.])), expected)
+
+
+def test_shifted_network_retries_an_inaccurate_factorization(monkeypatch):
+    original = nl.splu
+    calls = []
+
+    def factor(matrix, **options):
+        calls.append(options)
+        if len(calls) == 1:
+            return SimpleNamespace(solve=np.zeros_like)
+        return original(matrix, **options)
+
+    monkeypatch.setattr(nl, "splu", factor)
+    lu = nl._factor(nl.sp.identity(3), "test", prefer_diagonal=True)
+    np.testing.assert_array_equal(lu.solve(np.ones(3)), np.ones(3))
+    assert len(calls) == 2
+
+
 def test_symbolic_solve_uses_a_free_reference_only_for_a_proven_gauge():
     matrix = [[1.0, -1.0], [2.0, -2.0]]
     right = [3.0, 6.0]
