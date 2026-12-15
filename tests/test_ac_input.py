@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import pytest
 
 import peslite
@@ -79,18 +80,44 @@ def test_single_phase_source_connects_directly_to_converter_power_port(tmp_path)
     assert result.t[-1] == pytest.approx(10.0e-6)
 
 
+def _charging_rectifier(form="device"):
+    tree = _rectifier_tree()
+    tree["units"]["rectifier"]["dclink"]["vdc_ref"] = 200.0
+    tree["simulation"].update(
+        t_end=0.003, solver={"dt": 1e-6, "linearisations": 0, "circuit_model": form},
+        output={"period": 5e-5, "signals": True, "precision": 17},
+        progress={"enable": False},
+    )
+    return from_dict(tree)
+
+
+def test_rectifier_charges_and_turns_off_across_circuit_models(tmp_path):
+    traces = []
+    for form in ("device", "nodal", "statewise"):
+        peslite.Simulation(_charging_rectifier(form)).run(out_dir=tmp_path / form)
+        traces.append(np.loadtxt(tmp_path / form / "states.csv", delimiter=",", skiprows=1))
+    for trace in traces[1:]:
+        np.testing.assert_allclose(trace, traces[0], atol=1e-9, rtol=1e-10)
+    time, current, voltage = traces[0][:, :3].T
+    assert time[-1] == pytest.approx(0.003)
+    assert current.max() > 0 and current[-1] == pytest.approx(0)
+    assert voltage[-1] > voltage[0]
+    np.testing.assert_allclose(voltage[-3:], voltage[-1], rtol=1e-12)
+
+
 @pytest.mark.long
 def test_single_phase_source_cpp_export_matches_python(tmp_path):
-    from test_cpp_export import _compiler, _final_csv, _run_generated
+    from test_cpp_export import _compiler, _run_generated
 
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = from_dict(_rectifier_tree()).replace(**{"simulation.output.signals": True})
-    _source, cpp_out, python_out = _run_generated(params, tmp_path / "rectifier", compiler)
+    _source, cpp_out, python_out = _run_generated(_charging_rectifier(), tmp_path / "rectifier", compiler)
     for filename in ("states.csv", "plant.csv"):
-        assert _final_csv(cpp_out / filename) == pytest.approx(
-            _final_csv(python_out / filename), rel=1.0e-9, abs=1.0e-10
+        np.testing.assert_allclose(
+            np.loadtxt(cpp_out / filename, delimiter=",", skiprows=1),
+            np.loadtxt(python_out / filename, delimiter=",", skiprows=1),
+            atol=1e-9, rtol=1e-10,
         )
 
 

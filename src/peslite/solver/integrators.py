@@ -26,7 +26,7 @@ from numpy.typing import NDArray
 from ..defaults import (DEFAULT_SOLVER_ATOL, DEFAULT_SOLVER_MAX_STEP, DEFAULT_SOLVER_RTOL,
                         DEFAULT_SOLVER_WARM_START)
 from .model import ConfigError, SpectralBound, _component_plan, commutation_tolerance
-from .netlist import FORMS as CIRCUIT_MODELS, _lru
+from .netlist import FORMS as CIRCUIT_MODELS, _DENSE_GROUP, _lru
 
 __all__ = ["RHS", "SolverStep", "Solver", "FIXED_METHODS", "ADAPTIVE_METHODS", "EXPLICIT_FIXED_METHODS",
            "IMPLICIT_FIXED_METHODS", "IMPLICIT_ADAPTIVE_METHODS", "CIRCUIT_MODELS", "TABLEAUS", "combine",
@@ -493,9 +493,11 @@ class LinearSystem:
         self.n_jacobians += cols.size
         return out
 
-    def _bind_networks(self, f, t, y, f0):
-        """Keep exact, independent network columns implicit in their sparse equations."""
-        plans = self.structure.networks
+    def _bind_networks(self, f, t, y, f0, *, direct=False):
+        """Only Newton's matrix partition depends on network size."""
+        plans = [p for p in self.structure.networks if direct or p.states.size > _DENSE_GROUP]
+        if not plans:
+            return False
         indices, topologies = zip(*(plan.implicit_block() for plan in plans))
         if any(top.gauge_singular for top in topologies):
             return False
@@ -820,23 +822,22 @@ class ImplicitSolver(_Advancing):
         self.linear.invalidate()
 
     def _direct_inputs(self, model):
-        (topologies, _), _, rest, _ = self.linear._network
-        if self.method == "trapezoidal" and not rest.size:
-            plans = self.linear.structure.networks
-            inputs = [p.step_inputs(model, top) for p, top in zip(plans, topologies)]
+        plans = self.linear.structure.networks
+        if self.method == "trapezoidal" and sum(p.states.size for p in plans) == model.n_states:
+            inputs = [p.step_inputs(model) for p in plans]
             if all(inputs):
                 return inputs
         return None
 
     def _continue_network(self, f, t, y):
         """Reuse the last direct derivative only if the equations and inputs still match."""
-        previous, time, state, rates, sources, network = self._endpoint
+        previous, time, state, rates, inputs, sources, network = self._endpoint
         self._endpoint = None
         if (f != previous or t != time or network is not self.linear._network
                 or not np.array_equal(y, state)):
             return None, None
-        inputs = self._direct_inputs(f.__self__)
-        if inputs and all(np.array_equal(read(t), old) for read, old in zip(inputs, sources)):
+        if all(read.unchanged() and np.array_equal(read(t), old)
+               for read, old in zip(inputs, sources)):
             return rates, inputs
         return None, None
 
@@ -856,11 +857,13 @@ class ImplicitSolver(_Advancing):
             f0 = f(t0, y)
             self.n_rhs += 1
             model = getattr(f, "__self__", None)
+            network = False
             if (lin.structure is not None and lin.structure.networks and model is not None
-                    and f == getattr(model, "rhs", None)
-                    and lin._bind_networks(f, t0, y, f0)):
+                    and f == getattr(model, "rhs", None)):
                 inputs = self._direct_inputs(model)
-            else:
+                network = lin._bind_networks(f, t0, y, f0, direct=inputs is not None)
+            if not network:
+                inputs = None
                 if lin._network is not None:
                     lin.invalidate()
                 lin.ensure(f, t0, y, f0)
@@ -883,7 +886,7 @@ class ImplicitSolver(_Advancing):
                 _accepted(end, y)
             start = end
         if direct is not None:
-            self._endpoint = f, t1, y.copy(), f0, sources, lin._network
+            self._endpoint = f, t1, y.copy(), f0, inputs, [u.copy() for u in sources], lin._network
         self.n_rhs += lin.n_rhs - before
         return SolverStep(t1, y, self.n_rhs)
 

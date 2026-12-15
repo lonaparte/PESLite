@@ -441,7 +441,7 @@ _CONDUCTION_KERNEL = r'''
     public:
         explicit Commutation(Simulator& owner) : sim(owner) {}
 
-        void synchronize(double t) {
+        void synchronize(double t, const State* left = nullptr) {
             if constexpr (commutation_count == 0) return;
             for (int iteration = 0; iteration < @@MAX_COMMUTATIONS@@; ++iteration) {
                 sim.sync(t);
@@ -458,8 +458,9 @@ _CONDUCTION_KERNEL = r'''
                     sim.sync(t);
                     if (sim.commutation_next(k) <= t + tolerance(t)
                             || sim.commutation_margin(k, t) < 0.0)
-                        sim.commutate(k, t);
+                        sim.commutate(k, t, left ? *left : sim.y);
                 }
+                left = nullptr;
             }
             throw std::runtime_error("commutations cannot settle without time advancing");
         }
@@ -479,8 +480,11 @@ _CONDUCTION_KERNEL = r'''
                 State trial = sim.y;
                 auto trial_history = sim.history_checkpoint();
                 double upper_margin = margin(end, trial, guarded);
+                State lower_state;
+                const State* left = nullptr;
                 if (upper_margin < 0.0) {
                     double lower = begin, upper = end;
+                    lower_state = initial;
                     double lower_margin = margin(begin, initial, guarded);
                     bool bisect_next = false;
                     for (int iteration = 0; iteration < @@LOCATOR_ITERATIONS@@; ++iteration) {
@@ -504,7 +508,7 @@ _CONDUCTION_KERNEL = r'''
                             upper = middle; upper_margin = value; trial = sim.y;
                             trial_history = sim.history_checkpoint();
                         }
-                        else { lower = middle; lower_margin = value; }
+                        else { lower = middle; lower_margin = value; lower_state = sim.y; }
                         if (interpolated) {
                             const double adjacent = middle + (invalid ? -resolution : resolution);
                             if (lower < adjacent && adjacent < upper) {
@@ -514,17 +518,20 @@ _CONDUCTION_KERNEL = r'''
                                     upper = adjacent; upper_margin = value; trial = sim.y;
                                     trial_history = sim.history_checkpoint();
                                 }
-                                else { lower = adjacent; lower_margin = value; }
+                                else { lower = adjacent; lower_margin = value; lower_state = sim.y; }
                             }
                         }
                     }
                     end = upper;
+                    if (lower_margin >= 0.0 && upper - lower <= tolerance(end)
+                            && scheduled > end + tolerance(end))
+                        left = &lower_state;
                     @@CLAMP_CURRENTS@@
                 }
                 sim.y = trial;
                 sim.history_restore(trial_history);
                 if (upper_margin < 0.0 || scheduled <= end) {
-                    synchronize(end);
+                    synchronize(end, left);
                     sim.accept_history(end);
                 }
                 if (end == target) { @@PROJECT@@ t = target; return; }
@@ -4932,13 +4939,19 @@ class _ModelGenerator:
 
         return self.solver_expression(self._scalar_code(run))
 
-    def trace_circuit_commutation(self, circuit: Any, *, audit: str = "true") -> list[str]:
+    def trace_circuit_commutation(self, circuit: Any, *, audit: str = "true",
+                                  located: bool = False) -> list[str]:
         """Emit one topology-independent diode-pattern transition from netlist equations."""
         net = circuit.netlist
         diodes = circuit.commutating_diodes
         indices = tuple(net._diodes.index(diode) for diode in diodes)
         tag = self.prefix[id(circuit)]
         previous = [f"commutation_{tag}_conducting_{index}" for index in range(len(net._diodes))]
+        positions = {
+            index + part: self.state_index[id(component.state), name][0] + part
+            for component, name, complex_value, index in circuit.layout
+            for part in range(1 + complex_value)
+        }
 
         def run():
             with self._netlist_symbols(circuit):
@@ -4977,6 +4990,11 @@ class _ModelGenerator:
                     margins, tolerances, scales = net.scalar_margins(_TIME, projected)
                     _gates, effective = self._gated_conduction(net)
                 conducting = tuple(diode.conducting for diode in net._diodes)
+                if located and indices:
+                    prior = circuit._transform_expressions({i: f"left[{k}]" for i, k in positions.items()})
+                    left = [_Expression(prior[i], "real") for i in range(len(prior))]
+                    outside = net.outside_bracket(left, states, projected)
+                    impulses = tuple(flag & outside for flag in impulses)
                 if circuit._transforms:
                     component = np.asarray(projected, dtype=object)
                     for index, _transform, inverse in reversed(circuit._transforms):
@@ -4995,11 +5013,7 @@ class _ModelGenerator:
                      for diode, name in zip(net._diodes, previous)]
         settlements = [f"{member(diode, 'conducting')} = {value.code};"
                        for diode, value in zip(net._diodes, conducting)]
-        state_assignments = []
-        for component, name, complex_value, index in circuit.layout:
-            target = self.state_index[id(component.state), name][0]
-            state_assignments += [(f"y[{target + part}]", projected[index + part])
-                                  for part in range(1 + complex_value)]
+        state_assignments = [(f"y[{k}]", projected[i]) for i, k in positions.items()]
         state_assignments = [(target, value) for target, value in state_assignments
                              if target != value.code]
         projected_lines = _assign_values(f"commutation_{tag}_state", state_assignments)
@@ -5008,14 +5022,14 @@ class _ModelGenerator:
                       for kind, value in (("dissipated", jump_loss), ("supplied", jump_supply))]
         bad = [f"commutation_{tag}_bad_{index}" for index in range(len(diodes))]
         any_impulse = " || ".join(impulses[index].code for index in indices) or "false"
-        declarations = [
-            f"const bool {name} = (commutation_attempt == 0) ? "
-            f"(({impulses[index].code}) || (!({any_impulse}) && "
-            f"({margins[index].code}) - ({member(diode, 'residual')}) < 0.0)) : "
-            f"(({impulses[index].code}) || (!({any_impulse}) && "
-            f"({margins[index].code}) < -({tolerances[index].code})));"
+        declarations = [f"const bool reverse_impulse = {any_impulse};"] if indices else []
+        declarations.extend(
+            f"const bool {name} = reverse_impulse ? ({impulses[index].code}) : "
+            f"((commutation_attempt == 0) ? "
+            f"({margins[index].code}) - ({member(diode, 'residual')}) < 0.0 : "
+            f"({margins[index].code}) < -({tolerances[index].code}));"
             for name, diode, index in zip(bad, diodes, indices)
-        ]
+        )
         invalid = " || ".join(bad) or "false"
         residuals = [f"{member(diode, 'residual')} = std::min({margins[index].code}, 0.0) - "
                      f"{_number(_FLOAT_RTOL)} * ({scales[index].code});"
@@ -9064,7 +9078,7 @@ class _CppGenerator:
                                   (f"return {expression};" for expression in commutation_margins), infinite)
             callbacks += dispatch("double commutation_next(std::size_t index)",
                                   (f"return {expression};" for expression in commutation_times), infinite)
-            callbacks += dispatch("void commutate(std::size_t index, double t)",
+            callbacks += dispatch("void commutate(std::size_t index, double t, const State& left)",
                                   (f"{{ {' '.join(lines)}; break; }}" for lines in commutation_transitions),
                                   "break;")
             raw = "sim.integrate_solver(at, end);"

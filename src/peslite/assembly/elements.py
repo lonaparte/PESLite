@@ -726,6 +726,8 @@ class _CallableValue:
 
 def _record_dependencies(value: Any) -> Optional[tuple[Any, tuple[str, ...]]]:
     """Record fields read by a declared netlist value, if explicitly known."""
+    if value is Netlist.central_difference:
+        return None, ()
     if isinstance(value, _BoundValue):
         return value.record, (value.field,)
     if isinstance(value, _CallableValue):
@@ -1890,11 +1892,10 @@ class Circuit:
     ) -> bool:
         """Compile dependency-precise stages for every circuit formulation."""
         net = self.netlist
-        if self._mixtures:
+        # A diode transition can change input dependencies inside a solver interval.
+        if self._mixtures or net._diodes:
             return False
         numeric = self.form != "device"
-        if not numeric and net._diodes:
-            return False
         publications = self.publications
         if set(publications) | {output for _input, output in self.passthrough} != set(self.outputs):
             return False
@@ -2274,7 +2275,7 @@ class Circuit:
         """Lower the netlist's diode transition through the standalone C++ backend."""
         if not self.commutating_diodes:
             return []
-        return generator.trace_circuit_commutation(self)
+        return generator.trace_circuit_commutation(self, located=True)
 
     @property
     def commutating_diodes(self) -> tuple[Diode, ...]:
@@ -2429,7 +2430,15 @@ class Circuit:
         self._state_diode_groups = groups
         return guards
 
-    def commutate(self, t: float) -> None:
+    def commutate_located(self, t: float, left: np.ndarray) -> None:
+        """Map the last valid side of a located crossing into circuit coordinates."""
+        plan = self._structure_plan
+        if plan is None:
+            return self.commutate(t)
+        previous = left[plan.local_to_model]
+        self.commutate(t, previous if plan.transform is None else plan.transform @ previous)
+
+    def commutate(self, t: float, left=None) -> None:
         """Find the consistent diode pattern and jump the states into it (charge and flux conservation);
         then let the components mirror the conduction (``NetlistBuilder.commutation``)."""
         boundary = self._boundary_mode()
@@ -2439,7 +2448,7 @@ class Circuit:
             return
         net, before = self.netlist, self.gather()
         try:
-            y, loss = net.commutate(t, self._states())
+            y, loss = net.commutate(t, self._states(), left=left)
         except _Degenerate as exc:
             raise self._degenerate(exc, t) from None
         self._store(y)
@@ -3376,11 +3385,14 @@ class _CircuitPlan:
     def implicit_block(self):
         return self.local_to_model[self.states], self.circuit.netlist.topology()
 
-    def step_inputs(self, model, topology):
+    def step_inputs(self, model):
         """Bind time-driven inputs for one fixed mode. Keep feedback in the model plan."""
         circuit = self.circuit
         net = circuit.netlist
-        if net._diodes or net._dynamic_ratios or circuit._mixtures or net.topology() is not topology:
+        if net._diodes or net._dynamic_ratios or circuit._mixtures:
+            return None
+        topology = net.topology()
+        if topology.gauge_singular:
             return None
         written = {field for owner, field in model.connections if owner is circuit}
         if any(not isinstance(s.closed, _BoundValue) or
@@ -3390,6 +3402,7 @@ class _CircuitPlan:
         from ..components.source import PhaseLaw
 
         dynamic, waves, slots = set(), [], []
+        held, laws = [], []
         for (src, _), slot in zip(net._sources, net._source_slots):
             value, offset, dimension, _ = slot
             for binding in (value, src.derivative):
@@ -3406,11 +3419,14 @@ class _CircuitPlan:
                 source = getattr(owner, "equation_owner", owner)
                 if name == getattr(source, "quantity", None):
                     if getattr(source.set_outputs, "_peslite_device_adapter", False):
-                        setattr(circuit.input, value.field, getattr(owner.output, name))
+                        level = getattr(owner.output, name)
+                        held.append((owner, name, level))
+                        setattr(circuit.input, value.field, level)
                         continue
                     law = getattr(source, "output_law", None)
                     waveform = law() if law is not None else None
                     if waveform is not None:
+                        laws.append((law, waveform))
                         peak, w0, phase = waveform
                         waves.append((offset, dimension == 2, value.factor * peak, w0, *phase))
                         continue
@@ -3441,6 +3457,15 @@ class _CircuitPlan:
                 data[net.n_u:] = net.rates(t, topology.needs_rate)
             return data
 
+        # Check live parameters once per interval, never inside the step loop.
+        revision = model.plan_revision
+        def unchanged():
+            return (model.plan_revision == revision and circuit.netlist is net
+                    and net.topology() is topology
+                    and all(law() == value for law, value in laws)
+                    and all(getattr(owner.output, name) == value for owner, name, value in held))
+
+        inputs.unchanged = unchanged
         return inputs
 
 
@@ -3567,7 +3592,7 @@ def circuit_structure(model: Any, circuits: Sequence[Circuit]):
     structure = Structure(groups, np.array(sorted(all_interface), dtype=np.intp), labels)
     structure.networks = tuple(
         plan for circuit in circuits if (plan := circuit._structure_plan) is not None
-        and plan.states.size > _DENSE_GROUP and plan.transform is None
+        and plan.states.size and plan.transform is None
         and plan.states.size == circuit.n_states == plan.exact.size == plan.skipped.size
     )
     return structure

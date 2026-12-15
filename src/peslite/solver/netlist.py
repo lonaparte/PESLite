@@ -3510,8 +3510,12 @@ class Netlist:
         """Return one source derivative, using a central difference when none is supplied."""
         if source.derivative is not None:
             return source.derivative(t)
+        return Netlist.central_difference(source.value, t)
+
+    @staticmethod
+    def central_difference(value: Value, t: Any) -> Any:
         lower, upper = t - _DELTA_T, t + _DELTA_T
-        return (source.value(upper) - source.value(lower)) / (upper - lower)
+        return (value(upper) - value(lower)) / (upper - lower)
 
     def rates(self, t: float, needed: Optional[NDArray[np.bool_]] = None) -> NDArray[np.float64]:
         """The source derivatives ``du/dt`` at ``t`` (zero where ``needed`` is false)."""
@@ -3627,11 +3631,8 @@ class Netlist:
             env[f"_rate_{index}"] = derivative
             lines.append(f"    {rate} = _rate_{index}(t)")
         elif index in self._rate_sources:
-            callback = f"_source_{index}"
-            before, after = f"_before_{index}", f"_after_{index}"
-            lines.extend((f"    {before} = {callback}(t - {_DELTA_T!r})",
-                          f"    {after} = {callback}(t + {_DELTA_T!r})",
-                          f"    {rate} = ({after} - {before}) / {2.0 * _DELTA_T!r}"))
+            env["_difference"] = self.central_difference
+            lines.append(f"    {rate} = _difference(_source_{index}, t)")
         else:
             zero = 0.0 if dimension <= 2 else (0.0,) * dimension
             lines.append(f"    {rate} = {zero!r}")
@@ -4376,7 +4377,8 @@ class Netlist:
 
         def parts(projector: _Projector, scale: Any
                   ) -> tuple[Sequence[Any], list[tuple[Any, Any]], list[int]]:
-            values, multipliers = projections.get(id(projector), projector.values(y, inputs))
+            key = id(projector)
+            values, multipliers = projections[key] if key in projections else projector.values(y, inputs)
             decisions: list[tuple[Any, Any]] = []
             owner = [-1] * len(multipliers)
             for number, (states, rows, _used) in enumerate(projector.blocks):
@@ -4570,7 +4572,16 @@ class Netlist:
             self.impulse_flags(t, y, topology=topology), dtype=bool
         ))
 
-    def commutate(self, t: float, y: NDArray[np.float64]) -> tuple[NDArray[np.float64], float]:
+    @staticmethod
+    def outside_bracket(left, right, projected):
+        """A continuous crossing can project anywhere within its final state bracket."""
+        outside = False
+        for a, b, x in zip(left, right, projected):
+            if x is not b:
+                outside = _logical_or(outside, _logical_or(x < _minimum(a, b), x > _maximum(a, b)))
+        return outside
+
+    def commutate(self, t: float, y: NDArray[np.float64], *, left=None) -> tuple[NDArray[np.float64], float]:
         """Flip diodes until the conduction pattern is consistent at ``(t, y)``; returns the projected
         state and the dissipated energy (see :meth:`project`).
 
@@ -4592,8 +4603,11 @@ class Netlist:
                     self._recovery_excluded = set(seen)
                     topology = self.topology()
                     bad = self._impulses(t, y0, topology)
-                    if not bad.size:
+                    if not bad.size or left is not None:
                         y1, loss = self.project(t, y0, topology=topology)
+                        if bad.size and not self.outside_bracket(left, y0, y1):
+                            bad = bad[:0]
+                    if not bad.size:
                         margin, tol, scale = self._margins(t, y1, topology)
                         bad = np.flatnonzero(
                             margin - self._residual < 0.0 if attempt == 0 else margin < -tol

@@ -38,6 +38,16 @@ def test_source_rate_uses_one_shared_central_difference_interval():
     assert actual == pytest.approx(4.0)
 
 
+@pytest.mark.parametrize("form", ("device", *FORMS))
+def test_source_rates_use_the_representable_time_interval(form):
+    net = Netlist(form)
+    a, b = Node(), Node()
+    net.add(VoltageSource(a, None, lambda t: t), Capacitor(a, None, 1e-3, [0]),
+            CurrentSource(None, b, lambda t: t), Inductor(b, None, 1e-3, [1]))
+    t = 1e6
+    np.testing.assert_allclose(net.evaluate(t, np.array([t, t])), [1., 1.], rtol=1e-14)
+
+
 def test_switch_plan_reads_live_bindings_and_callbacks_after_assembly():
     net = Netlist()
     builder = NetlistBuilder(net)
@@ -1132,10 +1142,14 @@ def test_network_inputs_share_voltage_and_current_waveforms_and_preserve_custom_
     model = Model(subs, links, zoh, linear_structure=lambda m: circuit_structure(m, [circuit]))
     y = model.get_initial_values()
     net = circuit.netlist
+    inputs = None
     for level in (1.0, 3.0):
         held.set_parameters(current=level)
         model.sync(0.0, y)
-        inputs = circuit._structure_plan.step_inputs(model, net.topology())
+        if inputs is not None:
+            assert not inputs.unchanged()
+        inputs = circuit._structure_plan.step_inputs(model)
+        assert inputs.unchanged()
         for t in (0.001, 0.03):
             values = inputs(t).copy()
             model.sync(t, y)

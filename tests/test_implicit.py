@@ -484,10 +484,9 @@ def test_nominal_steps_share_factors_and_land_on_the_exact_boundary(method):
     assert solver.linear.n_factorizations == initial_count
 
 
-def _network_params(method):
+def _network_params(method, n=26):
     from peslite.assembly.syntax import from_dict
 
-    n = 26
     return from_dict({
         "base": {"s_base": 1e6, "v_ll_rms": 690.0, "f0": 50.0},
         "buses": {f"n{i}": {"c": 1e-4} for i in range(n)},
@@ -509,9 +508,9 @@ def _network_params(method):
     })
 
 
-@pytest.mark.parametrize("method", ["trapezoidal", "radau"])
-def test_network_steps_match_dense_after_source_and_topology_changes(method):
-    params = _network_params(method)
+@pytest.mark.parametrize("method,n", [("trapezoidal", 8), ("trapezoidal", 26), ("radau", 26)])
+def test_network_steps_match_dense_after_source_and_topology_changes(method, n):
+    params = _network_params(method, n)
     sparse, dense = peslite.Simulation(params), peslite.Simulation(params)
     dense.system.model.linear_structure().networks = ()
     for sim in (sparse, dense):
@@ -524,14 +523,24 @@ def test_network_steps_match_dense_after_source_and_topology_changes(method):
         assert 0 < sparse.result.n_rhs < dense.result.n_rhs
 
 
-def test_direct_network_reuses_only_unchanged_endpoints_and_nominal_steps():
-    sim = peslite.Simulation(_network_params("trapezoidal"))
+def test_direct_network_reuses_only_unchanged_endpoints_and_nominal_steps(monkeypatch):
+    sim = peslite.Simulation(_network_params("trapezoidal", 8))
     solver, model = sim.solver, sim.system.model
+    plan_type = type(model.linear_structure().networks[0])
+    bind = plan_type.step_inputs
+    bindings = []
+
+    def track(plan, model):
+        bindings.append(plan)
+        return bind(plan, model)
+
+    monkeypatch.setattr(plan_type, "step_inputs", track)
     y = initial = model.get_initial_values()
     dt = solver.dt
     for i in range(20):
         y = solver(model.rhs, i * dt, (i + 1) * dt, y).y
     assert solver.n_rhs == solver.linear.n_factorizations == 1
+    assert len(bindings) == 1
     reference = ImplicitSolver(dt, linear=linear_system(model))
     np.testing.assert_allclose(y, reference(model.rhs, 0.0, 20 * dt, initial).y)
 
