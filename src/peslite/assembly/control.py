@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import numbers
 from dataclasses import dataclass, field, fields, replace
@@ -87,10 +88,10 @@ def register_loop_type(cls: type[Loop]) -> type[Loop]:
         declaration = type("Params", (declaration,), {
             "__module__": cls.__module__, "__qualname__": f"{cls.__qualname__}.Params",
         })
-    if not any("period" in base.__dict__.get("__annotations__", {})
+    if not any("period" in inspect.get_annotations(base)
                for base in declaration.__mro__):
         declaration.__annotations__ = {
-            "period": Optional[float], **declaration.__dict__.get("__annotations__", {}),
+            "period": Optional[float], **inspect.get_annotations(declaration),
         }
         declaration.period = field(default=None, metadata={"runtime": False})
     params = _parameter_type(declaration, type_name=name)

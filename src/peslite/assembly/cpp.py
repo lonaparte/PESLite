@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -288,38 +289,29 @@ PESLITE_FORCEINLINE void solve_algebraic(Sweep sweep, Value& current, Value& inv
     auto close = [&](Value a, Value b) {
         return std::abs(a - b) <= atol + rtol * std::max({1.0, std::abs(a), std::abs(b)});
     };
-    Value x0 = current, y0 = sweep(x0), r0 = y0 - x0;
-    if (close(y0, x0)) {
-        if (has_inverse) {
-            const Value corrected = x0 - inverse * r0;
-            if (finite(corrected)
-                    && std::abs(corrected - x0) <= step_limit * std::max({1.0, std::abs(x0), std::abs(y0)}))
-                sweep(corrected);
-        }
-        return;
-    }
-    Value x1 = has_inverse ? x0 - inverse * r0 : y0;
-    if (!finite(x1) || std::abs(x1 - x0) > step_limit * std::max({1.0, std::abs(x0), std::abs(y0)}))
-        x1 = y0;
-    for (int iteration = 0; iteration < iterations - 1; ++iteration) {
-        const Value y1 = sweep(x1), r1 = y1 - x1, denominator = r1 - r0;
-        if (denominator != Value{}) {
-            const Value estimate = (x1 - x0) / denominator;
+    Value x = current, previous{}, residual{};
+    bool correcting = false;
+    for (int iteration = 0; ; ++iteration) {
+        const Value y = sweep(x);
+        if (correcting) return;
+        const Value r = y - x;
+        if (iteration && r != residual) {
+            const Value estimate = (x - previous) / (r - residual);
             if (finite(estimate)) { inverse = estimate; has_inverse = true; }
         }
-        if (close(y1, x1)) {
-            const Value corrected = has_inverse ? x1 - inverse * r1 : x1;
-            if (finite(corrected)
-                    && std::abs(corrected - x1) <= step_limit * std::max({1.0, std::abs(x1), std::abs(y1)}))
-                sweep(corrected);
-            return;
+        correcting = close(y, x);
+        const Value next = has_inverse ? x - inverse * r : (correcting ? x : y);
+        const bool valid = finite(next)
+            && std::abs(next - x) <= step_limit * std::max({1.0, std::abs(x), std::abs(y)});
+        if (correcting) {
+            if (!valid || (!iteration && !has_inverse)) return;
+        } else if (iteration + 1 >= iterations) {
+            throw std::runtime_error(error);
         }
-        Value x2 = has_inverse ? x1 - inverse * r1 : y1;
-        if (!finite(x2) || std::abs(x2 - x1) > step_limit * std::max({1.0, std::abs(x1), std::abs(y1)}))
-            x2 = y1;
-        x0 = x1; r0 = r1; x1 = x2;
+        previous = x;
+        residual = r;
+        x = valid ? next : y;
     }
-    throw std::runtime_error(error);
 }
 '''
 
@@ -761,6 +753,7 @@ def _explicit_step_check(
             Sequence[str],
             Sequence[int],
             Sequence[tuple[float, Sequence[tuple[int, float, float]]]],
+            str,
         ]
     ],
 ) -> str:
@@ -768,7 +761,7 @@ def _explicit_step_check(
     coefficients = ", ".join(_number(value) for value in _rk_stability_polynomial(method))
     half_disk = _STABILITY_HALF_DISK.get(method, 0.0)
     members, checks = [], []
-    for number, (size, lines, positions, regions) in enumerate(plans):
+    for number, (size, lines, positions, regions, guard) in enumerate(plans):
         key = ", ".join(f"selected[{int(index)}]" for index in positions)
         held = f"ExplicitStepMode<{len(positions)}>"
         members.append(f"""std::vector<{held}> explicit_step_modes_{number};
@@ -797,6 +790,8 @@ def _explicit_step_check(
                     + ")"
                 )
         certified = "(" + " || ".join(certified_modes) + ")" if certified_modes else "false"
+        if guard and certified_modes:
+            certified = f"({guard} && {certified})"
         checks.append(
             f"if (!{certified} && "
             f"!explicit_circuit_step_allowed(explicit_step_modes_{number}, "
@@ -1664,15 +1659,14 @@ def _normalized_symbolic_inputs(
     return tuple(normalized), tuple(shape), leaves
 
 
-# The generated network interpreter's opcodes, by ``_runtime_program`` operation, and the value
-# each computes from its operand slots ``a``, ``b`` and ``c``. Constants and inputs are table reads.
+# Bound the number of expanded assignments across the entire translation unit.
+_NETWORK_INLINE_BUDGET = 2048
 _NETWORK_OPERATIONS = {
-    "constant": None, "input": None, "neg": "-values[a]", "abs": "std::abs(values[a])",
-    **{operation: f"values[a] {operation} values[b]" for operation in "+-*/"},
-    "max": "std::max(values[a], values[b])", "min": "std::min(values[a], values[b])",
-    **{operation: f"values[a] {operation} values[b]" for operation in ("<", "<=", ">", ">=", "==", "!=")},
-    "and": "values[a] != 0.0 && values[b] != 0.0", "or": "values[a] != 0.0 || values[b] != 0.0",
-    "select": "values[a] != 0.0 ? values[b] : values[c]",
+    "constant": None, "input": None, "neg": "-{0}", "abs": "std::abs({0})",
+    **{op: f"{{0}} {op} {{1}}" for op in ("+", "-", "*", "/", "<", "<=", ">", ">=", "==", "!=")},
+    "max": "std::max({0}, {1})", "min": "std::min({0}, {1})",
+    "and": "{0} != 0.0 && {1} != 0.0", "or": "{0} != 0.0 || {1} != 0.0",
+    "select": "{0} != 0.0 ? {1} : {2}",
 }
 
 
@@ -1911,6 +1905,10 @@ class _RuntimeParameter:
     def given(self) -> bool:
         """Whether the executable records an explicit value, for defaults or unit commands."""
         return self.derived or isinstance(self.default, bool)
+
+    def declaration(self, value) -> str:
+        scalar = "long long" if isinstance(self.default, int) else "double"
+        return f"{scalar} {self.member} = {_number(value)};"
 
 
 class _RuntimeParameters:
@@ -2298,14 +2296,11 @@ class _RuntimeParameters:
 
     def declarations(self) -> str:
         members = "\n    ".join(
-            f"{'long long' if isinstance(item.default, int) else 'double'} "
-            f"{item.member} = "
-            + _number(
+            item.declaration(
                 self.at(self.initial_p, item.path)
                 if isinstance(item.default, bool) and item.path in self.internal
                 else item.default
             )
-            + ";"
             + (f"\n    bool given_{item.member} = false;" if item.given else "")
             for item in self.tracked
         )
@@ -4800,6 +4795,21 @@ class _ModelGenerator:
         return [(values[index] + 1j * values[index + 1] if complex_state else values[index]).code
                 for index, complex_state in entries]
 
+    def coefficient_guard(self, circuit) -> str:
+        """A spectral bound applies only while its netlist coefficients retain their values."""
+        checks = dict.fromkeys(
+            f"({_number(value)} == {_number(original)})"
+            for element, name, values in self._circuit_coefficients(circuit)
+            if isinstance(element, NetlistElement)
+            for value, original in zip(np.asarray(values, dtype=object).flat,
+                                       np.asarray(getattr(element, name)).flat)
+            if isinstance(value, _Expression)
+        )
+        if not checks:
+            return ""
+        condition = _Expression(" && ".join(checks), "bool")
+        return self.runtime.cached(_InitializationExpression.make(condition, True, self.runtime)).code
+
     def structural_mode_values(
         self,
     ) -> tuple[
@@ -5267,17 +5277,17 @@ class _ModelGenerator:
             return self.trace_rhs(sub, method, self._equation_attributes(sub))
 
     def body(self, derivatives: bool = True, *,
-             direct_guards: dict[int, str] | None = None, all_outputs: bool = False,
-             after_rhs: Callable[[], list[str]] | None = None) -> list[str]:
+             direct_guards: dict[int, str] | None = None,
+             audit: Callable[[], list[str]] | None = None) -> list[str]:
         """Emit shared equations, optionally collecting prerequisites for direct-only paths."""
         lines = []
         for operation, rhs_required in zip(self.model._plan, self.model._plan_rhs):
-            if derivatives and not rhs_required and not all_outputs:
+            if derivatives and not rhs_required:
                 continue
             lines.extend(self._operation(operation, direct_guards=direct_guards))
         assignments = []
         with self._shared_terms() as (prefix, terms):
-            for sub, entries in (self.model._rhs_layout if derivatives else ()):
+            for sub, entries in (self.model._rhs_layout if derivatives or audit else ()):
                 expressions = self._rhs(sub)
                 if len(expressions) != len(entries):
                     raise RuntimeError(
@@ -5292,9 +5302,12 @@ class _ModelGenerator:
                                         f"dy[{index + 1}] = std::imag({temp});"]
                     else:
                         assignments.append(f"dy[{index}] = {expression};")
-            if after_rhs is not None:
-                assignments.extend(after_rhs())
-        lines.extend(self._term_declarations(prefix, terms, assignments, closures=False))
+            if audit:
+                assignments.extend(audit())
+        tail = self._term_declarations(prefix, terms, assignments, closures=False)
+        if audit:
+            tail = _block("if (energy_row)", ["State dy{};", *tail, "return;"])
+        lines.extend(tail)
         persistent_fields = None
         if direct_guards is not None:
             # A proven DAG needs no warm-start memory. Keep seeds only for actual feedback.
@@ -5305,7 +5318,7 @@ class _ModelGenerator:
         return self.declarations(persistent_fields) + lines
 
     def runtime_network_methods(self) -> list[str]:
-        """Render one data-driven evaluator shared by every compiled structural mode."""
+        """Lower each network program to scalar assignments or bounded-size table code."""
         def table(kind: str, name: str, values: Sequence[Any], render=str, width: int = 16) -> list[str]:
             rendered = [render(value) for value in values]
             rows = (", ".join(rendered[start:start + width]) for start in range(0, len(rendered), width))
@@ -5313,6 +5326,7 @@ class _ModelGenerator:
                     "        " + ",\n        ".join(rows), "    }};"]
 
         operations = {operation: code for code, operation in enumerate(_NETWORK_OPERATIONS)}
+        budget = _NETWORK_INLINE_BUDGET
         methods = []
         for descriptor in self._runtime_networks.values():
             name, physical_count = descriptor["name"], descriptor["physical_count"]
@@ -5356,8 +5370,25 @@ class _ModelGenerator:
             post_count = descriptor["count"] - physical_count
             moved = descriptor.get("moved")
             internal_count = post_count if moved is None else post_count - 1 + moved
+            cost = sum(len(entry[1]) + len(entry[2]) + 1
+                       for entry in descriptor["modes"].values() if isinstance(entry, tuple))
+            inline = cost <= budget
+            if inline:
+                budget -= cost
+                operands_by_index = [*argument_names,
+                                     *(f"physical[{i}]" for i in range(physical_count)),
+                                     "scales[0]", "scales[1]", "scales[2]"]
+
+            def assignment(operation, *args):
+                if operation == "constant":
+                    return _number(args[0])
+                if operation == "input":
+                    return operands_by_index[args[0]]
+                return _NETWORK_OPERATIONS[operation].format(*(f"v{i}" for i in args))
+
+            cases = []
             maximum_program = 0
-            for mode in mode_keys:
+            for number, mode in enumerate(mode_keys):
                 compiled = descriptor["modes"][mode]
                 usable = isinstance(compiled, tuple)
                 errors.append(
@@ -5368,17 +5399,21 @@ class _ModelGenerator:
                     row, column = np.nonzero(matrix)
                     positions.extend(int(r) * count + int(c) for r, c in zip(row, column))
                     physical_values.extend(coefficient(matrix[r, c]) for r, c in zip(row, column))
-                    for instruction in program:
-                        operation, *operands = instruction
-                        opcodes.append(operations[operation])
-                        if operation == "constant":
-                            operands = [coefficient(operands[0])]
-                        operands = [*map(int, operands), 0, 0, 0]
-                        first.append(operands[0])
-                        second.append(operands[1])
-                        third.append(operands[2])
-                    roots.extend(None if root is None else int(root) for root in mode_roots)
-                    maximum_program = max(maximum_program, len(program))
+                    if inline:
+                        body = [f"const double v{i} = {assignment(*instruction)};"
+                                for i, instruction in enumerate(program)]
+                        body.extend(f"post[{i}] = v{root};" for i, root in enumerate(mode_roots)
+                                    if root is not None)
+                        cases.extend(_block(f"case {number}:", [*body, "break;"]))
+                    else:
+                        for operation, *operands in program:
+                            opcodes.append(operations[operation])
+                            if operation == "constant":
+                                operands = [coefficient(operands[0])]
+                            for column, value in zip((first, second, third), (*operands, 0, 0, 0)):
+                                column.append(int(value))
+                        roots.extend(mode_roots)
+                        maximum_program = max(maximum_program, len(program))
                 else:
                     roots.extend([None] * internal_count)
                 physical_offsets.append(len(positions))
@@ -5467,7 +5502,7 @@ class _ModelGenerator:
                     "    const std::array<double, 3> scales{{voltage_scale, current_scale, potential_scale}};",
                 ]
 
-            interpret = [
+            interpret = _block("switch (slot)", cases) if inline else [
                 "const std::size_t begin = program_offsets[slot];",
                 "for (std::size_t absolute = begin; absolute < program_offsets[slot + 1]; ++absolute) {",
                 "    const std::size_t index = absolute - begin;",
@@ -5475,32 +5510,34 @@ class _ModelGenerator:
                 "    switch (operations[absolute]) {",
                 f"    case 0: values[index] = {name}_coefficient(a); break;",
                 *read_input,
-                *(f"    case {code}: values[index] = {expression}; break;"
+                *(f"    case {code}: values[index] = "
+                  f"{expression.format('values[a]', 'values[b]', 'values[c]')}; break;"
                   for code, expression in enumerate(_NETWORK_OPERATIONS.values()) if expression),
                 "    default: throw std::runtime_error(\"invalid netlist instruction\");",
                 "    }",
                 "}",
             ]
+            if grouped and not inline:
+                interpret += [
+                    f"for (std::size_t index = 0; index < {internal_count}; ++index) {{",
+                    f"    const std::size_t root = roots[slot * {internal_count} + index];",
+                    f"    if (root < {unused}) post[index] = values[root];",
+                    "}",
+                ]
             kept = post_count if moved is None else post_count - 1
-            source = "post[index]" if grouped else f"values[roots[slot * {internal_count} + index]]"
+            source = "post[index]" if grouped or inline else f"values[roots[slot * {internal_count} + index]]"
             evaluation = [
                 slot,
                 *(["    for (const std::size_t slot : slots)",
                    "        if (*errors[slot]) throw std::runtime_error(errors[slot]);"]
                   if grouped else
                   ["    if (*errors[slot]) throw std::runtime_error(errors[slot]);"]),
-                inputs,
+                *([] if inline else [inputs, f"    std::array<double, {unused}> values{{}};"]),
                 f"    const auto physical = {name}_physical("
                 + "".join(["mode", *(", " + argument for argument in argument_names)]) + ");",
                 *scale_lines,
-                f"    std::array<double, {unused}> values{{}};",
-                *([f"    std::array<double, {max(1, internal_count)}> post{{}};"] if grouped else []),
-                *per_slot(interpret + ([
-                    f"for (std::size_t index = 0; index < {internal_count}; ++index) {{",
-                    f"    const std::size_t root = roots[slot * {internal_count} + index];",
-                    f"    if (root < {unused}) post[index] = values[root];",
-                    "}",
-                ] if grouped else [])),
+                *([f"    std::array<double, {max(1, internal_count)}> post{{}};"] if grouped or inline else []),
+                *per_slot(interpret),
                 f"    std::array<double, {descriptor['count']}> result{{}};",
                 "    std::copy(physical.begin(), physical.end(), result.begin());",
                 f"    for (std::size_t index = 0; index < {kept}; ++index)",
@@ -5513,14 +5550,17 @@ class _ModelGenerator:
                     f"        changed = changed || {source} != 0.0;",
                     f"    result[{descriptor['count'] - 1}] = changed ? 1.0 : 0.0;",
                 ])
-            methods.append("\n".join([
-                f"std::array<double, {descriptor['count']}> {name}({signature}) {{",
+            tables = [] if inline else [
                 *table("std::size_t", "program_offsets", program_offsets),
                 *table("unsigned char", "operations", opcodes),
                 *table("std::size_t", "first", first),
                 *table("std::size_t", "second", second),
                 *table("std::size_t", "third", third),
                 *table("std::size_t", "roots", roots),
+            ]
+            methods.append("\n".join([
+                f"std::array<double, {descriptor['count']}> {name}({signature}) {{",
+                *tables,
                 *table("const char*", "errors", errors, _cpp_string, 1),
                 *evaluation,
                 "    return result;",
@@ -8384,20 +8424,6 @@ class _CppGenerator:
         lines.append(f"{indent}{stream} << '\\n';")
         return "\n".join(lines)
 
-    def _energy_method(self, model: _ModelGenerator) -> tuple[str, list[str]]:
-        """Lower the model's compiled energy audit to one fixed-size C++ sample."""
-        if self.p.simulation.energy_check == "off":
-            return "", []
-        columns = []
-
-        def audit():
-            lines, names = self._energy_lines(model)
-            columns.extend(names)
-            return lines
-
-        body = model.body(all_outputs=True, after_rhs=audit)
-        return "\n".join(["auto energy_sample(double t) {", *_indent(["State dy{};", *body]), "}"]), columns
-
     def _circuit_boundaries(self, model):
         """Lower the same command-boundary reconciliation as System.reconcile_circuits."""
         members, body = [], []
@@ -8445,14 +8471,14 @@ class _CppGenerator:
             "if (projected) sync(t);", "}",
         ])
 
-    def _energy_lines(self, model: _ModelGenerator) -> tuple[list[str], list[str]]:
+    def _energy_lines(self, model: _ModelGenerator, columns: list[str]) -> list[str]:
         from ..solver.energy import compile_balance
 
         plan = compile_balance(self.model)
         lines = ["    double total_energy = 0.0, total_supplied = 0.0, total_dissipated = 0.0;",
                  "    double tellegen = 0.0, max_residual = 0.0, scale = 1e-300;"]
-        columns = ["energy_J", "power_supplied_W", "power_dissipated_W",
-                   "tellegen_W", "balance_residual_W"]
+        columns.extend(["energy_J", "power_supplied_W", "power_dissipated_W",
+                        "tellegen_W", "balance_residual_W"])
         values: list[str] = []
 
         def product(record_a: Any, field_a: str, record_b: Any, field_b: str) -> str:
@@ -8571,8 +8597,8 @@ class _CppGenerator:
             add_impulsive_columns(check)
         all_values = ["total_energy", "total_supplied", "total_dissipated", "tellegen",
                       "max_residual", *values, "std::abs(tellegen) / scale", "max_residual / scale"]
-        lines.append(f"    return std::array<double, {len(all_values)}>{{{{{', '.join(all_values)}}}}};")
-        return lines, columns
+        lines.append(f"    *energy_row = {{{{{', '.join(all_values)}}}}};")
+        return lines
 
     def source(
         self,
@@ -8712,7 +8738,12 @@ class _CppGenerator:
                                + fallback_rhs + "\n    }\n")
             guard = " && ".join(dict.fromkeys(direct_guards.values()))
             rhs = f"if (!({guard})) {{ evaluate_feedback(t, y, dy); return; }}\n        " + rhs
-        sync_body = "\n        ".join(model.body(derivatives=False))
+        energy_on = self.p.simulation.energy_check != "off"
+        energy_columns = []
+        audit = partial(self._energy_lines, model, energy_columns) if energy_on else None
+        sync_body = "\n        ".join(model.body(derivatives=False, audit=audit))
+        row_type = f"std::array<double, {len(energy_columns) + 2}>"
+        sync_parameter = f", {row_type}* energy_row = nullptr" if energy_on else ""
         native_implicit = isinstance(self.simulation.solver, ImplicitSolver)
         structure = self.model.linear_structure()
         # A custom model without an assembled partition factors its Newton matrix whole.
@@ -8809,9 +8840,6 @@ class _CppGenerator:
         methods += event_methods
         if mode_lines:
             methods.append("\n".join(mode_lines))
-        energy_method, energy_columns = self._energy_method(model)
-        if energy_method:
-            methods.append(energy_method)
         methods.extend(model.runtime_network_methods())
         methods_text = "\n\n    ".join(method.replace("\n", "\n    ") for method in methods if method)
         circuit_times = [
@@ -8898,7 +8926,6 @@ class _CppGenerator:
         continuous_limit_text = "\n            ".join(
             line for generator in continuous.values() for line in generator.limit_observation()
         )
-        energy_on = bool(energy_method)
         energy_declarations, energy_header, energy_row = [], "", ""
         if energy_on and output.energy:
             energy_declarations = self._csv_stream("energy", "energy.csv")
@@ -8911,7 +8938,8 @@ class _CppGenerator:
         if energy_on:
             energy_snapshot = "\n".join([
                 f"if (snapshot_index % {self.p.simulation.solver.phs_check_step} == 0 || final) {{",
-                "    const auto energy_values = energy_sample(t);",
+                f"    {row_type} energy_values;",
+                "    sync(t, &energy_values);",
                 *([energy_row] if energy_row else []),
                 f"    energy_tellegen_max_rel = std::max(energy_tellegen_max_rel, energy_values[{len(energy_columns)}]);",
                 f"    energy_balance_max_rel = std::max(energy_balance_max_rel, energy_values[{len(energy_columns) + 1}]);",
@@ -8976,7 +9004,8 @@ class _CppGenerator:
                 step_check_code = _explicit_step_check(solver.method, [
                     (plan.circuit.n_states, step_check_equations[id(plan)],
                      step_check_layout[id(plan.circuit.netlist)],
-                     step_check_regions[id(plan.circuit.netlist)])
+                     step_check_regions[id(plan.circuit.netlist)],
+                     model.coefficient_guard(plan.circuit) if step_check_regions[id(plan.circuit.netlist)] else "")
                     for plan in solver_check_plans])
                 stiff_call = f"integrate_stiff(t, target{', maximum_step' if local_limit else ''});"
                 stiffness = f'''{implicit_code}
@@ -9391,7 +9420,7 @@ public:
 
 {projection_method}
     {sync_template}
-    {sync_qualifier} void sync(double t) {{
+    {sync_qualifier} void sync(double t{sync_parameter}) {{
         {sync_body}
         {sync_update}
     }}
@@ -9643,6 +9672,34 @@ def _parameter_generator(prepared, name, variables, initializations, *, constant
     return generator, model, diagnostics
 
 
+@dataclass(frozen=True)
+class _CppExport(ExportResult):
+    variables: tuple[_RuntimeParameter, ...] = ()
+
+    def build_inputs(self) -> tuple[bytes, tuple[str, ...]]:
+        """Ignore only defaults that the existing --set interface can replay exactly."""
+        source = self.files[0].read_bytes()
+        defaults = {
+            item.declaration(item.default).encode(): item for item in self.variables
+            if not item.given and math.isfinite(item.default)
+            and (item.default == 0 or abs(item.default) >= sys.float_info.min)
+        }
+        if not defaults:
+            return source, ()
+        # Keep every other occurrence (including bounds, schedules and layout) in the key.
+        lines = source.splitlines(keepends=True)
+        arguments = []
+        for i, line in enumerate(lines):
+            item = defaults.get(line.strip())
+            if item is not None:
+                lines[i] = line.partition(b" = ")[0] + b";\n"
+                arguments.append(f"--set={item.path}={_number(item.default)}")
+        # Leave room for executable and output paths on systems with short command lines.
+        if sum(len(os.fsencode(arg)) + 3 for arg in arguments) > 24 * 1024:
+            return source, ()
+        return b"".join(lines), tuple(arguments)
+
+
 @_exporter("cpp")
 def _export_cpp(simulation: Any, out_dir: Path, name: str,
                 variables: tuple[str, ...], reusable: bool) -> ExportResult:
@@ -9683,7 +9740,8 @@ def _export_cpp(simulation: Any, out_dir: Path, name: str,
     out_dir.mkdir(parents=True, exist_ok=True)
     source = out_dir / "peslite.cpp"
     source.write_text(code, encoding="utf-8")
-    return ExportResult("cpp", out_dir, (source,), tuple(diagnostics + generator.diagnostics))
+    return _CppExport("cpp", out_dir, (source,), tuple(diagnostics + generator.diagnostics),
+                      generator.runtime.selected)
 
 
 _COMPILE_FLAGS = ("-O3", "-DNDEBUG", "-std=c++17")
@@ -9693,6 +9751,7 @@ _COMPILE_FLAGS = ("-O3", "-DNDEBUG", "-std=c++17")
 class _CppBuild:
     executable: Path
     cache_hit: bool
+    arguments: tuple[str, ...] = ()
 
 
 def _compiler(command: str | None = None) -> tuple[str, ...]:
@@ -9702,7 +9761,8 @@ def _compiler(command: str | None = None) -> tuple[str, ...]:
     resolved = shutil.which(words[0])
     if resolved is None:
         raise OSError(f"C++ compiler {words[0]!r} was not found")
-    return (str(Path(resolved).resolve()), *words[1:])
+    # Compiler drivers such as clang++ select the link language from argv[0].
+    return (str(Path(resolved).absolute()), *words[1:])
 
 
 def _compiler_identity(command: tuple[str, ...]) -> bytes:
@@ -9733,27 +9793,32 @@ def _build_lock(path: Path, timeout: float = 120.0):
 
 
 def compile_source(
-    source: str | Path,
+    source: str | Path | _CppExport,
     *,
     cache_dir: str | Path | None = None,
     compiler: str | None = None,
 ) -> _CppBuild:
     """Compile exported C++ through a cache keyed by source and toolchain identity."""
-    source = Path(source)
+    if isinstance(source, _CppExport):
+        identity, arguments = source.build_inputs()
+        source = source.files[0]
+    else:
+        source = Path(source)
+        identity, arguments = source.read_bytes(), ()
     command = _compiler(compiler)
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     root = Path(cache_dir) if cache_dir is not None else base / "peslite" / "cpp"
     root.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(b"".join((
-        source.read_bytes(), b"\0compiler\0", _compiler_identity(command),
+        identity, b"\0compiler\0", _compiler_identity(command),
         b"\0flags\0", b"\0".join(map(os.fsencode, _COMPILE_FLAGS)),
         b"\0platform\0", f"{platform.system()}-{platform.machine()}".encode())))
     executable = root / digest.hexdigest()
     if executable.is_file():
-        return _CppBuild(executable, True)
+        return _CppBuild(executable, True, arguments)
     with _build_lock(root / f"{executable.name}.lock"):
         if executable.is_file():
-            return _CppBuild(executable, True)
+            return _CppBuild(executable, True, arguments)
         with tempfile.TemporaryDirectory(prefix=f".{executable.name}-", dir=root) as directory:
             candidate = Path(directory) / "peslite"
             result = subprocess.run(

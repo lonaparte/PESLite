@@ -11,9 +11,9 @@ peslite export case.pes --run
 ```
 
 The command retains `export/case/peslite.cpp` and writes simulation results to `output/case/`.
-The first run compiles the generated program. Later runs reuse it when the generated source,
-compiler, compiler options and platform are unchanged. Normal `--set` overrides are resolved
-before generation, so a change that affects the specialized program selects another cache entry.
+The first run compiles the generated program. Later runs can reuse it when only adjustable
+parameter values change. Changes to compiled equations, schedules, solver bounds, the compiler,
+compiler options or platform require a new build.
 
 ## Export
 

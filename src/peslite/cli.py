@@ -691,9 +691,9 @@ def _export_main(argv=None) -> int | _CommandOutcome:
 
         run_out = _RESULTS / f"{config.stem}{suffix}"
         try:
-            build = compile_source(result.files[0])
+            build = compile_source(result)
             completed = subprocess.run(
-                [str(build.executable), str(run_out)], check=False
+                [str(build.executable), str(run_out), *build.arguments], check=False
             )
             if completed.returncode:
                 raise RuntimeError(

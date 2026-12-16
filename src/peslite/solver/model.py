@@ -14,6 +14,7 @@ real columns of ``states.csv`` and resolved from ``initial.states`` values.
 from __future__ import annotations
 
 import cmath
+import inspect
 import keyword
 import linecache
 import math
@@ -75,7 +76,7 @@ def _parameter_type(cls: type, *, type_name: str | None = None) -> type:
         if not parameters.frozen:
             raise TypeError(f"{cls.__name__} parameters must be frozen")
     else:
-        annotations = cls.__dict__.get("__annotations__", {})
+        annotations = inspect.get_annotations(cls)
         if type_name is not None and "type" not in annotations:
             cls.__annotations__ = {"type": str, **annotations}
             cls.type = field(default=type_name, metadata={"structural": True})
