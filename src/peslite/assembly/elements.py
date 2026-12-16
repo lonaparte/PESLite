@@ -3445,25 +3445,35 @@ class _CircuitPlan:
             imag = offsets[vector] + 1
             imag_peak = peak[vector]
 
+        def update_dynamic(t):
+            refresh(t)
+            net.fill_inputs(t, data, slots)
+            if topology.any_rate:
+                data[net.n_u:] = net.rates(t, topology.needs_rate)
+
         def inputs(t):
             if refresh is not None:
-                refresh(t)
-                net.fill_inputs(t, data, slots)
+                update_dynamic(t)
             if waves:
                 theta = w0 * t + phase(t)
                 data[offsets] = peak * np.cos(theta)
                 data[imag] = imag_peak * np.sin(theta[vector])
-            if topology.any_rate:
-                data[net.n_u:] = net.rates(t, topology.needs_rate)
             return data
 
-        # Check live parameters once per interval, never inside the step loop.
         revision = model.plan_revision
-        def unchanged():
-            return (model.plan_revision == revision and circuit.netlist is net
-                    and net.topology() is topology
-                    and all(law() == value for law, value in laws)
-                    and all(getattr(owner.output, name) == value for owner, name, value in held))
+
+        def unchanged(t):
+            """Known laws at the same time need no second evaluation."""
+            if (model.plan_revision != revision or circuit.netlist is not net
+                    or net.topology() is not topology
+                    or any(law() != value for law, value in laws)
+                    or any(getattr(owner.output, name) != value for owner, name, value in held)):
+                return False
+            if refresh is None:
+                return True
+            previous = data.copy()
+            update_dynamic(t)
+            return np.array_equal(data, previous)
 
         inputs.unchanged = unchanged
         return inputs

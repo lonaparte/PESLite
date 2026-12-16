@@ -1106,8 +1106,8 @@ def test_symbolic_factors_replay_the_joint_elimination():
 @pytest.mark.parametrize("shift", [2.5e-5, 1.0e-5 + 4.0e-6j])
 def test_shifted_network_retains_source_rates_and_coupled_states(shift):
     net = Netlist("nodal")
-    a, b, c = Node(), Node(), Node()
-    net.add(VoltageSource(a, None, lambda t: 10.0 + t),
+    a, b, c, supply = Node(), Node(), Node(), Node()
+    net.add(VoltageSource(supply, None, lambda t: 10.0 + t), Switch(supply, a, lambda: True),
             Capacitor(a, None, 1e-6, [0]), Resistor(a, b, 2.0),
             Inductor(branches=[(b, None), (c, None)], state=[2, 1],
                      L=[[1e-3, 0.1e-3], [0.1e-3, 2e-3]]),
@@ -1123,6 +1123,24 @@ def test_shifted_network_retains_source_rates_and_coupled_states(shift):
     x, dx = solve(r, np.concatenate((u, du)))
     np.testing.assert_allclose(x, r + shift * dx)
     np.testing.assert_allclose(dx, space.A @ x + space.B @ u + space.B1 @ du, atol=1e-10)
+
+
+@pytest.mark.parametrize("grounded", [False, True])
+@pytest.mark.parametrize("dim", [1, 2])
+def test_shifted_network_merges_short_chains_and_preserves_reference(grounded, dim):
+    net = Netlist("nodal")
+    a, b, c, d = (Node(dim) for _ in range(4))
+    reference = None if grounded else Node(dim)
+    net.add(Resistor(a, b, 0.0), Switch(b, c, lambda: True),
+            Inductor(c, d, 1e-3, list(range(dim))),
+            Capacitor(d, a, 1e-5, list(range(dim, 2 * dim))),
+            Switch(c, reference, lambda: True))
+    top = net.topology()
+    r = np.arange(1., 2 * dim + 1.)
+    shift = 2.5e-5
+    solve = top.shifted_state_solver(shift)
+    expected = np.linalg.solve(np.eye(r.size) - shift * top.state_space.A, r)
+    np.testing.assert_allclose(solve(r), expected, atol=1e-12)
 
 
 def test_network_inputs_share_voltage_and_current_waveforms_and_preserve_custom_laws():
@@ -1147,10 +1165,12 @@ def test_network_inputs_share_voltage_and_current_waveforms_and_preserve_custom_
         held.set_parameters(current=level)
         model.sync(0.0, y)
         if inputs is not None:
-            assert not inputs.unchanged()
+            assert not inputs.unchanged(0.03)
         inputs = circuit._structure_plan.step_inputs(model)
-        assert inputs.unchanged()
         for t in (0.001, 0.03):
             values = inputs(t).copy()
+            assert inputs.unchanged(t)
             model.sync(t, y)
             np.testing.assert_allclose(values, net.inputs(t), rtol=1e-14, atol=1e-14)
+    custom.phase = lambda t: 0.5 * t
+    assert not inputs.unchanged(t)

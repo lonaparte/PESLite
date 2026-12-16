@@ -529,10 +529,18 @@ def test_direct_network_reuses_only_unchanged_endpoints_and_nominal_steps(monkey
     plan_type = type(model.linear_structure().networks[0])
     bind = plan_type.step_inputs
     bindings = []
+    evaluations = []
 
     def track(plan, model):
         bindings.append(plan)
-        return bind(plan, model)
+        read = bind(plan, model)
+
+        def evaluate(t):
+            evaluations.append(t)
+            return read(t)
+
+        evaluate.unchanged = read.unchanged
+        return evaluate
 
     monkeypatch.setattr(plan_type, "step_inputs", track)
     y = initial = model.get_initial_values()
@@ -541,6 +549,7 @@ def test_direct_network_reuses_only_unchanged_endpoints_and_nominal_steps(monkey
         y = solver(model.rhs, i * dt, (i + 1) * dt, y).y
     assert solver.n_rhs == solver.linear.n_factorizations == 1
     assert len(bindings) == 1
+    assert evaluations == pytest.approx(np.arange(1, 21) * dt)
     reference = ImplicitSolver(dt, linear=linear_system(model))
     np.testing.assert_allclose(y, reference(model.rhs, 0.0, 20 * dt, initial).y)
 

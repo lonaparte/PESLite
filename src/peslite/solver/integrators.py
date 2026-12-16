@@ -831,13 +831,12 @@ class ImplicitSolver(_Advancing):
 
     def _continue_network(self, f, t, y):
         """Reuse the last direct derivative only if the equations and inputs still match."""
-        previous, time, state, rates, inputs, sources, network = self._endpoint
+        previous, time, state, rates, inputs, network = self._endpoint
         self._endpoint = None
         if (f != previous or t != time or network is not self.linear._network
                 or not np.array_equal(y, state)):
             return None, None
-        if all(read.unchanged() and np.array_equal(read(t), old)
-               for read, old in zip(inputs, sources)):
+        if all(read.unchanged(t) for read in inputs):
             return rates, inputs
         return None, None
 
@@ -881,12 +880,11 @@ class ImplicitSolver(_Advancing):
             if direct is None:
                 y, f0 = self._step(f, start, end, y, h, f0, 0)
             else:
-                sources = [read(end) for read in inputs]
-                y, f0 = direct.step(y + (h * 0.5) * f0, sources)
+                y, f0 = direct.step(y + (h * 0.5) * f0, [read(end) for read in inputs])
                 _accepted(end, y)
             start = end
         if direct is not None:
-            self._endpoint = f, t1, y.copy(), f0, inputs, [u.copy() for u in sources], lin._network
+            self._endpoint = f, t1, y.copy(), f0, inputs, lin._network
         self.n_rhs += lin.n_rhs - before
         return SolverStep(t1, y, self.n_rhs)
 

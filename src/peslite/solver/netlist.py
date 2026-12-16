@@ -1136,7 +1136,7 @@ class _Triplets:
         self.c.extend((c + j).tolist())
         self.v.extend(m[int(row), int(column)] for row, column in zip(i, j))
 
-    def incidence(self, r: int, br: _Branch, offsets: NDArray[np.intp], m: Optional[NDArray] = None,
+    def incidence(self, r: int, br: _Branch, offsets: Sequence[int], m: Optional[NDArray] = None,
                   s: float = 1.0) -> None:
         """``s (m) (x_a - x_b)`` for the variables at the branch ports in ``offsets``."""
         for v, sign in ((br.a, s), (br.b, -s)):
@@ -1172,7 +1172,7 @@ class _RatioSlots:
                 self.flat.append(self.offsets[j] + (k * ds + i if transpose else i * ds + k))
                 self.coef.append(coef)
 
-    def incidence(self, r: int, br: _Branch, offsets: NDArray[np.intp], j: int, coef: float) -> None:
+    def incidence(self, r: int, br: _Branch, offsets: Sequence[int], j: int, coef: float) -> None:
         """``coef * N_j (x_a - x_b)`` for the variables at the branch ports in ``offsets``."""
         for v, sign in ((br.a, coef), (br.b, -coef)):
             if offsets[v] >= 0:
@@ -1281,7 +1281,8 @@ def _factor(m: sp.spmatrix, what: str, *, prefer_diagonal: bool = False) -> obje
         # Keep the default pivot threshold. Accept a different ordering after a
         # componentwise backward-error check, once per factorization.
         try:
-            lu = splu(m, diag_pivot_thresh=1.0, options={"SymmetricMode": True})
+            # Avoid padding sparse branches into dense supernodes for repeated vector solves.
+            lu = splu(m, relax=0, diag_pivot_thresh=1.0, options={"SymmetricMode": True})
             b = np.sin(np.arange(1, m.shape[0] + 1, dtype=float))
             x = lu.solve(b)
             scale = abs(m) @ np.abs(x) + np.abs(b)
@@ -1846,11 +1847,14 @@ class Topology:
                     M.eye(int(kcl[v]), int(i_off[k]), br.dim, s)
         u_off = net._u_off
         dep_set = set(dep_c) | set(dep_l)
+        self._shorts = []
         spans: list[tuple[int, int, int]] = []  # (first row, end row, branch) of each element's equations
         for k in active:
             br, role, d, start = brs[k], roles[k], brs[k].dim, row
             if role in ("vsrc", "short", "res"):
                 M.incidence(row, br, e_off)
+                if role == "short":
+                    self._shorts.append((br, row - net.n_e, int(i_off[k]) - net.n_e))
                 if role == "res":
                     M.block(row, int(i_off[k]), -resistance[k])
                 if role == "vsrc":
@@ -2295,6 +2299,40 @@ class Topology:
             return np.zeros(0)
         return self.lu.solve(self._K @ (np.concatenate((x, u, du)) if self.any_rate else np.concatenate((x, u))))
 
+    def _contract_shorts(self, rows):
+        """Sum current balances and identify voltages on each ideal short circuit."""
+        net = self._store[0]
+        joined = _UnionFind(net.n_vertices)
+        equations = np.ones(rows.shape[0] - net.n_e, dtype=bool)
+        unknowns = np.ones(rows.shape[1] - net.n_e, dtype=bool)
+        for br, row, col in self._shorts:
+            joined.union(br.a, br.b)
+            equations[row:row + br.dim] = False
+            unknowns[col:col + br.dim] = False
+
+        # Roots precede their members. Ground and floating references are fixed at zero.
+        nodes = 0
+        voltage = []
+        for v in range(1, net.n_vertices):
+            root, dim = joined.find(v), net._vertex_dim[v]
+            if root == self.component[v]:
+                voltage.extend([-1] * dim)
+            elif root == v:
+                voltage.extend(range(nodes, nodes + dim))
+                nodes += dim
+            else:
+                start = net._e_off[root]
+                voltage.extend(voltage[start:start + dim])
+
+        def indices(keep):
+            return np.concatenate((voltage, np.where(keep, nodes + keep.cumsum() - 1, -1)))
+
+        entries = rows.tocoo()
+        r, c = indices(equations)[entries.row], indices(unknowns)[entries.col]
+        keep = (r >= 0) & (c >= 0)
+        shape = (nodes + equations.sum(), nodes + unknowns.sum())
+        return sp.csr_matrix((entries.data[keep], (r[keep], c[keep])), shape=shape), nodes
+
     def shifted_state_solver(self, shift: complex):
         """Factor x = r + shift * dx using the same derivative MNA as solve().
 
@@ -2307,8 +2345,10 @@ class Topology:
         system = sp.csr_matrix(self.M) - shift * (self.Ky @ pick)
         inputs = sp.csr_matrix(self._K)
         rows = sp.bmat([[system, -inputs], [pick, None]], format="csr")
-        size = self.n_z
         nodes = self._store[0].n_e
+        if self._shorts:
+            rows, nodes = self._contract_shorts(rows)
+        size = rows.shape[0] - n
         # A local equation with one branch unknown gives a direct substitution
         # in terms of node voltages and history. Leave coupled rows to sparse LU.
         while size > nodes:
@@ -2824,7 +2864,7 @@ class Netlist:
         self._ports: dict[int, list[int]] = {}
         self._vertex: dict[int, int] = {}
         self._nodes: list[Node] = []
-        self._vertex_dim, self._e_off = [0], np.full(1, -1, dtype=np.intp)
+        self._vertex_dim, self._e_off = [0], [-1]
         self._sources: list[tuple[Element, int]] = []
         self._source_slots: list[tuple[Value, int, int, str]] = []  # value, offset, dimension, name
         self._u_off: dict[int, int] = {}
@@ -2887,7 +2927,7 @@ class Netlist:
             v = self._vertex[id(node)] = len(self._vertex_dim)
             self._nodes.append(node)
             self._vertex_dim.append(node.dim)
-            self._e_off = np.append(self._e_off, self.n_e)
+            self._e_off.append(self.n_e)
             self.n_e += node.dim
         return v
 
