@@ -83,6 +83,7 @@ export/case/peslite \
 ```
 
 The output directory may also be given as a positional argument instead of `--out`.
+Use `--set -` to read one `PATH=VALUE` assignment per line from standard input.
 `--list-params` shows the paths compiled as variables and their current defaults. Only these paths
 can be changed. Setting any other path fails with:
 

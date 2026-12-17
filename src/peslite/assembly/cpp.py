@@ -9596,7 +9596,7 @@ int main(int argc, char** argv) {{
             }} else if (argument == "--list-params") {{
                 list_params = true;
             }} else if (argument == "--help" || argument == "-h") {{
-                std::cout << "usage: peslite [--config PESFILE] [--set PATH=VALUE]... "
+                std::cout << "usage: peslite [--config PESFILE] [--set PATH=VALUE|-]... "
                              "[--out DIRECTORY] [--list-params]\\n";
                 return 0;
             }} else if (!argument.empty() && argument.front() != '-' && !out_given) {{
@@ -9606,8 +9606,16 @@ int main(int argc, char** argv) {{
             }}
         }}
         if (config_given) peslite_generated::load_config(parameters, config);
-        for (const auto& assignment : assignments)
-            peslite_generated::set_parameter(parameters, assignment);
+        for (const auto& assignment : assignments) {{
+            if (assignment != "-") {{
+                peslite_generated::set_parameter(parameters, assignment);
+                continue;
+            }}
+            std::string line;
+            while (std::getline(std::cin, line))
+                peslite_generated::set_parameter(parameters, line);
+            if (!std::cin.eof()) throw std::runtime_error("cannot read --set from standard input");
+        }}
         if (list_params) {{ peslite_generated::list_parameters(parameters); return 0; }}
         return peslite_generated::run(out, std::move(parameters));
     }} catch (const std::exception& error) {{
@@ -9676,7 +9684,7 @@ def _parameter_generator(prepared, name, variables, initializations, *, constant
 class _CppExport(ExportResult):
     variables: tuple[_RuntimeParameter, ...] = ()
 
-    def build_inputs(self) -> tuple[bytes, tuple[str, ...]]:
+    def build_inputs(self) -> tuple[bytes, bytes]:
         """Ignore only defaults that the existing --set interface can replay exactly."""
         source = self.files[0].read_bytes()
         defaults = {
@@ -9685,19 +9693,16 @@ class _CppExport(ExportResult):
             and (item.default == 0 or abs(item.default) >= sys.float_info.min)
         }
         if not defaults:
-            return source, ()
+            return source, b""
         # Keep every other occurrence (including bounds, schedules and layout) in the key.
         lines = source.splitlines(keepends=True)
-        arguments = []
+        assignments = []
         for i, line in enumerate(lines):
             item = defaults.get(line.strip())
             if item is not None:
                 lines[i] = line.partition(b" = ")[0] + b";\n"
-                arguments.append(f"--set={item.path}={_number(item.default)}")
-        # Leave room for executable and output paths on systems with short command lines.
-        if sum(len(os.fsencode(arg)) + 3 for arg in arguments) > 24 * 1024:
-            return source, ()
-        return b"".join(lines), tuple(arguments)
+                assignments.append(f"{item.path}={_number(item.default)}\n")
+        return b"".join(lines), "".join(assignments).encode()
 
 
 @_exporter("cpp")
@@ -9751,7 +9756,13 @@ _COMPILE_FLAGS = ("-O3", "-DNDEBUG", "-std=c++17")
 class _CppBuild:
     executable: Path
     cache_hit: bool
-    arguments: tuple[str, ...] = ()
+    assignments: bytes = b""
+
+    def run(self, out: Path) -> subprocess.CompletedProcess:
+        command = [self.executable, out]
+        if self.assignments:
+            command.extend(["--set", "-"])
+        return subprocess.run(command, input=self.assignments or None, check=False)
 
 
 def _compiler(command: str | None = None) -> tuple[str, ...]:
@@ -9800,11 +9811,11 @@ def compile_source(
 ) -> _CppBuild:
     """Compile exported C++ through a cache keyed by source and toolchain identity."""
     if isinstance(source, _CppExport):
-        identity, arguments = source.build_inputs()
+        identity, assignments = source.build_inputs()
         source = source.files[0]
     else:
         source = Path(source)
-        identity, arguments = source.read_bytes(), ()
+        identity, assignments = source.read_bytes(), b""
     command = _compiler(compiler)
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     root = Path(cache_dir) if cache_dir is not None else base / "peslite" / "cpp"
@@ -9815,10 +9826,10 @@ def compile_source(
         b"\0platform\0", f"{platform.system()}-{platform.machine()}".encode())))
     executable = root / digest.hexdigest()
     if executable.is_file():
-        return _CppBuild(executable, True, arguments)
+        return _CppBuild(executable, True, assignments)
     with _build_lock(root / f"{executable.name}.lock"):
         if executable.is_file():
-            return _CppBuild(executable, True, arguments)
+            return _CppBuild(executable, True, assignments)
         with tempfile.TemporaryDirectory(prefix=f".{executable.name}-", dir=root) as directory:
             candidate = Path(directory) / "peslite"
             result = subprocess.run(

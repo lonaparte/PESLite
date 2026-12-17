@@ -8,7 +8,7 @@ import pytest
 
 import peslite
 from peslite import cli
-from peslite.assembly.cpp import _compiler
+from peslite.assembly.cpp import _compiler, _CppExport, _RuntimeParameter
 from peslite.assembly.syntax import from_dict
 from peslite.cli import _export_main
 from conftest import EXAMPLES
@@ -63,6 +63,25 @@ def test_export_run_replays_adjustable_defaults(case):
     assert _export_main(args).payload["simulation"]["t_stop"] == pytest.approx(1e-4)
 
 
+def test_large_parameter_sets_keep_the_same_build_identity(tmp_path):
+    source = tmp_path / "peslite.cpp"
+
+    def inputs(offset):
+        variables = tuple(_RuntimeParameter.named(f"elements.load{i}.r", i + offset)
+                          for i in range(1500))
+        source.write_text("\n".join(item.declaration(item.default) for item in variables),
+                          encoding="utf-8")
+        return _CppExport("cpp", tmp_path, (source,), variables=variables).build_inputs()
+
+    original, _ = inputs(1.0)
+    changed, assignments = inputs(2.0)
+    assert changed == original
+    assert len(assignments) > 24 * 1024
+    assert assignments.decode().splitlines() == [
+        f"elements.load{i}.r={i + 2.0}" for i in range(1500)
+    ]
+
+
 def test_common_cache_distinguishes_controller_gains_from_compiled_bounds(tmp_path):
     p = peslite.load(EXAMPLES / "gfl-example.pes", **{"units.vsc.bridge.model": "switching"})
     gain = "units.vsc.ctrl.loops.CurrentLoop.bandwidth"
@@ -72,10 +91,10 @@ def test_common_cache_distinguishes_controller_gains_from_compiled_bounds(tmp_pa
         return result.build_inputs()
 
     original, _ = inputs()
-    tuned, arguments = inputs(**{gain: 350.0})
+    tuned, assignments = inputs(**{gain: 350.0})
     assert tuned == original
-    assert f"--set={gain}=350.0" in arguments
-    assert not any("--set=sources.grid.f=" in arg for arg in arguments)
+    assert f"{gain}=350.0".encode() in assignments.splitlines()
+    assert b"sources.grid.f=" not in assignments
     changed, _ = inputs(**{"buses.pcc.c": p.buses["pcc"].c / 10})
     assert changed != original
 

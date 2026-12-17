@@ -692,9 +692,7 @@ def _export_main(argv=None) -> int | _CommandOutcome:
         run_out = _RESULTS / f"{config.stem}{suffix}"
         try:
             build = compile_source(result)
-            completed = subprocess.run(
-                [str(build.executable), str(run_out), *build.arguments], check=False
-            )
+            completed = build.run(run_out)
             if completed.returncode:
                 raise RuntimeError(
                     f"exported simulator exited with code {completed.returncode}"

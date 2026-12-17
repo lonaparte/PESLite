@@ -1450,8 +1450,9 @@ def test_generated_cpp_runtime_parameters(tmp_path):
     viewed_output = project / "viewed-output"
     viewed_run = subprocess.run([
         executable, "--config", viewed,
-        "--set", "simulation.t_end=0.205", "--out", viewed_output,
-    ], capture_output=True, text=True)
+        "--set", "simulation.t_end=0.204", "--set", "-", "--out", viewed_output,
+    ], input="simulation.t_end=0.201\n" * 1500 + "simulation.t_end=0.205\n",
+       capture_output=True, text=True)
     assert viewed_run.returncode == 0
     assert to_dict(peslite.load(viewed_output / "simulation.pes")) == to_dict(configured_params)
 
@@ -1461,6 +1462,11 @@ def test_generated_cpp_runtime_parameters(tmp_path):
     )
     assert rejected.returncode == 1
     assert "parameter 'units.vsc.ctrl.references.q_ref_pu' is not variable" in rejected.stderr
+
+    rejected = subprocess.run([executable, "--set", "-"], input="simulation.t_end=1\nunknown=2\n",
+                              capture_output=True, text=True)
+    assert rejected.returncode == 1
+    assert "parameter 'unknown' is not variable" in rejected.stderr
 
 
 def test_output_stages_share_symbolic_network_elimination(monkeypatch, tmp_path):
