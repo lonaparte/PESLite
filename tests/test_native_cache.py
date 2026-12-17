@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 
 import pytest
 
 import peslite
 from peslite import cli
-from peslite.assembly.cpp import _compiler, _CppExport, _RuntimeParameter
+from peslite.assembly import cpp
+from peslite.assembly.cpp import _compiler, _CppExport, _RuntimeParameter, compile_source
 from peslite.assembly.syntax import from_dict
 from peslite.cli import _export_main
 from conftest import EXAMPLES
@@ -53,14 +55,24 @@ def case(tmp_path, monkeypatch):
     return case
 
 
-def test_export_run_replays_adjustable_defaults(case):
+def test_export_run_replays_adjustable_defaults(case, monkeypatch):
     args = [str(case), "simulation.t_end", "--run", "--json"]
     first = _export_main(args)
-    changed = _export_main([*args, "--set", "simulation.t_end=2e-4"])
+    tuned = [*args, "--set", "simulation.t_end=2e-4"]
+    changed = _export_main(tuned)
     assert not first.payload["export"]["run"]["build_cache_hit"]
     assert changed.payload["export"]["run"]["build_cache_hit"]
     assert changed.payload["simulation"]["t_stop"] == pytest.approx(2e-4)
+    results = cli._RESULTS / case.stem
+    files = [results / name for name in ("simulation.pes", "states.csv")]
+    replayed = [file.read_bytes() for file in files]
     assert _export_main(args).payload["simulation"]["t_stop"] == pytest.approx(1e-4)
+
+    # A regular file in place of the cache directory forces an independent build.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(case))
+    fresh = _export_main(tuned)
+    assert not fresh.payload["export"]["run"]["build_cache_hit"]
+    assert [file.read_bytes() for file in files] == replayed
 
 
 def test_large_parameter_sets_keep_the_same_build_identity(tmp_path):
@@ -82,26 +94,30 @@ def test_large_parameter_sets_keep_the_same_build_identity(tmp_path):
     ]
 
 
-def test_common_cache_distinguishes_controller_gains_from_compiled_bounds(tmp_path):
+def test_common_cache_distinguishes_controller_gains_from_compiled_inputs(tmp_path):
     p = peslite.load(EXAMPLES / "gfl-example.pes", **{"units.vsc.bridge.model": "switching"})
     gain = "units.vsc.ctrl.loops.CurrentLoop.bandwidth"
 
-    def inputs(**changes):
-        result = peslite.export(p.replace(**changes), "cpp", tmp_path, variables=("common",))
+    def inputs(name="run", **changes):
+        result = peslite.export(p.replace(**changes), "cpp", tmp_path, name=name, variables=("common",))
         return result.build_inputs()
 
     original, _ = inputs()
-    tuned, assignments = inputs(**{gain: 350.0})
+    tuned, assignments = inputs("renamed", **{gain: 350.0})
     assert tuned == original
     assert f"{gain}=350.0".encode() in assignments.splitlines()
     assert b"sources.grid.f=" not in assignments
-    changed, _ = inputs(**{"buses.pcc.c": p.buses["pcc"].c / 10})
-    assert changed != original
+    for path, value in (("buses.pcc.c", p.buses["pcc"].c / 10),
+                        ("events.connect_vsc.t", 0.15), ("units.vsc.pwm.f_sw", 10000.0)):
+        changed, _ = inputs(**{path: value})
+        assert changed != original, path
 
 
 def test_export_run_reuses_the_generated_program(case, tmp_path):
+    renamed = case.with_name("renamed.pes")
+    shutil.copyfile(case, renamed)
     first = _export_main([str(case), "--run", "--out", "first", "--json"])
-    second = _export_main([str(case), "--run", "--out", "second", "--json"])
+    second = _export_main([str(renamed), "--run", "--out", "second", "--json"])
     changed = _export_main([
         str(case), "--run", "--out", "changed", "--json",
         "--set", "elements.load.r=3.0",
@@ -114,4 +130,49 @@ def test_export_run_reuses_the_generated_program(case, tmp_path):
     assert first.payload["simulation"]["status"] == "completed"
     assert first.payload["simulation"]["t_stop"] == pytest.approx(1e-4)
     assert (tmp_path / "first" / "peslite.cpp").is_file()
+    assert "output/renamed" in (tmp_path / "second" / "peslite.cpp").read_text(encoding="utf-8")
+    assert (tmp_path / "output" / "renamed" / "summary.json").is_file()
     assert (tmp_path / "output" / "case" / "summary.json").is_file()
+
+
+def test_build_cache_evicts_least_recently_used_program(case, tmp_path, monkeypatch):
+    cache = tmp_path / "builds"
+    source = tmp_path / "test.cpp"
+
+    def build(number):
+        source.write_text(f"int main() {{ return {number}; }}", encoding="utf-8")
+        return compile_source(source, cache_dir=cache)
+
+    first = build(1).executable
+    second = build(2).executable
+    unrelated = cache / "notes"
+    unrelated.write_text("keep", encoding="utf-8")
+    linked = cache / ("a" * 64)
+    linked.symlink_to(first)
+    os.utime(first, (1, 1))
+    os.utime(second, (2, 2))
+    assert build(1).cache_hit
+    monkeypatch.setattr(cpp, "_BUILD_CACHE_BYTES", first.stat().st_size + second.stat().st_size)
+    third = build(3).executable
+    assert first.is_file() and third.is_file()
+    assert not second.exists()
+    assert unrelated.is_file() and linked.is_symlink()
+
+
+@pytest.mark.parametrize("reason", ["unavailable", "oversize", "publish"])
+def test_uncached_build_runs_and_is_cleaned_up(case, tmp_path, monkeypatch, reason):
+    source = tmp_path / "test.cpp"
+    source.write_text("int main() { return 0; }", encoding="utf-8")
+    cache = tmp_path / "builds"
+    if reason == "unavailable":
+        cache.touch()
+    elif reason == "oversize":
+        monkeypatch.setattr(cpp, "_BUILD_CACHE_BYTES", 1)
+    else:
+        def denied(*args):
+            raise PermissionError
+        monkeypatch.setattr(os, "replace", denied)
+    build = compile_source(source, cache_dir=cache)
+    assert not build.cache_hit
+    assert build.run(tmp_path).returncode == 0
+    assert not build.executable.parent.exists()

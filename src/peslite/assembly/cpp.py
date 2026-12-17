@@ -20,11 +20,12 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cache, cached_property, partial
@@ -8200,7 +8201,7 @@ class _CppGenerator:
             label: getattr(targets[0][0], targets[0][1])
             for label, targets in self.model._zoh_targets.items()
         }
-        self.name = name
+        self.output_declaration = f"std::filesystem::path out = {_cpp_string('output/' + name)};"
         self.runtime = _RuntimeParameters(
             self.p, variables, internal=_event_parameters(self.p), exclude=exclude)
         if self.runtime.tracked:
@@ -9570,7 +9571,7 @@ int run(const std::filesystem::path& out, RuntimeParameters parameters = {{}}) {
 int main(int argc, char** argv) {{
     try {{
         peslite_generated::RuntimeParameters parameters;
-        std::filesystem::path out = {_cpp_string('output/' + self.name)};
+        {self.output_declaration}
         std::filesystem::path config;
         bool out_given = false;
         bool config_given = false;
@@ -9683,10 +9684,13 @@ def _parameter_generator(prepared, name, variables, initializations, *, constant
 @dataclass(frozen=True)
 class _CppExport(ExportResult):
     variables: tuple[_RuntimeParameter, ...] = ()
+    output_declaration: str = ""
 
     def build_inputs(self) -> tuple[bytes, bytes]:
-        """Ignore only defaults that the existing --set interface can replay exactly."""
+        """Ignore only defaults supplied explicitly by the runner."""
         source = self.files[0].read_bytes()
+        if self.output_declaration:
+            source = source.replace(self.output_declaration.encode(), b"", 1)
         defaults = {
             item.declaration(item.default).encode(): item for item in self.variables
             if not item.given and math.isfinite(item.default)
@@ -9746,10 +9750,11 @@ def _export_cpp(simulation: Any, out_dir: Path, name: str,
     source = out_dir / "peslite.cpp"
     source.write_text(code, encoding="utf-8")
     return _CppExport("cpp", out_dir, (source,), tuple(diagnostics + generator.diagnostics),
-                      generator.runtime.selected)
+                      generator.runtime.selected, generator.output_declaration)
 
 
 _COMPILE_FLAGS = ("-O3", "-DNDEBUG", "-std=c++17")
+_BUILD_CACHE_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -9757,12 +9762,14 @@ class _CppBuild:
     executable: Path
     cache_hit: bool
     assignments: bytes = b""
+    _resources: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
 
     def run(self, out: Path) -> subprocess.CompletedProcess:
         command = [self.executable, out]
         if self.assignments:
             command.extend(["--set", "-"])
-        return subprocess.run(command, input=self.assignments or None, check=False)
+        with self._resources:
+            return subprocess.run(command, input=self.assignments or None, check=False)
 
 
 def _compiler(command: str | None = None) -> tuple[str, ...]:
@@ -9800,7 +9807,31 @@ def _build_lock(path: Path, timeout: float = 120.0):
     try:
         yield
     finally:
-        path.unlink(missing_ok=True)
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def _trim_build_cache(current: Path) -> None:
+    """Keep recent executables, ignoring unrelated files and builds in progress."""
+    entries = []
+    for path in current.parent.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{64}", path.name):
+            continue
+        with suppress(OSError):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK):
+                entries.append((info.st_mtime_ns, path, info.st_size))
+    excess = sum(size for _, _, size in entries) - _BUILD_CACHE_BYTES
+    if excess <= 0:
+        return
+    for _, path, size in sorted(entries):
+        with suppress(OSError):
+            if path == current or path.with_suffix(".lock").exists():
+                continue
+            path.unlink()
+            excess -= size
+            if excess <= 0:
+                break
 
 
 def compile_source(
@@ -9817,31 +9848,50 @@ def compile_source(
         source = Path(source)
         identity, assignments = source.read_bytes(), b""
     command = _compiler(compiler)
-    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    root = Path(cache_dir) if cache_dir is not None else base / "peslite" / "cpp"
-    root.mkdir(parents=True, exist_ok=True)
+    if cache_dir is None:
+        base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        cache_dir = Path(base) / "peslite" / "cpp"
+    root = Path(cache_dir)
     digest = hashlib.sha256(b"".join((
         identity, b"\0compiler\0", _compiler_identity(command),
         b"\0flags\0", b"\0".join(map(os.fsencode, _COMPILE_FLAGS)),
         b"\0platform\0", f"{platform.system()}-{platform.machine()}".encode())))
     executable = root / digest.hexdigest()
-    if executable.is_file():
-        return _CppBuild(executable, True, assignments)
-    with _build_lock(root / f"{executable.name}.lock"):
-        if executable.is_file():
-            return _CppBuild(executable, True, assignments)
-        with tempfile.TemporaryDirectory(prefix=f".{executable.name}-", dir=root) as directory:
-            candidate = Path(directory) / "peslite"
-            result = subprocess.run(
-                [*command, *_COMPILE_FLAGS, str(source), "-o", str(candidate)],
-                capture_output=True,
-                text=True,
+    with ExitStack() as lock, ExitStack() as staging:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            if not executable.is_file():
+                lock.enter_context(_build_lock(executable.with_suffix(".lock")))
+            if executable.is_file():
+                with suppress(OSError):
+                    os.utime(executable, None, follow_symlinks=False)
+                return _CppBuild(executable, True, assignments)
+            directory = staging.enter_context(tempfile.TemporaryDirectory(dir=root))
+        except TimeoutError:
+            raise
+        except OSError:
+            executable = None
+            directory = staging.enter_context(tempfile.TemporaryDirectory())
+
+        candidate = Path(directory) / "peslite"
+        result = subprocess.run(
+            [*command, *_COMPILE_FLAGS, str(source), "-o", str(candidate)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(
+                f"C++ compilation failed with exit code {result.returncode}: {detail}"
             )
-            if result.returncode:
-                detail = result.stderr.strip() or result.stdout.strip()
-                raise RuntimeError(
-                    f"C++ compilation failed with exit code {result.returncode}: {detail}"
-                )
-            candidate.chmod(0o755)
-            os.replace(candidate, executable)
-    return _CppBuild(executable, False)
+        candidate.chmod(0o755)
+        if executable is not None and candidate.stat().st_size <= _BUILD_CACHE_BYTES:
+            try:
+                os.replace(candidate, executable)
+            except OSError:
+                pass
+            else:
+                with suppress(OSError):
+                    _trim_build_cache(executable)
+                return _CppBuild(executable, False)
+        return _CppBuild(candidate, False, _resources=staging.pop_all())
