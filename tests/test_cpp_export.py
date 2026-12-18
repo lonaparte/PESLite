@@ -543,7 +543,7 @@ def test_native_continuous_control_feedback_checks_convergence(tmp_path):
                                         subsystems={}, linearisations=0)
     source, native, python = _run_generated(from_dict(tree), tmp_path / "feedback", compiler)
     generated = source.read_text()
-    assert "if (!control_converged) throw" in generated
+    assert "if (!control_converged) fail(" in generated
     assert "class CsvStream" in generated and "CsvStream states" in generated
     actual, expected = _final_csv(native / "states.csv"), _final_csv(python / "states.csv")
     np.testing.assert_allclose(list(actual.values()), list(expected.values()),
@@ -1392,7 +1392,8 @@ def test_cpp_export_rejects_an_already_run_simulation(tmp_path):
         simulation.export("cpp", tmp_path / "export")
 
 
-def test_generated_cpp_runtime_parameters(tmp_path):
+@pytest.mark.parametrize("flags", [(), ("-fno-exceptions",)], ids=["default", "no-exceptions"])
+def test_generated_cpp_runtime_parameters(tmp_path, flags):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
@@ -1403,7 +1404,7 @@ def test_generated_cpp_runtime_parameters(tmp_path):
         "units.vsc.ctrl.references.p_ref_pu",
     ])
     executable = project / "peslite"
-    subprocess.run([compiler, "-O3", "-DNDEBUG", "-std=c++17",
+    subprocess.run([compiler, "-O3", "-DNDEBUG", "-std=c++17", *flags,
                     str(project / "peslite.cpp"), "-o", str(executable)], check=True)
 
     listed = subprocess.run([executable, "--list-params"], check=True,
@@ -1467,6 +1468,16 @@ def test_generated_cpp_runtime_parameters(tmp_path):
                               capture_output=True, text=True)
     assert rejected.returncode == 1
     assert "parameter 'unknown' is not variable" in rejected.stderr
+
+    for value in ("abc", "1.0x", "1e500", "1e-500", "''"):
+        rejected = subprocess.run([executable, "--set", f"simulation.t_end={value}"],
+                                  capture_output=True, text=True)
+        assert rejected.returncode == 1
+        assert rejected.stderr.startswith("peslite: invalid numeric value")
+
+    rejected = subprocess.run([executable, "--out", config], capture_output=True, text=True)
+    assert rejected.returncode == 1
+    assert "cannot create output directory" in rejected.stderr
 
 
 def test_output_stages_share_symbolic_network_elimination(monkeypatch, tmp_path):

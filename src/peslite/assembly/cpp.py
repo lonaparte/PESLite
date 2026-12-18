@@ -138,12 +138,12 @@ public:
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
         const auto result = std::to_chars(
             text, text + sizeof text, value, std::chars_format::general, precision_);
-        if (result.ec != std::errc{}) throw std::runtime_error("cannot format CSV value");
+        if (result.ec != std::errc{}) fail("cannot format CSV value");
         append(text, static_cast<std::size_t>(result.ptr - text));
 #else
         const int length = std::snprintf(text, sizeof text, "%.*g", precision_, value);
         if (length < 0 || static_cast<std::size_t>(length) >= sizeof text)
-            throw std::runtime_error("cannot format CSV value");
+            fail("cannot format CSV value");
         append(text, static_cast<std::size_t>(length));
 #endif
         return *this;
@@ -163,7 +163,7 @@ public:
     CsvStream& operator<<(T value) {
         char text[32];
         const auto result = std::to_chars(text, text + sizeof text, value);
-        if (result.ec != std::errc{}) throw std::runtime_error("cannot format CSV value");
+        if (result.ec != std::errc{}) fail("cannot format CSV value");
         append(text, static_cast<std::size_t>(result.ptr - text));
         return *this;
     }
@@ -210,7 +210,7 @@ inline DenseFactor dense_factor(std::vector<double> matrix, std::size_t n) {
         factor.pivots[column] = pivot;
         if (!(std::abs(factor.lu[pivot * n + column])
                 > std::numeric_limits<double>::epsilon()))
-            throw std::runtime_error("singular dense linear system");
+            fail("singular dense linear system");
         if (pivot != column)
             for (std::size_t entry = 0; entry < n; ++entry)
                 std::swap(factor.lu[column * n + entry], factor.lu[pivot * n + entry]);
@@ -266,7 +266,7 @@ def _specialized_zero(value):
     return False
 
 
-_INLINE_ATTRIBUTES = r'''
+_RUNTIME_SUPPORT = r'''
 #if defined(_MSC_VER)
 #define PESLITE_FORCEINLINE __forceinline
 #define PESLITE_INLINE_LAMBDA
@@ -277,9 +277,23 @@ _INLINE_ATTRIBUTES = r'''
 #define PESLITE_FORCEINLINE inline
 #define PESLITE_INLINE_LAMBDA
 #endif
+
+inline int report_error(std::string_view message) {
+    std::cerr << "peslite: " << message << '\n';
+    return 1;
+}
+
+template <class Message>
+[[noreturn]] inline void fail(Message message) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    throw std::runtime_error(message);
+#else
+    std::exit(report_error(message));
+#endif
+}
 '''
 
-_ALGEBRAIC_SOLVER = _INLINE_ATTRIBUTES + r'''
+_ALGEBRAIC_SOLVER = r'''
 template <typename Value, typename Sweep>
 PESLITE_FORCEINLINE void solve_algebraic(Sweep sweep, Value& current, Value& inverse, bool& has_inverse,
                             int iterations, double rtol, double atol, double step_limit,
@@ -307,7 +321,7 @@ PESLITE_FORCEINLINE void solve_algebraic(Sweep sweep, Value& current, Value& inv
         if (correcting) {
             if (!valid || (!iteration && !has_inverse)) return;
         } else if (iteration + 1 >= iterations) {
-            throw std::runtime_error(error);
+            fail(error);
         }
         previous = x;
         residual = r;
@@ -354,7 +368,7 @@ public:
 
     void accept(double t, Value value) {
         if (!times.empty() && t < times.back() - time_eps)
-            throw std::runtime_error("delay-history samples must be chronological");
+            fail("delay-history samples must be chronological");
         if (!times.empty() && std::abs(t - times.back()) <= time_eps) {
             times.back() = t;
             values.back() = value;
@@ -455,7 +469,7 @@ _CONDUCTION_KERNEL = r'''
                 }
                 left = nullptr;
             }
-            throw std::runtime_error("commutations cannot settle without time advancing");
+            fail("commutations cannot settle without time advancing");
         }
 
         void advance(double& t, double target) {
@@ -530,7 +544,7 @@ _CONDUCTION_KERNEL = r'''
                 if (end == target) { @@PROJECT@@ t = target; return; }
                 stalled = end - begin <= tolerance(begin) ? stalled + 1 : 0;
                 if (stalled >= @@MAX_COMMUTATIONS@@)
-                    throw std::runtime_error("conduction events cannot advance time");
+                    fail("conduction events cannot advance time");
                 t = end;
             }
             @@PROJECT@@
@@ -685,7 +699,7 @@ def _fixed_point(name: str, iterations: Any, body: Sequence[str], checks: Sequen
             f"for (int {name}_sweep = 0; {name}_sweep < {iterations}; ++{name}_sweep) {{",
             *_indent(body),
             "    if (" + " && ".join(checks or ["true"]) + f") {{ {name}_converged = true; break; }}",
-            "}", f"if (!{name}_converged) throw std::runtime_error({message});", "}"]
+            "}", f"if (!{name}_converged) fail({message});", "}"]
 
 
 def _sum(terms: Iterable[str]) -> str:
@@ -1315,7 +1329,7 @@ def _implicit_solver(method: str, name: str, arguments: str,
         if (depth >= {_MAX_SPLITS}) {{
             std::ostringstream message;
             message << std::setprecision(12) << "{method}: the Newton iteration does not converge at t = " << t << " s";
-            throw std::runtime_error(message.str());
+            fail(message.str());
         }}
         implicit_step(t, state, 0.5 * h, f0, depth + 1);
         implicit_step(t + 0.5 * h, state, 0.5 * h, f0, depth + 1);
@@ -1353,7 +1367,7 @@ class _Expression:
     _pure_functions = _total_functions | frozenset({
         "std::sqrt", "std::log", "std::pow", "std::norm", "std::tan", "std::sinh",
         "std::cosh", "std::tanh", "std::atan2", "std::copysign", "std::floor", "std::ceil",
-        "std::trunc", "std::nearbyint", "std::isfinite", "std::isnan", "std::runtime_error",
+        "std::trunc", "std::nearbyint", "std::isfinite", "std::isnan",
     })
 
     def __init__(self, code: str, kind: str, *, pure: bool | None = None) -> None:
@@ -2093,7 +2107,7 @@ class _RuntimeParameters:
 
     def validation(self):
         return "\n        ".join(
-            f"if ({condition}) throw std::runtime_error("
+            f"if ({condition}) fail("
             f"{_cpp_string('invalid parameter combination or changed structural specialization: ' + code)});"
             for code, condition in self.validation_conditions())
 
@@ -2312,7 +2326,7 @@ class _RuntimeParameters:
         for item in self.selected:
             condition = self.invalid_value(item, "value")
             validation = (
-                f" if ({condition}) throw std::runtime_error(\"invalid value for {item.path}\");"
+                f" if ({condition}) fail(\"invalid value for {item.path}\");"
                 if condition else ""
             )
             cases.append(
@@ -2654,7 +2668,7 @@ class _ModelGenerator:
             if isinstance(value, tuple):
                 return tuple(failure_like(item, failure) for item in value)
             kind = _Expression.of(value).kind
-            return _Expression(f"([]() -> {_CPP_TYPES[kind]} {{ throw std::runtime_error("
+            return _Expression(f"([]() -> {_CPP_TYPES[kind]} {{ fail("
                                f"{_cpp_string(str(failure.error))}); }}())", kind, pure=True)
         if isinstance(when_false, _TraceFailure):
             when_false = failure_like(when_true, when_false)
@@ -5076,7 +5090,7 @@ class _ModelGenerator:
             *snapshots,
             *inner,
             "}",
-            f"throw std::runtime_error({_cpp_string('netlist diode conduction did not settle')});",
+            f"fail({_cpp_string('netlist diode conduction did not settle')});",
             "}()",
         ]]
 
@@ -5432,7 +5446,7 @@ class _ModelGenerator:
                 *table("std::size_t", "modes", mode_keys),
                 "    const auto found = std::lower_bound(modes.begin(), modes.end(), mode);",
                 "    if (found == modes.end() || *found != mode)",
-                "        throw std::runtime_error(\"unregistered netlist structural mode\");",
+                "        fail(\"unregistered netlist structural mode\");",
                 "    return static_cast<std::size_t>(found - modes.begin());",
                 "}",
             ]))
@@ -5514,7 +5528,7 @@ class _ModelGenerator:
                 *(f"    case {code}: values[index] = "
                   f"{expression.format('values[a]', 'values[b]', 'values[c]')}; break;"
                   for code, expression in enumerate(_NETWORK_OPERATIONS.values()) if expression),
-                "    default: throw std::runtime_error(\"invalid netlist instruction\");",
+                "    default: fail(\"invalid netlist instruction\");",
                 "    }",
                 "}",
             ]
@@ -5530,9 +5544,9 @@ class _ModelGenerator:
             evaluation = [
                 slot,
                 *(["    for (const std::size_t slot : slots)",
-                   "        if (*errors[slot]) throw std::runtime_error(errors[slot]);"]
+                   "        if (*errors[slot]) fail(errors[slot]);"]
                   if grouped else
-                  ["    if (*errors[slot]) throw std::runtime_error(errors[slot]);"]),
+                  ["    if (*errors[slot]) fail(errors[slot]);"]),
                 *([] if inline else [inputs, f"    std::array<double, {unused}> values{{}};"]),
                 f"    const auto physical = {name}_physical("
                 + "".join(["mode", *(", " + argument for argument in argument_names)]) + ");",
@@ -5728,7 +5742,7 @@ struct PhaseShiftModulator {
     static const Edges& pulses(int mode) {
         switch (mode) {
 @@PULSE_CASES@@
-        default: throw std::runtime_error("invalid phase-shift mode");
+        default: fail("invalid phase-shift mode");
         }
     }
     static int level(const PhaseShiftPattern& pattern, double y) {
@@ -5776,7 +5790,7 @@ struct PhaseShiftModulator {
     Edges load(double t, double span, double width, double phase, double frequency, double mode) const {
         if (!(std::isfinite(width) && std::isfinite(phase) && std::isfinite(frequency)
                 && frequency > 0.0 && std::isfinite(mode) && mode == std::trunc(mode)))
-            throw std::runtime_error("invalid phase-shift registers");
+            fail("invalid phase-shift registers");
         pulses(static_cast<int>(mode));
         double angle = std::fmod(2.0 * pi * frequency * t, 2.0 * pi);
         if (angle < 0.0) angle += 2.0 * pi;
@@ -6166,7 +6180,7 @@ class _CarrierModulatorGenerator:
 '''
         result = f'''void {method}_{generator.tag}(double t, double span, double frequency,
         double phase, {q_kind}& held{extra}) {{
-    if (!(frequency > 0.0)) throw std::runtime_error("PWM frequency is not positive");
+    if (!(frequency > 0.0)) fail("PWM frequency is not positive");
     {switches}.clear();
     {index_reset}
     std::array<double, {generator.bridge.modulation_width}> modulation{{}};
@@ -8415,7 +8429,7 @@ class _CppGenerator:
     @staticmethod
     def _csv_stream(stream: str, file: str) -> list[str]:
         return [f"CsvStream {stream}(out / {_cpp_string(file)});",
-                f"if (!{stream}) throw std::runtime_error(\"cannot open {file}\");",
+                f"if (!{stream}) fail(\"cannot open {file}\");",
                 f"{stream}.precision(csv_precision);"]
 
     @staticmethod
@@ -9082,7 +9096,7 @@ class _CppGenerator:
                 "    double value = std::numeric_limits<double>::infinity();",
                 *(f"    value = std::min(value, solver_maximum_step_{k}());"
                   for k in range(len(solver_step_limits))),
-                "    if (!(value > 0.0)) throw std::runtime_error("
+                "    if (!(value > 0.0)) fail("
                 '        "a component integration step is below time resolution");',
                 "    return value;",
                 "}",
@@ -9166,11 +9180,13 @@ class _CppGenerator:
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
@@ -9183,6 +9199,7 @@ class _CppGenerator:
 #include <string>
 #include <string_view>
 #include <sstream>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -9205,10 +9222,11 @@ using State = std::array<double, state_count>;
 constexpr double pi = 3.141592653589793238462643383279502884;
 constexpr double time_eps = {_number(TIME_EPS)};
 
+{_RUNTIME_SUPPORT}
+
 {_DELAY_HISTORY if history_members else ""}
 
-{_ALGEBRAIC_SOLVER if any(len(loop.tears) == 1 for loop in self.model.algebraic_loops)
- else _INLINE_ATTRIBUTES}
+{_ALGEBRAIC_SOLVER if any(len(loop.tears) == 1 for loop in self.model.algebraic_loops) else ""}
 
 {_MOVING_WINDOW}
 
@@ -9257,12 +9275,12 @@ inline double parse_number(std::string_view text) {{
     if (text == ".inf" || text == "+.inf") return std::numeric_limits<double>::infinity();
     if (text == "-.inf") return -std::numeric_limits<double>::infinity();
     if (text == ".nan") return std::numeric_limits<double>::quiet_NaN();
-    std::string value(text);
-    std::size_t used = 0;
-    double result = 0.0;
-    try {{ result = std::stod(value, &used); }}
-    catch (const std::exception&) {{ throw std::runtime_error("invalid numeric value '" + value + "'"); }}
-    if (used != value.size()) throw std::runtime_error("invalid numeric value '" + value + "'");
+    const std::string value(text);
+    char* end = nullptr;
+    errno = 0;
+    const double result = std::strtod(value.c_str(), &end);
+    if (errno == ERANGE || value.empty() || end != value.c_str() + value.size())
+        fail("invalid numeric value '" + value + "'");
     return result;
 }}
 
@@ -9277,10 +9295,10 @@ inline bool try_set_parameter(RuntimeParameters& parameters, std::string_view pa
 inline void set_parameter(RuntimeParameters& parameters, std::string_view assignment) {{
     const auto equal = assignment.find('=');
     if (equal == std::string_view::npos || equal == 0 || equal + 1 == assignment.size())
-        throw std::runtime_error("--set expects PATH=VALUE");
+        fail("--set expects PATH=VALUE");
     const auto path = assignment.substr(0, equal);
     if (!try_set_parameter(parameters, path, assignment.substr(equal + 1)))
-        throw std::runtime_error("parameter '" + std::string(trim(path)) + "' is not variable");
+        fail("parameter '" + std::string(trim(path)) + "' is not variable");
 }}
 
 inline std::string yaml_key(std::string_view value) {{
@@ -9293,7 +9311,7 @@ inline std::string yaml_key(std::string_view value) {{
 
 inline void load_config(RuntimeParameters& parameters, const std::filesystem::path& file) {{
     std::ifstream input(file);
-    if (!input) throw std::runtime_error("cannot open config '" + file.string() + "'");
+    if (!input) fail("cannot open config '" + file.string() + "'");
     std::vector<std::pair<std::size_t, std::string>> levels;
     std::size_t ignored = 0;
     bool in_view = false;
@@ -9442,14 +9460,16 @@ public:
 
     int run(const std::filesystem::path& out) {{
         const auto wall_start = std::chrono::steady_clock::now();
-        std::filesystem::create_directories(out);
+        std::error_code ec;
+        std::filesystem::create_directories(out, ec);
+        if (ec) fail("cannot create output directory '" + out.string() + "': " + ec.message());
         const int csv_precision = static_cast<int>({output_precision});
         if (csv_precision < 1 || csv_precision > 17)
-            throw std::runtime_error("simulation.output.precision must be between 1 and 17");
+            fail("simulation.output.precision must be between 1 and 17");
         CsvStream states;
         if constexpr ({'true' if output.states else 'false'}) {{
             states.open(out / "states.csv");
-            if (!states) throw std::runtime_error("cannot open states.csv");
+            if (!states) fail("cannot open states.csv");
             states << "t";
             for (const auto name : state_names) states << ',' << name;
             states << '\\n';
@@ -9569,7 +9589,10 @@ int run(const std::filesystem::path& out, RuntimeParameters parameters = {{}}) {
 }}  // namespace peslite_generated
 
 int main(int argc, char** argv) {{
+    using peslite_generated::fail;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {{
+#endif
         peslite_generated::RuntimeParameters parameters;
         {self.output_declaration}
         std::filesystem::path config;
@@ -9580,17 +9603,17 @@ int main(int argc, char** argv) {{
         for (int index = 1; index < argc; ++index) {{
             const std::string_view argument(argv[index]);
             if (argument == "--set") {{
-                if (++index >= argc) throw std::runtime_error("--set expects PATH=VALUE");
+                if (++index >= argc) fail("--set expects PATH=VALUE");
                 assignments.emplace_back(argv[index]);
             }} else if (argument.substr(0, 6) == "--set=") {{
                 assignments.emplace_back(argument.substr(6));
             }} else if (argument == "--config") {{
-                if (++index >= argc) throw std::runtime_error("--config expects PESFILE");
+                if (++index >= argc) fail("--config expects PESFILE");
                 config = argv[index]; config_given = true;
             }} else if (argument.substr(0, 9) == "--config=") {{
                 config = std::string(argument.substr(9)); config_given = true;
             }} else if (argument == "--out") {{
-                if (++index >= argc) throw std::runtime_error("--out expects DIRECTORY");
+                if (++index >= argc) fail("--out expects DIRECTORY");
                 out = argv[index]; out_given = true;
             }} else if (argument.substr(0, 6) == "--out=") {{
                 out = std::string(argument.substr(6)); out_given = true;
@@ -9603,7 +9626,7 @@ int main(int argc, char** argv) {{
             }} else if (!argument.empty() && argument.front() != '-' && !out_given) {{
                 out = std::string(argument); out_given = true;
             }} else {{
-                throw std::runtime_error("unknown argument '" + std::string(argument) + "'");
+                fail("unknown argument '" + std::string(argument) + "'");
             }}
         }}
         if (config_given) peslite_generated::load_config(parameters, config);
@@ -9615,14 +9638,15 @@ int main(int argc, char** argv) {{
             std::string line;
             while (std::getline(std::cin, line))
                 peslite_generated::set_parameter(parameters, line);
-            if (!std::cin.eof()) throw std::runtime_error("cannot read --set from standard input");
+            if (!std::cin.eof()) fail("cannot read --set from standard input");
         }}
         if (list_params) {{ peslite_generated::list_parameters(parameters); return 0; }}
         return peslite_generated::run(out, std::move(parameters));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     }} catch (const std::exception& error) {{
-        std::cerr << "peslite: " << error.what() << '\\n';
-        return 1;
+        return peslite_generated::report_error(error.what());
     }}
+#endif
 }}
 '''
         return source

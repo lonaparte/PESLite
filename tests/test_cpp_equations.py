@@ -47,7 +47,8 @@ def _run_model(model, readings, tmp_path, *, times=(0.0,), initial_state=None,
     source.write_text(
         '#include <algorithm>\n#include <array>\n#include <cmath>\n#include <complex>\n#include <cfenv>\n#include <cstdlib>\n'
         '#include <iomanip>\n#include <iostream>\n#include <limits>\n#include <stdexcept>\n'
-        'using Complex = std::complex<double>;\n' + _ALGEBRAIC_SOLVER
+        '#include <string_view>\n'
+        'using Complex = std::complex<double>;\n' + cpp._RUNTIME_SUPPORT + _ALGEBRAIC_SOLVER
         + '\nstruct Probe {\n' + '\n'.join(generator.members())
         + f'\nstd::array<double, {model.n_states}> y{{{{{initial}}}}};\n'
         + 'void run(double t) {\n' + '\n'.join(body)
