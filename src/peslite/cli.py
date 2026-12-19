@@ -644,23 +644,28 @@ def _inspect_main(argv=None) -> int | _CommandOutcome:
 
 
 def _export_main(argv=None) -> int | _CommandOutcome:
-    """Export a standalone C++ simulator or an Imperix ELF executable."""
+    """Export a standalone C++ simulator, WebAssembly module or Imperix ELF executable."""
     ap = _command_parser(prog="peslite export", description=_export_main.__doc__)
     _add_configuration_arguments(ap)
     ap.add_argument("parameters", nargs="*", metavar="PARAM",
                     help="variable parameter path, common or all")
     ap.add_argument("--out", default=None, help="export directory")
     ap.add_argument("--run", action="store_true",
-                    help="compile and run the exported C++ simulator")
-    ap.add_argument("--imperix", action="store_true", help="export an Imperix ELF")
+                    help="run the exported C++ or WebAssembly simulator")
+    target = ap.add_mutually_exclusive_group()
+    target.add_argument("--wasm", dest="target", action="store_const", const="wasm",
+                        help="compile the simulator to WebAssembly using the WASI SDK")
+    target.add_argument("--imperix", dest="target", action="store_const", const="imperix",
+                        help="export an Imperix ELF")
     ap.add_argument("--imperix-config", metavar="FILE", help="ADC/PWM bindings; default: PESFILE.imperix.json")
     ap.add_argument("--imperix-sdk", metavar="DIRECTORY", help="installed official Imperix SDK")
     ap.add_argument("--imperix-source-only", action="store_true", help="generate sources without building an ELF")
     ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
     args = _parse_command_args(ap, argv)
-    if args.imperix and args.run:
-        ap.error("--run is available only for C++ export")
-    if not args.imperix and (args.imperix_config or args.imperix_sdk or args.imperix_source_only):
+    export_format = args.target or "cpp"
+    if export_format == "imperix" and args.run:
+        ap.error("--run is available for C++ and WebAssembly export")
+    if export_format != "imperix" and (args.imperix_config or args.imperix_sdk or args.imperix_source_only):
         ap.error("Imperix options require --imperix")
     try:
         config, p, model, interface_text = _load_command_params(args)
@@ -669,9 +674,8 @@ def _export_main(argv=None) -> int | _CommandOutcome:
     simulation = _assemble_command(p, config, args.json, interface_text)
     suffix = "-" + model.replace("_", "-") if model is not None else ""
     out = Path(args.out) if args.out else Path("export") / f"{config.stem}{suffix}"
-    export_format = "imperix" if args.imperix else "cpp"
     options = {}
-    if args.imperix:
+    if export_format == "imperix":
         options = dict(target_config=args.imperix_config or config.with_suffix(".imperix.json"),
                        sdk=args.imperix_sdk, build=not args.imperix_source_only)
     try:
@@ -687,11 +691,9 @@ def _export_main(argv=None) -> int | _CommandOutcome:
     run = None
     run_code, run_error = 0, None
     if args.run:
-        from .assembly.cpp import compile_source
-
         run_out = _RESULTS / f"{config.stem}{suffix}"
         try:
-            build = compile_source(result)
+            build = result.build()
             completed = build.run(run_out)
             if completed.returncode:
                 raise RuntimeError(

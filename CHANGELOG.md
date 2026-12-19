@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `peslite export --wasm` builds a standalone WebAssembly simulator with the WASI SDK.
+  Add `--run` to execute it with Node.js.
 - Standalone C++ simulations support table-driven controller references, series voltage injection
   and shunt current injection.
 - `peslite export --run` reuses compiled programs across case names and adjustable parameter

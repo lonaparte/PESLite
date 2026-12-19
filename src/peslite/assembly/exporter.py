@@ -68,8 +68,9 @@ def export(what: Params | "Simulation", format: str, out_dir: str | Path | None 
     from ..solver.simulation import Simulation, validate_model
 
     key = str(format).lower()
-    if key in ("cpp", "imperix") and key not in EXPORTERS:
-        import_module(f".{key}", __package__)
+    backend = {"cpp": ".cpp", "wasm": ".cpp", "imperix": ".imperix"}.get(key)
+    if backend and key not in EXPORTERS:
+        import_module(backend, __package__)
     if key not in EXPORTERS:
         known = ", ".join(sorted(EXPORTERS)) or "none"
         raise ValueError(f"unknown export format {format!r}; known: {known}")

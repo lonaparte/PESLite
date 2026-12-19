@@ -11,7 +11,7 @@ peslite export case.pes --run
 ```
 
 The command retains `export/case/peslite.cpp` and writes simulation results to `output/case/`.
-PESLite can reuse a cached build when you rename a case or change adjustable parameter values.
+Native C++ runs can reuse a cached build when you rename a case or change adjustable parameter values.
 Changes to compiled equations, schedules, solver bounds, the compiler, compiler options or platform
 require a new build. If the cache is unavailable, PESLite compiles and runs the program in a
 temporary directory.
@@ -68,8 +68,24 @@ Any conforming C++17 compiler is sufficient. No third-party C++ library is used:
 c++ -O3 -DNDEBUG -std=c++17 export/case/peslite.cpp -o export/case/peslite
 ```
 
-The compiler may create its normal build cache or object files when invoked through a build system,
-but `peslite export` itself emits only `peslite.cpp`.
+## WebAssembly
+
+Install the [WASI SDK](https://github.com/WebAssembly/wasi-sdk/releases) and set
+`WASI_SDK_PATH` to the extracted SDK directory, or put `wasm32-wasi-clang++` on your `PATH`.
+Running the module with `--run` also requires Node.js with WASI Preview 1 support.
+
+```bash
+peslite export case.pes common --wasm
+peslite export case.pes common --wasm --run
+```
+
+The first command writes `peslite.cpp` and `peslite.wasm` under `export/case/`. The second
+also runs the module and writes results to `output/case/`. In Python, use
+`peslite.export(params, "wasm", "export/case", variables=["common"])`.
+
+The module embeds the exported defaults. Repeating the same export reuses the compiled module.
+Changing an embedded default requires a new build. A WASI host can pass the same command-line
+arguments as the native executable and must grant access to the output directory.
 
 ## Run
 

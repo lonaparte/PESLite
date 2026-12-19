@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 
+import numpy as np
 import pytest
 
 import peslite
@@ -78,6 +79,39 @@ def test_export_run_replays_adjustable_defaults(case, monkeypatch):
     fresh = _export_main(tuned)
     assert not fresh.payload["export"]["run"]["build_cache_hit"]
     assert [file.read_bytes() for file in files] == replayed
+
+
+def test_wasm_export_and_cached_run_preserve_standalone_defaults(tmp_path, monkeypatch):
+    if not os.environ.get("WASI_SDK_PATH") and not shutil.which("wasm32-wasi-clang++"):
+        pytest.skip("set WASI_SDK_PATH to test WebAssembly export")
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required to run the WASI module")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(cli, "_RESULTS", tmp_path / "output")
+    case = tmp_path / "case.pes"
+    params = _case().replace(**{"simulation.output.precision": 17})
+    peslite.dump(params, case)
+    out = tmp_path / "module with spaces"
+    exported = peslite.export(params, "wasm", out, name=case.stem, variables=("simulation.t_end",))
+    module = out / "peslite.wasm"
+    assert exported.format == "wasm" and module in exported.files
+    assert module.read_bytes()[:4] == b"\0asm"
+    args = [str(case), "simulation.t_end", "--wasm", "--out", str(out), "--run", "--json"]
+    first = _export_main(args)
+    assert first.payload["export"]["format"] == "wasm"
+    assert first.payload["export"]["run"]["build_cache_hit"]
+    assert first.payload["simulation"]["t_stop"] == pytest.approx(1e-4)
+    python_out = tmp_path / "python"
+    peslite.Simulation(params).run(out_dir=python_out)
+
+    def states(directory):
+        return np.loadtxt(directory / "states.csv", delimiter=",", skiprows=1)
+
+    np.testing.assert_allclose(states(cli._RESULTS / case.stem), states(python_out),
+                               rtol=1e-12, atol=1e-14)
+    changed = _export_main([*args, "--set", "simulation.t_end=2e-4"])
+    assert not changed.payload["export"]["run"]["build_cache_hit"]
+    assert changed.payload["simulation"]["t_stop"] == pytest.approx(2e-4)
 
 
 def test_large_parameter_sets_keep_the_same_build_identity(tmp_path):

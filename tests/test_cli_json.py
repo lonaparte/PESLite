@@ -271,3 +271,15 @@ def test_export_uses_the_same_structured_command_interface(capsys, tmp_path):
     assert payload["export"]["format"] == "cpp"
     assert payload["output"]["directory"] == str(out.resolve())
     assert (out / "peslite.cpp").is_file()
+
+
+def test_wasm_target_is_explicit_and_needs_no_native_compiler_fallback(capsys, tmp_path, monkeypatch):
+    monkeypatch.delenv("WASI_SDK_PATH", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    args = ("export", "buck-open-loop-example", "--wasm", "--out", str(tmp_path / "out"))
+    code, payload = _command(capsys, *args, "--imperix")
+    assert code == 2 and "--imperix" in payload["error"]["message"]
+    code, payload = _command(capsys, *args)
+    assert code == 4 and payload["error"]["code"] == "export_error"
+    assert "WASI_SDK_PATH" in payload["error"]["message"]
+    assert not (tmp_path / "out").exists()

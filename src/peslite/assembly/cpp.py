@@ -9802,6 +9802,10 @@ def _parameter_generator(prepared, name, variables, initializations, *, constant
 class _CppExport(ExportResult):
     variables: tuple[_RuntimeParameter, ...] = ()
     output_declaration: str = ""
+    compiled: _CppBuild | None = None
+
+    def build(self) -> _CppBuild:
+        return self.compiled or compile_source(self)
 
     def build_inputs(self) -> tuple[bytes, bytes]:
         """Ignore only defaults supplied explicitly by the runner."""
@@ -9880,10 +9884,11 @@ class _CppBuild:
     executable: Path
     cache_hit: bool
     assignments: bytes = b""
+    runner: tuple[str, ...] = ()
     _resources: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
 
     def run(self, out: Path) -> subprocess.CompletedProcess:
-        command = [self.executable, out]
+        command = [*self.runner, self.executable, out]
         if self.assignments:
             command.extend(["--set", "-"])
         with self._resources:
@@ -9942,11 +9947,11 @@ def _trim_build_cache(current: Path) -> None:
     """Keep recent executables, ignoring unrelated files and builds in progress."""
     entries = []
     for path in current.parent.iterdir():
-        if path.suffix != current.suffix or not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+        if not re.fullmatch(r"[0-9a-f]{64}(?:\.exe|\.wasm)?", path.name):
             continue
         with suppress(OSError):
             info = path.lstat()
-            if stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK):
+            if stat.S_ISREG(info.st_mode) and (path.suffix == ".wasm" or os.access(path, os.X_OK)):
                 entries.append((info.st_mtime_ns, path, info.st_size))
     excess = sum(size for _, _, size in entries) - _BUILD_CACHE_BYTES
     if excess <= 0:
@@ -9966,6 +9971,8 @@ def compile_source(
     *,
     cache_dir: str | Path | None = None,
     compiler: str | Sequence[str] | None = None,
+    extra_flags: Sequence[str] = (),
+    suffix: str | None = None,
 ) -> _CppBuild:
     """Compile exported C++ through a cache keyed by source and toolchain identity."""
     if isinstance(source, _CppExport):
@@ -9975,15 +9982,18 @@ def compile_source(
         source = Path(source)
         identity, assignments = source.read_bytes(), b""
     command = _compiler(compiler)
+    flags = (*_COMPILE_FLAGS, *extra_flags)
+    if suffix is None:
+        suffix = _EXECUTABLE_SUFFIX
     if cache_dir is None:
         base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
         cache_dir = Path(base) / "peslite" / "cpp"
     root = Path(cache_dir)
     digest = hashlib.sha256(b"".join((
         identity, b"\0compiler\0", _compiler_identity(command),
-        b"\0flags\0", b"\0".join(map(os.fsencode, _COMPILE_FLAGS)),
+        b"\0flags\0", b"\0".join(map(os.fsencode, flags)),
         b"\0platform\0", f"{platform.system()}-{platform.machine()}".encode())))
-    executable = root / (digest.hexdigest() + _EXECUTABLE_SUFFIX)
+    executable = root / (digest.hexdigest() + suffix)
     with ExitStack() as lock, ExitStack() as staging:
         try:
             root.mkdir(parents=True, exist_ok=True)
@@ -10000,9 +10010,9 @@ def compile_source(
             executable = None
             directory = staging.enter_context(tempfile.TemporaryDirectory())
 
-        candidate = Path(directory) / ("peslite" + _EXECUTABLE_SUFFIX)
+        candidate = Path(directory) / ("peslite" + suffix)
         result = subprocess.run(
-            [*command, *_COMPILE_FLAGS, str(source), "-o", str(candidate)],
+            [*command, *flags, str(source), "-o", str(candidate)],
             capture_output=True,
             text=True,
         )
@@ -10022,3 +10032,33 @@ def compile_source(
                     _trim_build_cache(executable)
                 return _CppBuild(executable, False)
         return _CppBuild(candidate, False, _resources=staging.pop_all())
+
+
+_WASI_RUNNER = """const fs = require('node:fs');
+const { WASI } = require('node:wasi');
+const [file, out, ...args] = process.argv.slice(1);
+fs.mkdirSync(out, { recursive: true });
+const wasi = new WASI({ version: 'preview1', args: [file, '.', ...args], preopens: { '.': out } });
+const wasm = new WebAssembly.Module(fs.readFileSync(file));
+process.exitCode = wasi.start(new WebAssembly.Instance(wasm, wasi.getImportObject()));
+"""
+
+
+@_exporter("wasm")
+def _export_wasm(simulation: Any, out_dir: Path, name: str,
+                 variables: tuple[str, ...], reusable: bool) -> _CppExport:
+    sdk = os.environ.get("WASI_SDK_PATH")
+    compiler = str(Path(sdk) / "bin" / "clang++") if sdk else shutil.which("wasm32-wasi-clang++")
+    if not compiler:
+        raise FileNotFoundError("WebAssembly export requires the WASI SDK. Set WASI_SDK_PATH "
+                                "or put wasm32-wasi-clang++ on PATH.")
+    project = _export_cpp(simulation, out_dir, name, variables, reusable)
+    # A standalone module must retain its own defaults even without the PESLite runner.
+    build = compile_source(project.files[0], compiler=[compiler], suffix=".wasm", extra_flags=(
+        "--target=wasm32-wasi", "-fno-exceptions", "-Wl,--threads=1,--strip-all,-z,stack-size=8388608",
+    ))
+    module = out_dir / "peslite.wasm"
+    with build._resources:
+        shutil.copyfile(build.executable, module)
+    compiled = _CppBuild(module, build.cache_hit, runner=("node", "--no-warnings", "-e", _WASI_RUNNER))
+    return replace(project, format="wasm", files=(*project.files, module), compiled=compiled)
