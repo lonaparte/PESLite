@@ -17,7 +17,7 @@ import yaml
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.syntax import from_dict, to_dict
+from peslite.assembly.syntax import from_dict, read_tree, to_dict
 from peslite.components import Bag, Port
 from peslite.assembly.elements import Element
 from peslite.solver import BlackBoxSubsystem
@@ -197,6 +197,90 @@ def _run_generated(params, project: Path, compiler: str, *, variables=()):
     subprocess.run([str(executable), str(cpp_out)], check=True)
     peslite.Simulation(params).run(out_dir=python_out)
     return source, cpp_out, python_out
+
+
+@pytest.mark.parametrize("case", ["port-injection", "series-port-injection", "reference-signal",
+                                  "gfl"])
+def test_native_time_signals_match_python(tmp_path, case):
+    compiler = _compiler()
+    if not compiler:
+        pytest.skip("a C++17 compiler is required")
+    tree = read_tree(EXAMPLES / f"{case}-example.pes")
+    tree["simulation"]["t_end"] = 0.004
+    tree["simulation"]["output"].update(precision=17, signals=True)
+    if case == "gfl":
+        tree["events"] = {}
+        tree["units"]["vsc"]["bridge"] = {"model": "averaging"}
+        tree["simulation"]["solver"] = {"type": "fixed", "method": "rk4", "dt": 1e-5}
+        tree["elements"] = {"stimulus": {
+            "type": "port_injection", "kind": "current", "bus": "pcc", "axis": "q",
+            "amplitude": 5.0, "frequency": 75.0, "frame_frequency": 50.0,
+            "tones": [120.0], "tone_amplitudes": [2.0], "tone_phases": [0.3],
+        }}
+        tree["signals"] = {"profile": {"time": [0.0, 0.001, 0.003],
+                                       "value": [1.0, 1.01, 0.99], "interpolation": "pchip"}}
+        tree["units"]["vsc"]["ctrl"]["references"] = {"vdc_ref_pu": "signals.profile"}
+    if case == "reference-signal":
+        tree["events"] = {"override": {"type": "set", "t": 0.003,
+                                       "set": {"units.converter.ctrl.references.duty": 0.3}}}
+    _, native, python = _run_generated(from_dict(tree), tmp_path / case, compiler,
+                                       variables=("common",))
+    for path in python.glob("*.csv"):
+        expected = np.genfromtxt(path, delimiter=",", names=True)
+        actual = np.genfromtxt(native / path.name, delimiter=",", names=True)
+        assert actual.dtype.names == expected.dtype.names
+        for column in expected.dtype.names:
+            np.testing.assert_allclose(actual[column], expected[column], rtol=2e-8, atol=2e-8,
+                                       err_msg=f"{path.name}: {column}")
+
+
+@pytest.mark.parametrize(("outside", "error"), [
+    ("error", "outside the table interval"), ("linear", "controller references.duty"),
+])
+def test_native_reference_limits_follow_runtime_duration(tmp_path, outside, error):
+    compiler = _compiler()
+    if not compiler:
+        pytest.skip("a C++17 compiler is required")
+    tree = read_tree(EXAMPLES / "reference-signal-example.pes")
+    tree["signals"]["duty_profile"] = {"time": [0.0, 0.001], "value": [0.3, 0.8],
+                                       "extrapolation": outside}
+    tree["simulation"]["t_end"] = 0.0005
+    _, native, _ = _run_generated(from_dict(tree), tmp_path / "table", compiler,
+                                   variables=("simulation.t_end",))
+    command = [native.parent / "peslite", native, "--set"]
+    subprocess.run([*command, "simulation.t_end=0.001"], check=True)
+    failed = subprocess.run([*command, "simulation.t_end=0.002"], capture_output=True, text=True)
+    assert failed.returncode != 0 and error in failed.stderr
+
+
+def test_native_reference_table_boundaries(tmp_path):
+    from peslite.assembly.cpp import _REFERENCE_TABLE, _RUNTIME_SUPPORT, _reference_table
+    from peslite.solver import TableSignal
+    from peslite.solver.timing import TIME_EPS
+
+    compiler = _compiler()
+    if not compiler:
+        pytest.skip("a C++17 compiler is required")
+    tables = [TableSignal([0.25, 0.5, 1.0], [1.0, -0.5, 2.0], repeat=repeat,
+                          interpolation=mode, extrapolation=outside)
+              for mode in ("linear", "zero_order_hold", "cubic", "pchip")
+              for outside in ("hold", "zero", "linear") for repeat in (True, False)]
+    tables.append(TableSignal([0.5], [2.0]))
+    times = (0.0, 0.25, 0.3, 0.5 - TIME_EPS / 2, 0.5, 0.65, 1.0, 1.25, 2.5)
+    source = tmp_path / "tables.cpp"
+    executable = tmp_path / "tables"
+    lines = ["#include <algorithm>", "#include <cmath>", "#include <iostream>",
+             "#include <stdexcept>", "#include <string_view>", f"constexpr double time_eps = {TIME_EPS};",
+             _RUNTIME_SUPPORT, _REFERENCE_TABLE, "int main() {", "std::cout.precision(17);",
+             f"const double times[] = {{{', '.join(map(str, times))}}};"]
+    for i, table in enumerate(tables):
+        lines += [_reference_table(f"r{i}", table),
+                  f"for (auto t : times) std::cout << r{i}(t) << std::endl;"]
+    source.write_text("\n".join([*lines, "}"]), encoding="utf-8")
+    subprocess.run([compiler, "-std=c++17", str(source), "-o", str(executable)], check=True)
+    values = subprocess.check_output([executable], text=True)
+    np.testing.assert_allclose(np.fromstring(values, sep=" "),
+                               [table(t) for table in tables for t in times], atol=1e-14, rtol=1e-14)
 
 
 def _quick(mode: str):

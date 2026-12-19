@@ -37,10 +37,15 @@ def _case():
 def test_compiler_preserves_driver_name(tmp_path, monkeypatch):
     target = tmp_path / "clang"
     target.touch()
-    driver = tmp_path / "clang++"
+    driver = tmp_path / "compiler directory" / "clang++"
+    driver.parent.mkdir()
     driver.symlink_to(target)
     monkeypatch.setattr(shutil, "which", lambda command: str(driver))
     assert _compiler("clang++") == (str(driver),)
+    monkeypatch.setattr(shutil, "which", lambda command: command)
+    assert _compiler(str(driver)) == (str(driver),)
+    assert _compiler(f'"{driver}" -Wall') == (str(driver), "-Wall")
+    assert _compiler([str(driver), "-Iinclude dir"]) == (str(driver), "-Iinclude dir")
 
 
 @pytest.fixture
@@ -135,7 +140,9 @@ def test_export_run_reuses_the_generated_program(case, tmp_path):
     assert (tmp_path / "output" / "case" / "summary.json").is_file()
 
 
-def test_build_cache_evicts_least_recently_used_program(case, tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", sorted({".exe", cpp._EXECUTABLE_SUFFIX}))
+def test_build_cache_evicts_least_recently_used_program(case, tmp_path, monkeypatch, suffix):
+    monkeypatch.setattr(cpp, "_EXECUTABLE_SUFFIX", suffix)
     cache = tmp_path / "builds"
     source = tmp_path / "test.cpp"
 
@@ -144,10 +151,11 @@ def test_build_cache_evicts_least_recently_used_program(case, tmp_path, monkeypa
         return compile_source(source, cache_dir=cache)
 
     first = build(1).executable
+    assert first.suffix == suffix
     second = build(2).executable
     unrelated = cache / "notes"
     unrelated.write_text("keep", encoding="utf-8")
-    linked = cache / ("a" * 64)
+    linked = cache / ("a" * 64 + suffix)
     linked.symlink_to(first)
     os.utime(first, (1, 1))
     os.utime(second, (2, 2))

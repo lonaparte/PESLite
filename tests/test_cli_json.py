@@ -1,6 +1,7 @@
 """Structured simulation commands and lifecycle status."""
 
 import json
+import warnings
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,20 @@ def _command(capsys, *args):
     captured = capsys.readouterr()
     assert captured.err == ""
     return code, json.loads(captured.out)
+
+
+def test_json_warnings_preserve_first_occurrence_per_command(capsys):
+    from peslite import cli
+
+    def invoke():
+        for text in ("second", "first", "second"):
+            warnings.warn(text)
+        return 0
+
+    for _ in range(2):
+        assert cli._json_command("export", invoke) == 0
+        diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
+        assert [item["message"] for item in diagnostics] == ["second", "first"]
 
 
 def test_ls_reports_only_simulation_results_in_the_current_output(tmp_path, monkeypatch,

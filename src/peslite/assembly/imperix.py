@@ -406,6 +406,8 @@ def _bindings(simulation, config, model, *, events=None):
             raise TypeError(f"{name}: Imperix requires a supported sampled control graph")
         # Reject unsupported control equations before hardware-specific bindings obscure them.
         _validate_native_control_graph(unit.ctrl, "Imperix export")
+        if getattr(unit.ctrl, "graph", None) and unit.ctrl.graph.reference_bindings:
+            raise TypeError(f"{name}: Imperix export does not support reference tables")
         if unit.cfg.pwm.pattern_sync == "pulse":
             raise TypeError(f"{name}: the Imperix hardware PWM adapter does not implement "
                             "complete-pulse updates")

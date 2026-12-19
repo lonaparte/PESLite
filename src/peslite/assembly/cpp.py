@@ -47,7 +47,7 @@ from ..components.pwm import PHASE_SHIFT_MODES
 from ..control.blocks import OutputLimit
 from ..control.controller import GraphController, VSCController
 from ..solver.energy import Port, re_product
-from ..solver.signals import DelayedSignal
+from ..solver.signals import DelayedSignal, TableSignal
 from ..solver.integrators import (DormandPrince45, FixedStepSolver, ImplicitSolver, TABLEAUS,
                                   _JACOBIAN_STEP, _MAX_SPLITS, _NEWTON_ITERATIONS,
                                   _NEWTON_SCALE, _STABILITY_HALF_DISK, _TABLEAUX, _THETA_MAX)
@@ -58,12 +58,13 @@ from ..solver.netlist import (Element as NetlistElement, Mode, Netlist, Topology
                               _symbolic_source)
 from ..solver.timing import TIME_EPS
 from ..solver.commutation import Commutation
+from .control import _ReferenceValues
 from .elements import (_BoundValue, _NETWORK_DECLARATION, _mode_decomposition,
                        compile_network, unit_type)
 from ..control.protection import ProtectionStats
 from .syntax import (ConfigError, PARAMETER_DOMAINS, UnitParams,
                      _PARAMETER_RECORDER, _event_assignments,
-                     _native_text, _written_out, connection_defaults, dumps,
+                     _native_text, _unit_items, _written_out, connection_defaults, dumps,
                      parameter_leaves)
 from .exporter import ExportResult, _exporter, _signal_names
 from .system import Plant, _source_scenario
@@ -181,6 +182,60 @@ private:
     std::string buffer_;
     int precision_ = 6;
 };'''
+
+_REFERENCE_TABLE = r'''enum class Outside { hold, zero, linear, error };
+
+template <std::size_t N, std::size_t K> struct ReferenceTable {
+    double time[N], polynomial[N][K];
+    bool repeat;
+    Outside outside;
+    double left_slope, right_slope;
+
+    std::size_t locate(double& t) const {
+        std::size_t pos = std::upper_bound(time, time + N, t) - time;
+        if (pos < N && time[pos] - t < time_eps) t = time[pos++];
+        else if (pos && t - time[pos - 1] < time_eps) t = time[pos - 1];
+        return pos;
+    }
+
+    double operator()(double t) const {
+        if (!std::isfinite(t)) fail("non-finite reference time");
+        auto pos = locate(t);
+        if (repeat && t >= time[N - 1]) {
+            t = time[0] + std::fmod(t - time[0], time[N - 1] - time[0]);
+            pos = locate(t);
+        }
+        if (!pos || t > time[N - 1]) {
+            const auto edge = pos ? N - 1 : 0;
+            const double value = polynomial[edge][K - 1];
+            switch (outside) {
+            case Outside::zero: return 0.0;
+            case Outside::hold: return value;
+            case Outside::linear: return value + (pos ? right_slope : left_slope) * (t - time[edge]);
+            case Outside::error: fail("reference time outside the table interval");
+            }
+        }
+        const auto i = pos - 1;
+        double value = 0.0;
+        for (double coefficient : polynomial[i]) value = value * (t - time[i]) + coefficient;
+        return value;
+    }
+};'''
+
+
+def _reference_table(symbol: str, table: TableSignal) -> str:
+    """Export the interpolation polynomials already fitted by TableSignal."""
+    pieces = table._coefficients
+    if table.interpolation == "zero_order_hold":
+        pieces = tuple((v,) for v in table.value[:-1])
+    width = len(pieces[0]) if pieces else 1
+    last = (0.0,) * (width - 1) + (table.value[-1],)
+    rows = ",\n    ".join("{" + ", ".join(map(_number, row)) + "}" for row in (*pieces, last))
+    return (f"constexpr ReferenceTable<{len(table.time)}, {width}> {symbol}{{\n"
+            f"    {{{', '.join(map(_number, table.time))}}}, {{{rows}}},\n"
+            f"    {str(table.repeat).lower()}, Outside::{table.extrapolation}, "
+            f"{_number(table._left_slope)}, {_number(table._right_slope)}}};")
+
 
 _MOVING_WINDOW = r'''template <std::size_t N> struct MovingWindow {
     std::array<double, N> buf{};
@@ -1939,6 +1994,14 @@ class _RuntimeParameters:
             available.update((path, _RuntimeParameter.named(path, value))
                              for path, value in connection_defaults(p))
 
+        # A table's initial sample is not a settable parameter. A later event can replace it.
+        bound = {}
+        if getattr(p, "signals", None):
+            for name, unit in _unit_items(p.units):
+                for key in getattr(unit.ctrl, "_reference_bindings", ()):
+                    path = f"units.{name}.ctrl.references.{key}"
+                    if path in available:
+                        bound[path] = available.pop(path)
         selected = list(available) if "all" in requested else []
         selected += [path for prefix in requested if prefix != "all" for path in available
                      if path == prefix or path.startswith(prefix + ".")]
@@ -1953,6 +2016,7 @@ class _RuntimeParameters:
                 + (f"; available: {known}" if known else "")
             )
         self.selected = tuple(available[path] for path in selected if path not in exclude)
+        available.update(bound)
         for path in internal:
             value = self.at(p, path)
             if path not in available and isinstance(value, bool):
@@ -6387,10 +6451,6 @@ def _native_loop_generator(node: Any) -> Any | None:
 def _validate_native_control_graph(ctrl: Any, target: str = "C++ export") -> None:
     """Reject graph loops which deliberately have no native equation generator."""
     graph = getattr(ctrl, "graph", None)
-    if graph is not None and graph.reference_bindings:
-        raise TypeError(
-            f"{target}: time-varying controller reference signals have no native generator"
-        )
     unsupported = (() if graph is None else tuple(
         name for name, node in graph.nodes.items()
         if not node.cpp_export and _native_loop_generator(node) is None
@@ -6433,11 +6493,12 @@ class _ControlGenerator:
                 register=lambda name: _Expression(
                     f"{self.m('active')}[{unit.bridge.register_names.index(name)}]", "real"))
         reference_prefix = f"units.{name}.ctrl.references."
-        self._changing_references = {
-            path[len(reference_prefix):]
-            for change in self.p.changes for path in change.paths
-            if path.startswith(reference_prefix)
-        }
+        self._bindings = self.graph.reference_bindings if self.graph is not None else {}
+        self._changing_references = {}
+        for change in self.p.changes:
+            for path in change.paths:
+                if path.startswith(reference_prefix):
+                    self._changing_references.setdefault(path[len(reference_prefix):], change.t)
 
     def _adc_state_expression(self, local: str) -> str | None:
         """Map the common ADC state contract to this unit's generated members."""
@@ -6513,7 +6574,7 @@ class _ControlGenerator:
                 f"t - {self.m('startup_start')} >= {self.m('startup_ramp')} - time_eps)")
 
     def _reference(self, name: str, default: Any = _UNSET) -> str:
-        if name in self._changing_references:
+        if name in self._changing_references or name in self._bindings:
             return self.m("reference_" + name)
         if not hasattr(self.cfg.ctrl.references, name):
             if default is _UNSET:
@@ -6530,20 +6591,44 @@ class _ControlGenerator:
             for name in self._changing_references
         }
 
-    def reference_members(self) -> list[str]:
-        """Only event-modified references need storage, updated at the actual event boundary.
-
-        Time expressions would change an RK endpoint before the event is applied and can miss a
-        coincident sampled interrupt through rounding. Unchanged references remain constants.
-        """
+    def reference_members(self, tables: dict[str, str]) -> list[str]:
+        """Store varying references and stop playback at the first committed override."""
         if self.graph is None:
             return []
-        return [
+        lines = [
             f"double {self.m('reference_' + name)} = "
             f"{self.model.runtime.value(f'units.{self.name}.ctrl.references.{name}', value)};"
             for name, value in self.graph.references.items()
-            if name in self._changing_references
+            if name in self._changing_references or name in self._bindings
         ]
+        if not self._bindings:
+            return lines
+        lines.append(f"void {self.m('update_references')}(double t) {{")
+        for name, binding in self._bindings.items():
+            table = tables.setdefault(binding.name, f"reference_table_{len(tables)}")
+            value = f"{_number(binding.scale)} * {table}(t)"
+            if binding.integer:
+                value = f"std::nearbyint({value})"
+            target = self._reference(name)
+            stop = self._changing_references.get(name)
+            guard = "" if stop is None else f"if (event_time < {_number(stop)}) "
+            lines.append(f"    {guard}{target} = {value};")
+            lines.append(f'    if (!std::isfinite({target})) fail("non-finite controller reference");')
+        validator = self.graph._reference_validator
+        if validator is not None:
+            refs = _ReferenceValues((name, _Expression(self._reference(name), "real"))
+                                    for name in self.graph.references)
+
+            def validate():
+                validator(refs, "controller references")
+                return 0.0
+
+            check = _Expression.of(self.model._trace(validate))
+            lines.append(f"    (void)({check.code});")
+        return [*lines, "}"]
+
+    def _reference_update(self) -> list[str]:
+        return [f"{self.m('update_references')}(t);"] if self._bindings else []
 
     def log_observation_lines(self) -> list[str]:
         """Optional log refresh after every model output has been synchronized."""
@@ -6572,6 +6657,7 @@ class _ControlGenerator:
     def _sampled_loop_lines(self) -> list[str]:
         """The sampled startup and graph update, independent of the execution target."""
         lines = [
+            *self._reference_update(),
             f"if ({self.m('startup_run')} && !{self.m('startup_complete')}) {{",
             f"    const double progress = {self.m('startup_ramp')} <= 0.0 ? 1.0 : "
             f"std::min(1.0, {self.m('startup_steps')} * {_number(self.cfg.ctrl.period)} / "
@@ -6797,7 +6883,7 @@ class _ControlGenerator:
 
     def _flow_lines(self) -> list[str]:
         """Lower the same controller SCC plan for every continuous control boundary."""
-        lines = []
+        lines = self._reference_update()
         graph = self.graph
         for group in graph._continuous_plan:
             emitted = [line for name in group
@@ -6915,8 +7001,8 @@ class _ControlGenerator:
                       *[f"{target} = {self.source(source)};" for target, source in outputs], "}"]
         lines += [f"if ({self.m('startup_run')}) {{", *self._reset_integrators(), "}"]
         locals_ = self._flow_values(members=False, values=values) if self.continuous else []
-        return (f"void track_{self.tag}() {{\n"
-                + "\n".join(_indent([*locals_, *lines])) + "\n}")
+        return (f"void track_{self.tag}(double t) {{\n"
+                + "\n".join(_indent([*self._reference_update(), *locals_, *lines])) + "\n}")
 
     def _tracked_outputs(self):
         return []
@@ -7920,7 +8006,7 @@ class _ContinuousUnitGenerator(_ACControlGenerator):
         return "\n".join([f"bool sense_{self.tag}(double t) {{", *_indent([
             "bool changed = false;",
             *_block(f"if ({self.m('track_due')})",
-                    [f"track_{self.tag}();", "changed = true;", f"{self.m('track_due')} = false;"]),
+                    [f"track_{self.tag}(t);", "changed = true;", f"{self.m('track_due')} = false;"]),
             *self._clock_lines(
                 *self._rms_sample_lines(),
                 f"sampled_protect_{self.tag}(t, std::abs({observed}) / {_number(self.cfg.base.v_phase_peak)},",
@@ -8739,8 +8825,12 @@ class _CppGenerator:
             history_types.append(f"DelayHistory<{scalar}>::Snapshot")
         for generator in (*sampled.values(), *(item for item in continuous.values() if item.ctrl is None)):
             member_lines.extend(generator.members())
+        tables = {}
         for generator in generators.values():
-            member_lines.extend(generator.reference_members())
+            member_lines.extend(generator.reference_members(tables))
+        reference_code = "\n".join([_REFERENCE_TABLE, *(
+            _reference_table(symbol, self.p.signals[name]) for name, symbol in tables.items()
+        )]) if tables else ""
         direct_guards = {}
         rhs = "\n        ".join(model.body(direct_guards=direct_guards))
         fallback_method = ""
@@ -8823,7 +8913,8 @@ class _CppGenerator:
         tracking = {generator.name: generator.tracking_method()
                     for generator in generators.values()}
         initial_tracking = [f"if ({generator.initial_connection()}) {{ "
-                            f"sync({_number(self.p.simulation.initial.t)}); track_{generator.tag}(); }}"
+                            f"sync({_number(self.p.simulation.initial.t)}); "
+                            f"track_{generator.tag}({_number(self.p.simulation.initial.t)}); }}"
                             for generator in generators.values()
                             if tracking[generator.name] and generator.name not in self.simulation._continued]
         checkpoint_type = f"std::tuple<{', '.join(history_types)}>" if history_types else "std::tuple<>"
@@ -9223,6 +9314,8 @@ constexpr double pi = 3.141592653589793238462643383279502884;
 constexpr double time_eps = {_number(TIME_EPS)};
 
 {_RUNTIME_SUPPORT}
+
+{reference_code}
 
 {_DELAY_HISTORY if history_members else ""}
 
@@ -9778,6 +9871,7 @@ def _export_cpp(simulation: Any, out_dir: Path, name: str,
 
 
 _COMPILE_FLAGS = ("-O3", "-DNDEBUG", "-std=c++17")
+_EXECUTABLE_SUFFIX = ".exe" if os.name == "nt" else ""
 _BUILD_CACHE_BYTES = 256 * 1024 * 1024
 
 
@@ -9796,8 +9890,17 @@ class _CppBuild:
             return subprocess.run(command, input=self.assignments or None, check=False)
 
 
-def _compiler(command: str | None = None) -> tuple[str, ...]:
-    words = tuple(shlex.split(command or os.environ.get("CXX", "c++")))
+def _compiler(command: str | Sequence[str] | None = None) -> tuple[str, ...]:
+    if command is None:
+        command = os.environ.get("CXX", "c++")
+    if not isinstance(command, str):
+        words = list(command)
+    elif os.path.isfile(command):
+        words = [command]
+    elif os.name == "nt":
+        words = [word.strip('"') for word in shlex.split(command, posix=False)]
+    else:
+        words = shlex.split(command)
     if not words:
         raise ValueError("CXX must name a C++ compiler")
     resolved = shutil.which(words[0])
@@ -9839,7 +9942,7 @@ def _trim_build_cache(current: Path) -> None:
     """Keep recent executables, ignoring unrelated files and builds in progress."""
     entries = []
     for path in current.parent.iterdir():
-        if not re.fullmatch(r"[0-9a-f]{64}", path.name):
+        if path.suffix != current.suffix or not re.fullmatch(r"[0-9a-f]{64}", path.stem):
             continue
         with suppress(OSError):
             info = path.lstat()
@@ -9862,7 +9965,7 @@ def compile_source(
     source: str | Path | _CppExport,
     *,
     cache_dir: str | Path | None = None,
-    compiler: str | None = None,
+    compiler: str | Sequence[str] | None = None,
 ) -> _CppBuild:
     """Compile exported C++ through a cache keyed by source and toolchain identity."""
     if isinstance(source, _CppExport):
@@ -9880,7 +9983,7 @@ def compile_source(
         identity, b"\0compiler\0", _compiler_identity(command),
         b"\0flags\0", b"\0".join(map(os.fsencode, _COMPILE_FLAGS)),
         b"\0platform\0", f"{platform.system()}-{platform.machine()}".encode())))
-    executable = root / digest.hexdigest()
+    executable = root / (digest.hexdigest() + _EXECUTABLE_SUFFIX)
     with ExitStack() as lock, ExitStack() as staging:
         try:
             root.mkdir(parents=True, exist_ok=True)
@@ -9888,7 +9991,7 @@ def compile_source(
                 lock.enter_context(_build_lock(executable.with_suffix(".lock")))
             if executable.is_file():
                 with suppress(OSError):
-                    os.utime(executable, None, follow_symlinks=False)
+                    os.utime(executable, None, follow_symlinks=os.utime not in os.supports_follow_symlinks)
                 return _CppBuild(executable, True, assignments)
             directory = staging.enter_context(tempfile.TemporaryDirectory(dir=root))
         except TimeoutError:
@@ -9897,7 +10000,7 @@ def compile_source(
             executable = None
             directory = staging.enter_context(tempfile.TemporaryDirectory())
 
-        candidate = Path(directory) / "peslite"
+        candidate = Path(directory) / ("peslite" + _EXECUTABLE_SUFFIX)
         result = subprocess.run(
             [*command, *_COMPILE_FLAGS, str(source), "-o", str(candidate)],
             capture_output=True,

@@ -102,8 +102,7 @@ reference to `signals.<name>`. When measuring a frequency response, respect the 
 and select a stationary single-tone window after the run has settled; see
 [Offline System Analysis](Offline-System-Analysis.md#frequency-response-from-recorded-data).
 
-Table references are deterministic and require no additional restart state because playback uses
-absolute simulation time. Native C++ and Imperix export reject dynamic reference tables; replace
-them with constant references before export.
+Python and standalone C++ evaluate tables at absolute simulation time, including after a restart.
+Standalone C++ embeds table data at export. Imperix export requires constant references.
 
 See `reference-signal-example` for a complete simulation file.

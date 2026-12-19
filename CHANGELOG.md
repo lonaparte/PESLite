@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Standalone C++ simulations support table-driven controller references, series voltage injection
+  and shunt current injection.
+- `peslite export --run` reuses compiled programs across case names and adjustable parameter
+  changes, streams large parameter sets through standard input and supports Windows executable paths.
+- Generated C++ supports builds without exceptions and rechecks RK4 stability after parameter changes.
+- Reduced compilation memory use for shared expressions and reused implicit solver factorizations.
+- Corrected diode transition timing and source rates across circuit models.
+- CLI JSON results list repeated warnings once per command. The graphical interface refreshes
+  the file tree when a simulation finishes.
 - Removed unused netlist convenience methods, factorization counters and solver-specific evaluation
   counters; `n_rhs` remains the common solver workload metric.
 - The VS Code extension opens `.pesdbg` plans through the same read-only preview and shared Python

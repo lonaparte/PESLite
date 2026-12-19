@@ -13,6 +13,8 @@ from dataclasses import field
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
+import numpy as np
+
 from ...assembly.elements import Element
 from ...solver import ConfigError, Empty, Port
 from ...solver import netlist as nl
@@ -77,11 +79,14 @@ class PortInjectionModel(Element):
     def injection_at(self, t: float) -> complex | float:
         """Return the oriented source quantity in SI; never mutate simulation state."""
         cfg = self.cfg
-        envelope = cfg.bias + cfg.amplitude * math.cos(math.tau * cfg.frequency * t + cfg.phase)
+        # Keep scalar simulation on libm. NumPy dispatches symbolic time without a float cast.
+        trig = math if isinstance(t, float) else np
+        envelope = cfg.bias + cfg.amplitude * trig.cos(math.tau * cfg.frequency * t + cfg.phase)
         if cfg.tones:
-            envelope += sum(amplitude * math.cos(math.tau * f * t + phase)
-                            for f, amplitude, phase in zip(cfg.tones, cfg.tone_amplitudes,
-                                                           cfg.tone_phases))
+            extra = 0.0
+            for f, amplitude, phase in zip(cfg.tones, cfg.tone_amplitudes, cfg.tone_phases):
+                extra += amplitude * trig.cos(math.tau * f * t + phase)
+            envelope += extra
         if self.phases == 1:
             return envelope
         frame = math.tau * cfg.frame_frequency * t
@@ -98,7 +103,7 @@ class PortInjectionModel(Element):
                 cfg.frequency if cfg.axis == "positive" else -cfg.frequency)) * t
                      + cfg.phase)
             envelope = cfg.amplitude
-        return envelope * complex(math.cos(frame), math.sin(frame))
+        return envelope * (trig.cos(frame) + 1j * trig.sin(frame))
 
     def network(self, builder) -> None:
         """Declare exactly one source across the native series/shunt port topology."""

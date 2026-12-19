@@ -1047,11 +1047,8 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
 
 
 def _warning_diagnostics(caught) -> list[dict[str, str]]:
-    return [{
-        "severity": "warning",
-        "code": "warning",
-        "message": str(item.message),
-    } for item in caught]
+    messages = dict.fromkeys(str(item.message) for item in caught)
+    return [{"severity": "warning", "code": "warning", "message": text} for text in messages]
 
 
 def _error_outcome(command: str, code: int, error_code: str, message: str, *,

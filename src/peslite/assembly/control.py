@@ -1331,18 +1331,18 @@ class ControlTypeSpec:
 
 
 def validate_scalar_voltage_references(references: Any, where: str) -> None:
-    if not math.isfinite(references.voltage) or references.voltage <= 0.0:
+    if not 0.0 < references.voltage < math.inf:
         raise ConfigError(f"{where}.voltage must be finite and positive")
 
 
 def _validate_modulation_references(references: Any, where: str, amplitude: str) -> None:
     value = getattr(references, amplitude)
-    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+    if not 0.0 <= value <= 1.0:
         raise ConfigError(f"{where}.{amplitude} must be in [0, 1]")
-    if not math.isfinite(references.frequency) or references.frequency <= 0.0:
+    if not 0.0 < references.frequency < math.inf:
         raise ConfigError(f"{where}.frequency must be finite and positive")
     for name in ("phase", "power"):
-        if not math.isfinite(getattr(references, name)):
+        if not -math.inf < getattr(references, name) < math.inf:
             raise ConfigError(f"{where}.{name} must be finite")
 
 
@@ -1351,7 +1351,7 @@ def validate_resonant_references(references: Any, where: str) -> None:
 
 
 def validate_duty_references(references: Any, where: str) -> None:
-    if not math.isfinite(references.duty) or not 0.0 <= references.duty <= 1.0:
+    if not 0.0 <= references.duty <= 1.0:
         raise ConfigError(f"{where}.duty must be in [0, 1]")
 
 

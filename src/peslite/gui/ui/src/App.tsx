@@ -169,6 +169,7 @@ export function App() {
   const [error, setError] = useState('');
   const [stamp, setStamp] = useState(0);
   const [run, setRun] = useState<RunStatus | null>(null);
+  const pendingRun = useRef(false);
   const [stride, setStride] = useState(1);
   const [showOutput, setShowOutput] = useState(false);
   const [trustAddons, setTrustAddons] = useState(false);
@@ -274,6 +275,11 @@ export function App() {
     return () => clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    if (pendingRun.current && run?.exitCode != null) setStamp(v => v + 1);
+    pendingRun.current = !!run?.running;
+  }, [run]);
+
   // Continue reading existing or growing files even when the simulator runs
   // in another process. Byte cursors avoid rescanning previously plotted rows.
   useEffect(() => {
@@ -350,15 +356,18 @@ export function App() {
   }
 
   async function startRun(params: Record<string, unknown>) {
+    const start = async (trusted: boolean) => {
+      const status = await request<RunStatus>('run.start', { ...params, trustAddons: trusted });
+      pendingRun.current = true;
+      setRun(status);
+    };
     try {
       setError(''); setShowOutput(true);
-      setRun(await request<RunStatus>('run.start', { ...params, trustAddons }));
+      await start(trustAddons);
     } catch (problem) {
       if (message(problem).includes('explicit trust') && window.confirm(
         'PESaddons contains executable project Python. Trust this project and run it?')) {
-        try { setTrustAddons(true); setRun(await request<RunStatus>('run.start', {
-          ...params, trustAddons: true,
-        })); }
+        try { setTrustAddons(true); await start(true); }
         catch (retry) { setError(message(retry)); }
       } else setError(message(problem));
     }
