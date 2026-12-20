@@ -10048,14 +10048,16 @@ process.exitCode = wasi.start(new WebAssembly.Instance(wasm, wasi.getImportObjec
 def _export_wasm(simulation: Any, out_dir: Path, name: str,
                  variables: tuple[str, ...], reusable: bool) -> _CppExport:
     sdk = os.environ.get("WASI_SDK_PATH")
-    compiler = str(Path(sdk) / "bin" / "clang++") if sdk else shutil.which("wasm32-wasi-clang++")
+    target = "wasm32-wasip1"
+    driver = f"{target}-clang++"
+    compiler = str(Path(sdk) / "bin" / "clang++") if sdk else shutil.which(driver)
     if not compiler:
         raise FileNotFoundError("WebAssembly export requires the WASI SDK. Set WASI_SDK_PATH "
-                                "or put wasm32-wasi-clang++ on PATH.")
+                                f"or put {driver} on PATH.")
     project = _export_cpp(simulation, out_dir, name, variables, reusable)
     # A standalone module must retain its own defaults even without the PESLite runner.
     build = compile_source(project.files[0], compiler=[compiler], suffix=".wasm", extra_flags=(
-        "--target=wasm32-wasi", "-fno-exceptions", "-Wl,--threads=1,--strip-all,-z,stack-size=8388608",
+        f"--target={target}", "-fno-exceptions", "-Wl,--threads=1,--strip-all,-z,stack-size=8388608",
     ))
     module = out_dir / "peslite.wasm"
     with build._resources:

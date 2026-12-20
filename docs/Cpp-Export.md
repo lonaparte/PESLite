@@ -71,7 +71,7 @@ c++ -O3 -DNDEBUG -std=c++17 export/case/peslite.cpp -o export/case/peslite
 ## WebAssembly
 
 Install the [WASI SDK](https://github.com/WebAssembly/wasi-sdk/releases) and set
-`WASI_SDK_PATH` to the extracted SDK directory, or put `wasm32-wasi-clang++` on your `PATH`.
+`WASI_SDK_PATH` to the extracted SDK directory, or put `wasm32-wasip1-clang++` on your `PATH`.
 Running the module with `--run` also requires Node.js with WASI Preview 1 support.
 
 ```bash
