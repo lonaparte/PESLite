@@ -19,7 +19,8 @@ from peslite.assembly.syntax import from_dict, read_initial
 from peslite.addons.control.mpc import MPCResult
 from peslite.addons.control.mpc import PredictiveCurrentControl
 from test_dc_converters import _case as dc_case
-from test_cpp_export import _compiler, _final_csv, _run_generated
+from test_cpp_export import _compiler, _run_generated
+from test_cpp_parameters import _table
 
 
 _DC_MPC = "PredictiveCurrentControl"
@@ -720,34 +721,34 @@ def test_mpc_cpp_export_accepts_runtime_parameters(example, tmp_path):
 
 def _assert_native_mpc_result(actual_dir, expected_dir):
     for filename in ("states.csv", "plant.csv"):
-        actual = _final_csv(actual_dir / filename)
-        expected = _final_csv(expected_dir / filename)
-        assert actual.keys() == expected.keys()
-        physical = [key for key in actual
-                    if not any(field in key for field in (
-                        ".iterations", ".evaluations", ".objective",
-                    ))]
+        names, actual = _table(actual_dir / filename)
+        expected_names, expected = _table(expected_dir / filename)
+        assert names == expected_names
+        for i, key in enumerate(names):
+            if key.endswith(".fallbacks"):
+                assert not actual[:, i].any(), key
+        physical = [i for i, key in enumerate(names)
+                    if not key.endswith((".iterations", ".evaluations", ".objective"))]
         np.testing.assert_allclose(
-            [actual[key] for key in physical],
-            [expected[key] for key in physical],
+            actual[:, physical], expected[:, physical],
             rtol=2e-5, atol=1e-4, equal_nan=True,
         )
 
 
 @pytest.mark.long
-@pytest.mark.parametrize("example", [
-    "mpc-buck-example.pes",
-    "mpc-vsc-example.pes",
-    "mpc-vsc-matrices-example.pes",
+@pytest.mark.parametrize("example, duration", [
+    ("mpc-buck-example.pes", 1e-4),
+    ("mpc-vsc-example.pes", 1e-4),
+    ("mpc-vsc-matrices-example.pes", 0.02),
 ])
 @pytest.mark.parametrize("variables", [(), ("all",)])
 def test_generated_cpp_mpc_matches_python_plant_and_controller(
-        example, variables, tmp_path):
+        example, duration, variables, tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
     params = peslite.load(EXAMPLES / example).replace(**{
-        "simulation.t_end": 1e-4,
+        "simulation.t_end": duration,
         "simulation.output.precision": 17,
     })
     if example == "mpc-buck-example.pes" and variables == ("all",):

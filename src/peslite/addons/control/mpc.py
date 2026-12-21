@@ -563,8 +563,8 @@ class CCSMPC:
 
         A model sequence supports known disturbances, time-varying coefficients
         and delay-augmented models without callbacks into the running plant.
-        ``initial_plan`` is only an initial guess, with shape ``(M, nu)``;
-        input-bound projection here does not modify the returned solution.
+        ``initial_plan`` is an initial guess with shape ``(M, nu)``. Input-bound
+        errors within tolerance are clipped before checking the predicted trajectory.
         """
         x0 = _vector(state, self.nx, "state")
         previous = np.zeros(self.nu) if previous_input is None else _vector(previous_input, self.nu, "previous_input")
@@ -644,12 +644,13 @@ class CCSMPC:
             return MPCResult(False, None, None, None, None, status,
                              result.iterations, result.evaluations, result.message)
         z = np.asarray(result.solution)
-        valid = (z.dtype.kind in "fiu" and z.shape == (size,) and np.all(np.isfinite(z)))
+        tolerance = self.feasibility_tolerance
+        valid = (z.dtype.kind in "fiu" and z.shape == (size,) and np.all(np.isfinite(z))
+                 and np.all(z >= lower_flat - tolerance) and np.all(z <= upper_flat + tolerance))
         if valid:
-            tolerance = self.feasibility_tolerance
+            z = np.clip(z, lower_flat, upper_flat)
             constraint = constraint_matrix @ z
-            valid = (np.all(z >= lower_flat - tolerance) and np.all(z <= upper_flat + tolerance)
-                     and np.all(constraint >= constraint_lower - tolerance)
+            valid = (np.all(constraint >= constraint_lower - tolerance)
                      and np.all(constraint <= constraint_upper + tolerance))
         if not valid:
             return MPCResult(False, None, None, None, None, "invalid_solution",
@@ -997,6 +998,7 @@ bool predictive_qp(
         identity_row[row] = 1.0;
         add_interval(identity_row.data(), lower[row], upper[row], feasibility_tolerance);
     }
+    const std::size_t first_linear = count;
     for (std::size_t row = 0; row < linear_rows; ++row) {
         double scale = 0.0;
         for (std::size_t column = 0; column < N; ++column)
@@ -1038,8 +1040,8 @@ bool predictive_qp(
         }
         if (violation_max <= 0.0) break;
     }
-    auto feasible = [&]() {
-        for (std::size_t constraint = 0; constraint < count; ++constraint) {
+    auto feasible = [&](std::size_t first) {
+        for (std::size_t constraint = first; constraint < count; ++constraint) {
             double value = -limits[constraint];
             for (std::size_t column = 0; column < N; ++column)
                 value += inequalities[constraint * N + column] * solution[column];
@@ -1047,7 +1049,7 @@ bool predictive_qp(
         }
         return true;
     };
-    if (!feasible()) return false;
+    if (!feasible(0)) return false;
     constexpr std::size_t KKT = 2 * N;
     std::array<bool, MAX_INEQUALITIES> active{};
     std::array<std::size_t, N> working{};
@@ -1092,7 +1094,15 @@ bool predictive_qp(
                     multiplier = right[N + index];
                     remove = index;
                 }
-            if (remove == working_size) return feasible();
+            if (remove == working_size) {
+                for (std::size_t column = 0; column < N; ++column) {
+                    double& value = solution[column];
+                    if (!(value >= lower[column] - feasibility_tolerance
+                          && value <= upper[column] + feasibility_tolerance)) return false;
+                    value = std::clamp(value, lower[column], upper[column]);
+                }
+                return feasible(first_linear);
+            }
             active[working[remove]] = false;
             for (std::size_t index = remove + 1; index < working_size; ++index)
                 working[index - 1] = working[index];
@@ -1236,8 +1246,7 @@ PredictiveResult<NU> solve_ccs_mpc(
     upper.fill(input_max);
     for (std::size_t move = 0; move < MOVES; ++move)
         for (std::size_t input = 0; input < NU; ++input)
-            solution[move * NU + input]
-                = std::clamp(previous[input], input_min, input_max);
+            solution[move * NU + input] = previous[input];
     std::size_t iterations = 0;
     result.success = predictive_qp<NZ, MAX_LINEAR>(
         hessian, linear, lower, upper, constraints, constraint_lower, constraint_upper,

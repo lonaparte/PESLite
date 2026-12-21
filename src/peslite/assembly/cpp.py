@@ -7116,8 +7116,10 @@ class _ControlGenerator:
         if adc.clocked:
             clone.start(t0, held=not restored)
         else:
-            index = bridge.control_clock.index_after(t0)
-            clone.start(t0, bridge.interrupt(index - 1), bridge.interrupt(index), held=not restored)
+            # Oversampling counts from the last tick, but a fresh window can end at t0 itself.
+            last = bridge.control_clock.index_after(t0) - 1
+            first, _ = self._pwm_start_indices()
+            clone.start(t0, bridge.interrupt(last), bridge.interrupt(first), held=not restored)
         lines = ([f"{self.m('adc_held_' + channel)} = {_literal(value)};"
                   for channel, value in clone.values.items()] if adc.independent else [])
         if adc.accumulating or not adc.independent:

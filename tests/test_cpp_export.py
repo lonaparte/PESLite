@@ -715,8 +715,16 @@ def test_native_loaded_example_regulates_power_across_the_load_step(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "wpt-load-example.pes")
+    params = peslite.load(EXAMPLES / "wpt-load-example.pes", **{"simulation.output.precision": 17})
     _, native, python = _run_generated(params, tmp_path / "load-example", compiler)
+    actual, expected = (
+        np.genfromtxt(directory / "ctrl.charger.primary.csv", delimiter=",", names=True,
+                      deletechars="") for directory in (native, python)
+    )
+    assert expected["power"][0] == pytest.approx(500.0)
+    for channel in ("t", "power", "PowerControl.power", "modulation", "duty"):
+        np.testing.assert_allclose(actual[channel], expected[channel], rtol=2e-7, atol=2e-8,
+                                   err_msg=channel)
     for output in (native, python):
         with (output / "plant.csv").open(newline="") as stream:
             rows = list(csv.DictReader(stream))
