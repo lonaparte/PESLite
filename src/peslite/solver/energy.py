@@ -373,11 +373,11 @@ class _BalancePlan:
     power_snapshots: tuple[Any, ...]
     n_defaults: int
 
-    def _into_default(self) -> list[float]:
+    def _into_default(self, t: float) -> list[float]:
         """Prepare each shared physical power evaluation once for this snapshot, then return the
         power transferred into each default-declared subsystem."""
         for prepare in self.power_snapshots:
-            prepare()
+            prepare(t)
         into_default = [0.0] * self.n_defaults
         for term in self.transfers:
             other = getattr(term.other_record, term.other_field)
@@ -388,7 +388,7 @@ class _BalancePlan:
     def powers(self, t: float, y: np.ndarray) -> tuple[float, float]:
         """Return total continuous supplied and dissipated power without evaluating derivatives."""
         self.model.sync(t, y)
-        into_default = self._into_default()
+        into_default = self._into_default(t)
         supplied = dissipated = 0.0
         for check in self.subsystems:
             spec = check.spec
@@ -405,7 +405,7 @@ class _BalancePlan:
         # supplied/dissipated-power methods may still read those outputs, so complete the
         # public-output synchronization promised by balance() before evaluating power.
         self.model.evaluate_outputs(t)
-        into_default = self._into_default()
+        into_default = self._into_default(t)
 
         report = EnergyReport(t)
         for check in self.subsystems:

@@ -13,6 +13,7 @@ import peslite
 from conftest import EXAMPLES, QUIET
 from peslite.assembly.elements import (Circuit, NetlistBuilder, NetworkView, _live_statements,
                                       _ModeStructure, bind_device, compile_network)
+from peslite.assembly.syntax import from_dict
 from peslite.components.source import ACVoltageSource
 from peslite.solver import FixedStepSolver
 from peslite.solver import netlist as nl
@@ -1020,6 +1021,41 @@ def test_assembled_netlist_preserves_component_views(circuit_model):
              if isinstance(subsystem, NetworkView)]
     assert views and all(view.state is view.component.state for view in views)
     assert simulation.ph_report.verdict == "port-hamiltonian"
+
+
+@pytest.mark.parametrize("form", ("device", *FORMS))
+def test_resistive_bridge_power_follows_switching_without_storage(form, tmp_path):
+    simulation = peslite.Simulation(from_dict({
+        "base": {"s_base": 5000.0, "v_ll_rms": 400.0, "f0": 50.0},
+        "units": {"conv": {
+            "type": "dc_converter",
+            "dclink": {"vdc_ref": 400.0, "source": {"type": "voltage"}},
+            "bridge": {"type": "full_bridge", "model": "switching"},
+            "pwm": {"f_sw": 50e3},
+            "ctrl": {"type": "phase_shift", "computation": 0.0,
+                     "loops": {"PhaseShiftModulation": {}},
+                     "references": {"width": 0.6, "frequency": 50e3}},
+        }},
+        "elements": {"load": {"type": "resistor", "bus": "conv.power", "r": 10.0}},
+        "simulation": {
+            "t_end": 40e-6, "energy_check": "strict",
+            "solver": {"circuit_model": form, "dt": 1e-7, "phs_check_step": 1},
+            "output": {"period": 5e-7, "record_every": 1, "signals": True, "energy": True},
+        },
+    }))
+    model = simulation.system.model
+    assert model.n_states == 0
+    y = model.get_initial_values()
+    for q in (1.0, 0.0, -1.0):
+        model.set_zoh_input("conv.q", q)
+        power = (400.0 * q) ** 2 / 10.0
+        assert model.energy_powers(0.0, y) == pytest.approx((power, power))
+
+    result = simulation.run(out_dir=tmp_path)
+    power = result.plant["load.power"]
+    assert set(power) == {0.0, 16000.0}
+    np.testing.assert_allclose(result.energy["power_supplied_W"], power)
+    np.testing.assert_allclose(result.energy["power_dissipated_W"], power)
 
 
 def test_energy_audit_evaluates_device_circuit_power_once(monkeypatch):

@@ -1571,6 +1571,7 @@ class Circuit:
 
     def _use_runtime_stages(self) -> None:
         """Evaluate a circuit as one runtime operation when it cannot be split statically."""
+        self._stages_record_power = self.form != "device" or bool(self._mixtures)
         self._output_dependencies = {"publish_outputs": ((self, "solve"),)}
         self._output_producers = dict.fromkeys(self.outputs, "publish_outputs")
         self.output_stages = ((
@@ -1964,10 +1965,13 @@ class Circuit:
         prefix = "numeric" if numeric else "device"
         stages: list[OutputMethod] = []
         producers: dict[str, str] = {}
+        # Inline equations publish port values without recording a netlist evaluation.
+        self._stages_record_power = False
         for index, (dependencies, keys, selected) in enumerate(output_groups, 1):
             name = f"_{prefix}_outputs_{index}"
             positions = {position: offset for offset, position in enumerate(selected)}
             if structural:
+                self._stages_record_power = True
                 namespace = {
                     "_circuit_numeric_rows": (
                         lambda t, rows=tuple(selected):
@@ -1997,6 +2001,7 @@ class Circuit:
         if self.n_states:
             dependencies = derivative_dependencies
             if numeric:
+                self._stages_record_power = True
                 namespace = {}
                 body = self._copy_prelude(dependencies, namespace)
                 namespace["_circuit_numeric_derivatives"] = (
@@ -2585,16 +2590,15 @@ class Circuit:
         return -sum(self.netlist.power(element) for element in self._supply_elements[id(component)]
                     if isinstance(element, (VoltageSource, CurrentSource)))
 
-    def prepare_power_snapshot(self) -> None:
+    def prepare_power_snapshot(self, t: float | None = None) -> None:
         """Make the current circuit evaluation available to all component power readers."""
-        if self.form != "device" or self._mixtures:
+        if self._stages_record_power:
             return
         previous = self.netlist._last
-        if previous is not None and previous.output is self._solved_outputs:
+        if (self._solved_outputs is not None and previous is not None
+                and previous.output is self._solved_outputs):
             return
-        _derivatives, self._solved_outputs = self.netlist.evaluate_scalar_raw(
-            self.t, self._states(), record=True
-        )
+        self.netlist.evaluate(self.t if t is None else t, self._states())
 
     def port_output_dependency(self, port: Port, quantity: str) -> Optional[tuple[Any, str]]:
         """Return the model output field which publishes one physical port quantity."""
