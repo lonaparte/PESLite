@@ -23,6 +23,13 @@ test = [
 ]
 
 [dependency-groups]
+reference-test = [
+    "motulator==0.21.0",
+    "PySpice==1.5",
+    "quadprog==0.1.14",
+    "cvxpy==1.10.0",
+    "clarabel==0.11.1",
+]
 onnx-test = ["onnx>=1.17.0", "onnxruntime>=1.18.0"]
 
 [project.scripts]
@@ -51,6 +58,7 @@ markers = [
     "long: compiler, external-reference or long numerical integration tests",
     "ui: graphical-interface tests",
     "serial: resource-intensive tests that require a non-parallel pytest run",
+    "mpc_reference: independent optimization and one-step prediction checks",
     "motulator: cross-checks PESLite against the pinned motulator reference simulator",
     "pyspice: optional DC-converter and WPT cross-checks against PySpice and ngspice",
     "openpels: cross-checks against pinned native-ngspice cases from OpenPELS",

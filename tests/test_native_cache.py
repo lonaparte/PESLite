@@ -81,11 +81,15 @@ def test_export_run_replays_adjustable_defaults(case, monkeypatch):
     assert [file.read_bytes() for file in files] == replayed
 
 
-def test_wasm_export_and_cached_run_preserve_standalone_defaults(tmp_path, monkeypatch):
+def require_wasm():
     if not os.environ.get("WASI_SDK_PATH") and not shutil.which("wasm32-wasip1-clang++"):
         pytest.skip("set WASI_SDK_PATH to test WebAssembly export")
     if not shutil.which("node"):
         pytest.skip("Node.js is required to run the WASI module")
+
+
+def test_wasm_export_and_cached_run_preserve_standalone_defaults(tmp_path, monkeypatch):
+    require_wasm()
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setattr(cli, "_RESULTS", tmp_path / "output")
     case = tmp_path / "case.pes"

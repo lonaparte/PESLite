@@ -48,6 +48,18 @@ def _compile(p, directory, variables=("all",)):
     return binary
 
 
+def test_native_config_replays_resolved_parameters(tmp_path):
+    params = peslite.load(EXAMPLES / "gfl-example.pes", **{"simulation.t_end": 2e-3})
+    binary = _compile(params, tmp_path / "model")
+    first, replay = tmp_path / "first", tmp_path / "replay"
+    subprocess.run([binary, "--out", first], check=True)
+    resolved = first / "simulation.pes"
+    assert ": null" in resolved.read_text(encoding="utf-8")
+    subprocess.run([binary, "--config", resolved, "--out", replay], check=True)
+    for name in ("simulation.pes", "states.csv"):
+        assert (first / name).read_bytes() == (replay / name).read_bytes()
+
+
 def _table(path):
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream)

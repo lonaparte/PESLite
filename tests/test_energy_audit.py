@@ -7,6 +7,32 @@ from peslite.addons.functions.online_analysis import energy_closure
 from conftest import EXAMPLES
 
 
+def test_energy_probes_restore_held_inputs_before_rectifier_startup(tmp_path):
+    sim = peslite.Simulation(peslite.load(EXAMPLES / "wpt-load-example.pes", **{
+        "simulation.t_end": 1e-6, "simulation.output.period": 1e-7,
+    }))
+    primary = sim.unit("charger.primary")
+    assert primary.bridge.input.q == 0.0
+    result = sim.run(out_dir=tmp_path)
+    assert result.plant["charger.secondary.u_g"][0] == pytest.approx(0.0)
+
+
+def test_energy_probe_restores_nonzero_command_on_failure(monkeypatch):
+    sim = peslite.Simulation(peslite.load(EXAMPLES / "buck-example.pes"))
+    model = sim.system.model
+    unit = sim.unit()
+    model.set_zoh_input(unit.zoh, 0.25)
+
+    def fail(*args):
+        raise RuntimeError("interrupted audit")
+
+    monkeypatch.setattr(model, "rhs", fail)
+    with pytest.raises(RuntimeError, match="interrupted audit"):
+        model.ph_report(zoh={unit.zoh: 0.7})
+    model.sync(0.0, model.get_initial_values())
+    assert unit.bridge.input.q == 0.25
+
+
 def test_energy_closure_of_open_loop_buck(tmp_path):
     params = peslite.load(EXAMPLES / "buck-open-loop-example.pes", **{
         "simulation.t_end": 2.0e-3,

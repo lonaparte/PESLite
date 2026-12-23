@@ -9440,6 +9440,7 @@ inline void load_config(RuntimeParameters& parameters, const std::filesystem::pa
         if (value.empty()) {{ levels.emplace_back(indent, key); continue; }}
         const auto comment = value.find(" #");
         if (comment != std::string_view::npos) value = trim(value.substr(0, comment));
+        if (value == "null" || value == "~" || value == "Null" || value == "NULL") continue;
         if (!try_set_parameter(parameters, path, value)) ++ignored;
     }}
     if (ignored)

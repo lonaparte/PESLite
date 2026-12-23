@@ -1,0 +1,96 @@
+name: Numerical reference and export tests
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/peslite/**"
+      - "examples/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/verification.yml"
+      - ".github/workflows/release.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  reference-test:
+    name: Compare with external simulators
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install reference dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ngspice libngspice0-dev
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]" --group reference-test
+
+      - name: Checkout pinned OpenPELS sources
+        uses: actions/checkout@v6
+        with:
+          repository: IEEE-PELS/OpenPELS
+          ref: afc618f1d803c57baf1b9f75876a5267743692ab
+          path: external/OpenPELS
+          persist-credentials: false
+
+      - name: Run reference comparisons
+        run: python -m pytest -x --run-long --fail-on-skip tests/reference
+        env:
+          OPENPELS_ROOT: ${{ github.workspace }}/external/OpenPELS
+
+
+  export:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install -e ".[test]"
+      - name: Check C++ configuration, caching and sampled signals
+        run: >-
+          python -m pytest -x --run-long --fail-on-skip
+          tests/test_cpp_parameters.py::test_native_config_replays_resolved_parameters
+          tests/test_native_cache.py::test_export_run_replays_adjustable_defaults
+          tests/test_cpp_export.py::test_native_time_signals_match_python
+      - uses: actions/setup-node@v6
+        if: runner.os == 'Linux'
+        with:
+          node-version: "22"
+      - name: Install the WASI SDK
+        if: runner.os == 'Linux'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o wasi.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz
+          echo "52640dde13599bf127a95499e61d6d640256119456d1af8897ab6725bcf3d89c  wasi.tar.gz" | sha256sum --check
+          mkdir wasi-sdk
+          tar -xzf wasi.tar.gz --strip-components=1 -C wasi-sdk
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk" >> "$GITHUB_ENV"
+      - name: Compare Python, C++ and WebAssembly trajectories
+        if: runner.os == 'Linux'
+        run: >-
+          python -m pytest -x --run-long --fail-on-skip
+          tests/test_native_cache.py::test_wasm_export_and_cached_run_preserve_standalone_defaults
+          tests/test_export_conformance.py

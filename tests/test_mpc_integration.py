@@ -240,13 +240,14 @@ def test_dc_predictor_matches_independent_split_interval_rl_solution(
     assert predicted[1] == 0.7
 
 
-def test_ac_predictor_matches_independent_sinusoidal_forcing_integral(case):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_ac_predictor_matches_independent_sinusoidal_forcing_integral(case, enabled):
     params = _ac(case, **{"units.vsc.ctrl.offset": 10e-6, "units.vsc.ctrl.computation": 2e-6})
     simulation = peslite.Simulation(params)
     host, controller = _controller(simulation, "vsc")
     host.command(True)
     host.startup.advance()
-    controller.previous_enabled = True
+    controller.previous_enabled = enabled
     controller.previous_input[:] = [1, 0, 0]
     measurement = peslite.ADCSample(t=10e-6, values={
         "u_g": 420 + 150j, "i_c": 20 - 5j, "u_dc": 1500.0,
@@ -273,10 +274,16 @@ def test_ac_predictor_matches_independent_sinusoidal_forcing_integral(case):
         terminal = measurement.values["u_g"] * np.exp(1j * params.base.w0 * t)
         return np.exp(-R * (T - t) / L) * (converter - terminal) / L
 
-    forcing = sum(quad(lambda t: derivative_forcing(t).real, left, right, epsabs=1e-11)[0]
-                  + 1j * quad(lambda t: derivative_forcing(t).imag, left, right, epsabs=1e-11)[0]
-                  for left, right in ((0, delay), (delay, T)))
-    expected = np.exp(-R * T / L) * measurement.values["i_c"] + forcing
+    intervals = [(delay, T)]
+    expected = 0j
+    if enabled:
+        intervals.insert(0, (0, delay))
+        expected = np.exp(-R * T / L) * measurement.values["i_c"]
+    expected += sum(
+        quad(lambda t: derivative_forcing(t).real, left, right, epsabs=1e-11)[0]
+        + 1j * quad(lambda t: derivative_forcing(t).imag, left, right, epsabs=1e-11)[0]
+        for left, right in intervals
+    )
     np.testing.assert_allclose(predicted[:2], [expected.real, expected.imag], rtol=1e-12, atol=1e-10)
 
 

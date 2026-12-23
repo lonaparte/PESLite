@@ -764,6 +764,7 @@ def ph_report(model: Any, zoh: Optional[dict[str, Any]] = None,
         name for name, sub in zip(model.names, model.subsystems)
         if getattr(sub, "energy_audit_note", None)
     }
+    held = {label: getattr(*model._zoh_targets[label][0]) for label in zoh or ()}
     try:
         for label, value in (zoh or {}).items():
             model.set_zoh_input(label, value)
@@ -797,6 +798,8 @@ def ph_report(model: Any, zoh: Optional[dict[str, Any]] = None,
             if t_rel > rtol:
                 problems.append(f"Tellegen: connection-port powers sum to {rep.tellegen:.3e} W")
     finally:
+        for label, value in held.items():
+            model.set_zoh_input(label, value)
         model.set_states(saved)
     for st in statuses.values():
         if st.kind == "default":

@@ -899,10 +899,10 @@ PredictiveModel<NC + NU, NU, NC> make_rl_prediction(
     for (std::size_t row = 0; row < NC; ++row) {
         double prior_state = before_decay;
         double prior_offset = -disturbance_before[row];
-        if (!previous_applied && delay > 0.0 && has_blocked_min
-                && prior_state * current[row] + prior_offset <= blocked_min[row]) {
+        if (!previous_applied && delay > 0.0 && (!has_blocked_min
+                || prior_state * current[row] + prior_offset <= blocked_min[row])) {
             prior_state = 0.0;
-            prior_offset = blocked_min[row];
+            prior_offset = has_blocked_min ? blocked_min[row] : 0.0;
         }
         model.a[row * NX + row] = after_decay * prior_state;
         model.offset[row] = after_decay * prior_offset - disturbance_after[row];
@@ -1720,11 +1720,15 @@ class _RLCurrentPrediction:
         after_decay = math.exp(-self.R * after / self.L)
         prior_state = np.eye(n) * before_decay
         prior_offset = -np.asarray(disturbance_before)
-        if (not previous_applied and self.delay > 0.0
-                and self.blocked_min is not None):
-            blocked = prior_state @ current + prior_offset <= self.blocked_min
-            prior_state[blocked] = 0.0
-            prior_offset[blocked] = self.blocked_min[blocked]
+        if not previous_applied and self.delay > 0.0:
+            # Without a freewheeling path the filter is open until actuation.
+            if self.blocked_min is None:
+                prior_state.fill(0.0)
+                prior_offset.fill(0.0)
+            else:
+                blocked = prior_state @ current + prior_offset <= self.blocked_min
+                prior_state[blocked] = 0.0
+                prior_offset[blocked] = self.blocked_min[blocked]
         A[:n, :n] = after_decay * prior_state
         if previous_applied:
             A[:n, n:] = after_decay * self.integral(self.delay) * vdc * self.voltage_map
