@@ -2420,18 +2420,8 @@ class Circuit:
         """
         if self._mixtures or self._hooks:
             return None
-        net = self.netlist
-        evaluation = net._last
-        topology = self._bound_device_topology()
-        if topology is None:
-            mode = net.mode()
-            topology = (
-                evaluation.topology
-                if (evaluation is not None and evaluation.t == self.t
-                    and evaluation.topology.mode.key == mode.key) else
-                net.topology(mode)
-            )
-        groups, guards = net.state_diode_guard_plan(topology)
+        topology = self._bound_device_topology() or self.netlist.topology()
+        groups, guards = self.netlist.state_diode_guard_plan(topology)
         self._state_diode_groups = groups
         return guards
 
@@ -2572,6 +2562,8 @@ class Circuit:
 
     def initialize_mode(self) -> None:
         """Bind the topology established by initial commands without changing physical states."""
+        # Loaded states need a fresh consistency check even when the commands are unchanged.
+        self._consistent = self._consistent_constraints = None
         topology = self.netlist.topology()
         self._boundary_signature = self._boundary_mode()
         self._refresh_device_mode(topology)

@@ -4,6 +4,7 @@ import pytest
 
 import peslite
 from peslite.addons.functions.online_analysis import energy_closure
+from peslite.assembly.syntax import read_initial
 from conftest import EXAMPLES
 
 
@@ -15,6 +16,26 @@ def test_energy_probes_restore_held_inputs_before_rectifier_startup(tmp_path):
     assert primary.bridge.input.q == 0.0
     result = sim.run(out_dir=tmp_path)
     assert result.plant["charger.secondary.u_g"][0] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("example", ["buck", "buck-boost"])
+@pytest.mark.parametrize("model", ["device", "statewise", "nodal"])
+def test_restart_during_freewheeling_is_independent_of_energy_probes(example, model, tmp_path):
+    params = peslite.load(EXAMPLES / f"{example}-example.pes", **{
+        "units.converter.bridge.model": "switching",
+        "units.converter.pwm.pattern_sync": "pulse",
+        "simulation.solver.circuit_model": model,
+        "simulation.t_end": 500e-6, "simulation.output.states": True,
+    })
+    full = peslite.Simulation(params).run(out_dir=tmp_path / "full")
+    first = params.replace(**{"simulation.t_end": 430e-6})
+    peslite.Simulation(first).run(out_dir=tmp_path / "first")
+    initial = read_initial(tmp_path / "first/states.csv")
+    for mode in ("warn", "off"):
+        restart = params.replace(**{"simulation.initial": initial, "simulation.energy_check": mode})
+        resumed = peslite.Simulation(restart).run(out_dir=tmp_path / mode)
+        assert resumed.final_states() == pytest.approx(full.final_states(), rel=1e-10, abs=1e-11)
+    assert (tmp_path / "warn/states.csv").read_bytes() == (tmp_path / "off/states.csv").read_bytes()
 
 
 def test_energy_probe_restores_nonzero_command_on_failure(monkeypatch):

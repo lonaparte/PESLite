@@ -8,6 +8,7 @@ import pytest
 import peslite
 from conftest import EXAMPLES
 from peslite.addons.control.mpc import PredictiveCurrentControl, ThreePhasePredictiveCurrentControl
+from test_export_conformance import assert_exported_trajectory
 
 pytestmark = [pytest.mark.long, pytest.mark.mpc_reference, pytest.mark.serial]
 
@@ -68,7 +69,7 @@ def _enumerate(cfg, weights, moves, state, reference, previous, models):
     actions = [np.array(a) for a in product((0., 1.), repeat=previous.size)
                if all(cfg.input_min <= value <= cfg.input_max for value in a)]
     best = None
-    pruned = False
+    pruned = set()
     for plan in product(actions, repeat=moves):
         x, last, cost = state, previous, 0.
         for k, model in enumerate(models):
@@ -76,9 +77,11 @@ def _enumerate(cfg, weights, moves, state, reference, previous, models):
             x = model.A @ x + model.B @ u + model.offset
             y = model.C @ x
             tol = cfg.feasibility_tolerance
-            if ((cfg.current_min is not None and np.any(y < cfg.current_min - tol))
-                    or (cfg.current_max is not None and np.any(y > cfg.current_max + tol))):
-                pruned = True
+            if cfg.current_min is not None and np.any(y < cfg.current_min - tol):
+                pruned.add("current_min")
+                break
+            if cfg.current_max is not None and np.any(y > cfg.current_max + tol):
+                pruned.add("current_max")
                 break
             errors = (y - reference[k], u, u - last)
             cost += sum(e @ w @ e for e, w in zip(errors, weights))
@@ -155,8 +158,7 @@ def _check_decisions(loop, steps, problems):
         else:
             best, pruned = _enumerate(*inputs)
             assert result.success == (best is not None), step
-            if pruned:
-                exercised.add("pruned")
+            exercised.update(pruned)
             if best is not None:
                 cost, switches, expected = best
                 np.testing.assert_array_equal(result.action, expected, err_msg=f"step {step}")
@@ -174,7 +176,8 @@ def _check_decisions(loop, steps, problems):
                       "current_min": -12., "current_max": 12.}, 0.015,
      {"input", "current", "infeasible", "overcurrent"}),
     ("vsc", {}, None, {"switching"}),
-    ("vsc", {"current_min": -12., "current_max": 12.}, 0.015, {"switching", "pruned"}),
+    ("vsc", {"current_min": -12., "current_max": 12.}, 0.0185,
+     {"switching", "current_min", "current_max"}),
 ], ids=["buck", "buck-limit", "matrix", "held-limit", "finite", "finite-limit"])
 def test_mpc_decisions(name, overrides, end, required, tmp_path, monkeypatch, record_property):
     params = peslite.load(EXAMPLES / f"mpc-{name}-example.pes")
@@ -184,7 +187,8 @@ def test_mpc_decisions(name, overrides, end, required, tmp_path, monkeypatch, re
     changes = {f"units.{label}.ctrl.loops.{control}.{key}": val for key, val in overrides.items()}
     if end is not None:
         changes["simulation.t_end"] = end
-    simulation = peslite.Simulation(params.replace(**changes))
+    case = params.replace(**{"simulation.output.precision": 17, **changes})
+    simulation = peslite.Simulation(case)
     loop = simulation.unit().ctrl.graph.nodes[control]
     run, steps, problems = _record(simulation, loop, tmp_path, monkeypatch)
     exercised = _check_decisions(loop, steps, problems)
@@ -201,3 +205,7 @@ def test_mpc_decisions(name, overrides, end, required, tmp_path, monkeypatch, re
     record_property("mean_prediction_error", float(relative.mean()))
     record_property("max_prediction_error", float(relative.max()))
     assert relative.max() <= 0.01
+
+    # Unmodified examples already run in the export conformance suite.
+    if changes:
+        assert_exported_trajectory(case, tmp_path, tmp_path / "exported")

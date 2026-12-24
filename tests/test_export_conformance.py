@@ -29,13 +29,17 @@ def trajectory(request, tmp_path_factory):
 
 @pytest.mark.parametrize("target", ["cpp", "wasm"])
 def test_exported_trajectory(target, trajectory, tmp_path):
+    assert_exported_trajectory(*trajectory, tmp_path, target)
+
+
+def assert_exported_trajectory(params, expected, directory, target="cpp"):
+    """Compare an exported run with the recorded Python trajectory for the same case."""
     if target == "wasm":
         require_wasm()
     elif _compiler() is None:
         pytest.skip("a C++17 compiler is required")
-    params, expected = trajectory
-    actual = tmp_path / "output"
-    peslite.export(params, target, tmp_path).build().run(actual).check_returncode()
+    actual = directory / "output"
+    peslite.export(params, target, directory).build().run(actual).check_returncode()
     files = sorted(path.name for path in expected.glob("*.csv"))
     assert files and files == sorted(path.name for path in actual.glob("*.csv"))
     for name in files:
