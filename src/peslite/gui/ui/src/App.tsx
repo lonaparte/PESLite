@@ -386,7 +386,7 @@ export function App() {
 
   return <div className="app">
     <header className="top-bar">
-      <div className="identity"><span className="logo">P</span><strong>PESLite</strong><span>Workspace</span></div>
+      <div className="identity"><strong>PESLite</strong><span>Workspace</span></div>
       <div className="header-actions">
         {(isPes || isDebug) && <><button title="Load project-local Python addons only after explicit trust"
           onClick={() => { if (window.confirm('Allow this workspace to execute local PESaddons Python code during preview and simulation?')) setTrustAddons(true); }}

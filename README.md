@@ -1,4 +1,10 @@
-# PESLite
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-horizontal-lihua-transparent.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-horizontal-shizhu-transparent.svg">
+    <img src="https://raw.githubusercontent.com/lonaparte/PESLite/main/docs/assets/logo-horizontal-shizhu-transparent.svg" alt="PESLite" height="56">
+  </picture>
+</h1>
 
 **[Documentation](https://github.com/lonaparte/PESLite/wiki)**
 · **[PyPI](https://pypi.org/project/peslite/)**
