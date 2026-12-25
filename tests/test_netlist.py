@@ -526,6 +526,24 @@ def test_scalar_reduction_does_not_treat_parallel_branches_as_a_series_path():
     assert derivatives(0.0, (1.0,))[0] == pytest.approx(9_000.0)
 
 
+@pytest.mark.parametrize("form", ("device", *FORMS))
+def test_commutation_margin_tracks_conduction_changes_at_the_same_time(form):
+    circuit = Circuit(form)
+    circuit.netlist = net = Netlist(form)
+    circuit.gather = list  # No energy storage in this circuit.
+    circuit.locate_commutations = True
+    source, load = Node(), Node()
+    diode = Diode(source, load)
+    net.add(VoltageSource(source, None, lambda _t: 10.0), diode, Resistor(load, None, 2.0))
+
+    net.evaluate(circuit.t, np.empty(0))
+    assert circuit.commutation_margin() == pytest.approx(-10.0)
+    net.set_conducting(diode, True)
+    assert circuit.commutation_margin() == pytest.approx(5.0)
+    net.set_conducting(diode, False)
+    assert circuit.commutation_margin() == pytest.approx(-10.0)
+
+
 def test_diode_state_relation_is_proved_from_compiled_network_equations():
     net = Netlist("device")
     source, middle, winding, switched, load = Node(), Node(), Node(), Node(), Node()

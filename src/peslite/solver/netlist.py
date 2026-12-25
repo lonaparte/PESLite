@@ -3483,7 +3483,10 @@ class Netlist:
         if diode not in self._diodes:
             raise ValueError("the diode does not belong to this netlist")
         self.release_topology()
-        diode.conducting, diode.residual = bool(conducting), min(float(residual), 0.0)
+        conducting = bool(conducting)
+        if diode.conducting != conducting:
+            self._last = None
+        diode.conducting, diode.residual = conducting, min(float(residual), 0.0)
 
     def conduction(self, diode: Diode) -> tuple[bool, float]:
         """A diode's conduction state (its own, whatever its gate) and margin residual."""
@@ -4570,16 +4573,12 @@ class Netlist:
             self._scalar_margin_functions.popitem(last=False)
         return evaluator
 
-    def commutation_margin(self, t: float, y: NDArray[np.float64], *, evaluated: bool = False) -> float:
+    def commutation_margin(self, t: float, y: NDArray[np.float64]) -> float:
         """Minimum diode margin in the current mode (on: current, off: -voltage), relative to the
         residual each margin had at the last commutation; negative when a diode must commutate."""
         if not self._diodes:
             return math.inf
-        if evaluated and self._last is not None:
-            top = self._last.topology
-            out = self._last.output if self._last.output is not None else self.outputs()
-        else:
-            out, top = self._evaluated(t, y)
+        out, top = self._evaluated(t, y)
         if not top.blocking:
             if self._diode_output_bases is None:
                 self._diode_branches = tuple(
