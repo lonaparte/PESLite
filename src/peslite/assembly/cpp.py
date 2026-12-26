@@ -1415,6 +1415,7 @@ class _Expression:
     """
 
     __array_priority__ = 1000
+    _calls = re.compile(r"([A-Za-z_]\w*(?:::\w+)*)\s*\(")
     _total_functions = frozenset({
         "std::real", "std::imag", "std::conj", "std::abs", "std::min", "std::max",
         "std::exp", "std::sin", "std::cos",
@@ -1429,7 +1430,13 @@ class _Expression:
         if kind == "real" and re.fullmatch(r"-?\d+", code):
             code += ".0"
         pool = _SCALAR_TERMS.get()
-        calls = set(re.findall(r"([A-Za-z_]\w*(?:::\w+)*)\s*\(", code))
+        # A trace often reconstructs the same expressions. Keep their analysis local to it.
+        results = pool[3] if pool is not None else None
+        calls = results.get(code) if results is not None else None
+        if calls is None:
+            calls = frozenset(self._calls.findall(code)) if "(" in code else frozenset()
+            if results is not None:
+                results[code] = calls
         prefix = pool[0] if pool is not None else None
         self.pure = pure if pure is not None else all(
             name in self._pure_functions or prefix is not None
@@ -5406,6 +5413,14 @@ class _ModelGenerator:
 
         operations = {operation: code for code, operation in enumerate(_NETWORK_OPERATIONS)}
         budget = _NETWORK_INLINE_BUDGET
+
+        def reserve(cost: int) -> bool:
+            nonlocal budget
+            if cost > budget:
+                return False
+            budget -= cost
+            return True
+
         methods = []
         for descriptor in self._runtime_networks.values():
             name, physical_count = descriptor["name"], descriptor["physical_count"]
@@ -5449,11 +5464,10 @@ class _ModelGenerator:
             post_count = descriptor["count"] - physical_count
             moved = descriptor.get("moved")
             internal_count = post_count if moved is None else post_count - 1 + moved
-            cost = sum(len(entry[1]) + len(entry[2]) + 1
-                       for entry in descriptor["modes"].values() if isinstance(entry, tuple))
-            inline = cost <= budget
+            programs = [entry for entry in descriptor["modes"].values() if isinstance(entry, tuple)]
+            inline = reserve(sum(len(ops) + len(roots) + 1 for _, ops, roots in programs))
+            inline_map = reserve(sum(np.count_nonzero(matrix) + 1 for matrix, _, _ in programs))
             if inline:
-                budget -= cost
                 operands_by_index = [*argument_names,
                                      *(f"physical[{i}]" for i in range(physical_count)),
                                      "scales[0]", "scales[1]", "scales[2]"]
@@ -5465,7 +5479,7 @@ class _ModelGenerator:
                     return operands_by_index[args[0]]
                 return _NETWORK_OPERATIONS[operation].format(*(f"v{i}" for i in args))
 
-            cases = []
+            cases, map_cases = [], []
             maximum_program = 0
             for number, mode in enumerate(mode_keys):
                 compiled = descriptor["modes"][mode]
@@ -5476,8 +5490,13 @@ class _ModelGenerator:
                 if usable:
                     matrix, program, mode_roots = compiled
                     row, column = np.nonzero(matrix)
-                    positions.extend(int(r) * count + int(c) for r, c in zip(row, column))
-                    physical_values.extend(coefficient(matrix[r, c]) for r, c in zip(row, column))
+                    if inline_map:
+                        products = [f"result[{r}] += {_number(matrix[r, c])} * {argument_names[c]};"
+                                    for r, c in zip(row, column)]
+                        map_cases.extend(_block(f"case {number}:", [*products, "break;"]))
+                    else:
+                        positions.extend(int(r) * count + int(c) for r, c in zip(row, column))
+                        physical_values.extend(coefficient(matrix[r, c]) for r, c in zip(row, column))
                     if inline:
                         body = [f"const double v{i} = {assignment(*instruction)};"
                                 for i, instruction in enumerate(program)]
@@ -5499,12 +5518,13 @@ class _ModelGenerator:
                 program_offsets.append(len(opcodes))
             unused = max(1, maximum_program)
             roots = [unused if root is None else root for root in roots]
-            methods.append("\n".join([
-                f"double {name}_coefficient(std::size_t index) {{",
-                *table("double", "values", coefficient_values, _number, 8),
-                "    return values[index];",
-                "}",
-            ]))
+            if not (inline and inline_map):
+                methods.append("\n".join([
+                    f"double {name}_coefficient(std::size_t index) {{",
+                    *table("double", "values", coefficient_values, _number, 8),
+                    "    return values[index];",
+                    "}",
+                ]))
             methods.append("\n".join([
                 f"std::size_t {name}_slot(std::size_t mode) {{",
                 *table("std::size_t", "modes", mode_keys),
@@ -5535,24 +5555,27 @@ class _ModelGenerator:
                 "    cached_inputs = inputs;",
                 "    cached_result = result;",
             ] if cached else [])
-            methods.append("\n".join([
-                f"std::array<double, {physical_count}> {name}_physical({signature}) {{",
+            map_tables = [] if inline_map else [
                 *table("std::size_t", "physical_offsets", physical_offsets),
                 *table("std::size_t", "positions", positions),
                 *table("std::size_t", "coefficients", physical_values),
-                inputs,
+            ]
+            accumulate = _block("switch (slot)", map_cases) if inline_map else [
+                "for (std::size_t index = physical_offsets[slot]; "
+                "index < physical_offsets[slot + 1]; ++index) {",
+                f"    const std::size_t row = positions[index] / {column_count};",
+                f"    const std::size_t column = positions[index] % {column_count};",
+                f"    result[row] += {name}_coefficient(coefficients[index]) * inputs[column];",
+                "}",
+            ]
+            methods.append("\n".join([
+                f"std::array<double, {physical_count}> {name}_physical({signature}) {{",
+                *map_tables,
+                *([inputs] if cached or not inline_map else []),
                 *cache_lines,
                 slot,
                 f"    std::array<double, {physical_count}> result{{}};",
-                *per_slot([
-                    "for (std::size_t index = physical_offsets[slot]; "
-                    "index < physical_offsets[slot + 1]; ++index) {",
-                    f"    const std::size_t row = positions[index] / {column_count};",
-                    f"    const std::size_t column = positions[index] % {column_count};",
-                    f"    result[row] += {name}_coefficient(coefficients[index])",
-                    "        * inputs[column];",
-                    "}",
-                ]),
+                *per_slot(accumulate),
                 *cache_store,
                 "    return result;",
                 "}",

@@ -232,6 +232,9 @@ class OutputMethod:
     rhs: bool = True
 
 
+_IDENTIFIERS = re.compile(r"\b[A-Za-z_]\w*\b")
+
+
 @dataclass(frozen=True)
 class _InlineProgram:
     """Straight-line implementation of a generated subsystem method.
@@ -245,6 +248,24 @@ class _InlineProgram:
     statements: tuple[str, ...]
     results: tuple[str, ...]
     namespace: Mapping[str, Any]
+
+    @classmethod
+    def capture(cls, statements, results, namespace):
+        """Retain just the bindings referenced by the generated code."""
+        used = set(_IDENTIFIERS.findall("\n".join((*statements, *results))))
+        return cls(tuple(statements), results, {k: v for k, v in namespace.items() if k in used})
+
+    def substitute(self, names, records=()):
+        """Rename identifiers in one pass, without rewriting replacement text."""
+        def rename(match):
+            return names.get(match[0], match[0])
+
+        def rewrite(source):
+            for name, replacement in records:
+                source = source.replace(name, replacement)
+            return _IDENTIFIERS.sub(rename, source)
+
+        return [rewrite(line) for line in self.statements], tuple(map(rewrite, self.results))
 
 
 @runtime_checkable
@@ -1059,20 +1080,7 @@ class _PlanCodeEmitter:
         replacements.update(
             {name: self.ref(value) for name, value in program.namespace.items()}
         )
-        pattern = re.compile(
-            r"\b(" + "|".join(map(re.escape, sorted(replacements, key=len, reverse=True)))
-            + r")\b"
-        )
-
-        def substitute(source: str) -> str:
-            for name, replacement in records.items():
-                source = source.replace(name, replacement)
-            return pattern.sub(lambda match: replacements[match.group(1)], source)
-
-        return (
-            [substitute(line) for line in program.statements],
-            tuple(substitute(result) for result in program.results),
-        )
+        return program.substitute(replacements, records.items())
 
     def operation(self, operation: tuple) -> tuple[str, ...]:
         """Return the statements for one output, copy or algebraic operation."""

@@ -377,6 +377,16 @@ def test_held_numpy_scalars_enter_the_generated_equations_as_python_scalars():
     assert type(driven.input.x) is complex and driven.input.x == 1.0 + 2.0j
 
 
+def test_inline_bindings_match_whole_names_and_are_replaced_once():
+    program = kernel._InlineProgram.capture(
+        ["value = x1 + x10"], ("value + x1",), {"x": 0, "x1": 1, "x10": 10},
+    )
+    assert program.namespace == {"x1": 1, "x10": 10}
+    assert program.substitute({"x1": "x10", "x10": "other"}) == (
+        ["value = x10 + other"], ("value + x10",),
+    )
+
+
 def test_group_rhs_uses_the_same_inline_lowering_as_the_full_model():
     import numpy as np
 

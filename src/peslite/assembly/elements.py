@@ -21,7 +21,7 @@ import scipy.sparse as sp
 from ..solver.energy import Energetic, Port, StoragePort, spec_of
 from ..solver.model import (ConfigError, Empty, _complex, _parameter_type, _real,
                             OutputMethod, SolverCheck, SolverRegion, SpectralBound,
-                            _InlineProgram, _compile_straight_line, _public_fields,
+                            _IDENTIFIERS, _InlineProgram, _compile_straight_line, _public_fields,
                             _record_fields, record_type)
 from ..solver.netlist import (QUANTITIES, Capacitor, CurrentSource, Diode,
                               Element as NetlistElement, Inductor, Mode, Netlist, Node,
@@ -656,12 +656,11 @@ def _state_dimension(component: Any, name: str) -> int:
     return int(declared.get(name, 2 if isinstance(getattr(component.state, name), complex) else 1))
 
 
-_IDENTIFIERS = re.compile(r"\b[A-Za-z_]\w*\b")
 _ASSIGNMENT = re.compile(r"\s*([A-Za-z_]\w*)\s*=(?!=)\s*(.*)")
 
 
-def _live_statements(statements: Sequence[str], expressions: Sequence[str]) -> list[str]:
-    """Return generated statements needed by the requested expressions."""
+def _live_statements(statements: Sequence[str], expressions: Sequence[str]) -> tuple[list[str], set[str]]:
+    """Return the required statements and the external names they read."""
     used = {name for expression in expressions for name in _IDENTIFIERS.findall(expression)}
     kept = []
     for statement in reversed(statements):
@@ -676,7 +675,8 @@ def _live_statements(statements: Sequence[str], expressions: Sequence[str]) -> l
         used.discard(name)
         used.update(_IDENTIFIERS.findall(value))
         kept.append(statement)
-    return list(reversed(kept))
+    kept.reverse()
+    return kept, used
 
 
 class _BoundValue:
@@ -1617,12 +1617,11 @@ class Circuit:
     def _program_dependencies(self, program: tuple) -> tuple[str, ...]:
         """Circuit input fields read by one generated scalar program."""
         statements, _result, namespace, expressions = program
-        expressions = expressions or ()
-        active = "\n".join((*_live_statements(statements, expressions), *expressions))
+        _, used = _live_statements(statements, expressions or ())
         copied = self._copied_inputs()
         dependencies = set()
         for name, value in namespace.items():
-            if re.search(rf"\b{re.escape(name)}\b", active) is None:
+            if name not in used:
                 continue
             names = self._input_names(value, copied)
             if names is None:
@@ -1736,8 +1735,8 @@ class Circuit:
             return source[4:] if source.startswith("    ") else source
 
         body = self._copy_prelude(dependencies, namespace)
-        body.extend(bind(statement)
-                    for statement in _live_statements(statements, expressions or ()))
+        live, _ = _live_statements(statements, expressions or ())
+        body.extend(map(bind, live))
         return body, tuple(bind(expression) for expression in expressions or ()), namespace
 
     def _generated_method(
@@ -1764,12 +1763,7 @@ class Circuit:
             function = compiled
             setattr(self, name, MethodType(function, self))
         if inline:
-            identifiers = set(re.findall(r"\b[A-Za-z_]\w*\b", "\n".join(body)))
-            function._peslite_inline_program = _InlineProgram(
-                tuple(body), (), {
-                    key: value for key, value in namespace.items() if key in identifiers
-                }
-            )
+            function._peslite_inline_program = _InlineProgram.capture(body, (), namespace)
         elif hasattr(function, "_peslite_inline_program"):
             del function._peslite_inline_program
         function._peslite_atomic_equation = True
@@ -2889,16 +2883,9 @@ def _bind_standalone(component: Any, circuit: Circuit, outputs: Sequence[str]) -
                     (rename[key], value) for key, value in program.namespace.items()
                 )
 
-                def rewrite(source: str) -> str:
-                    source = re.sub(r"\bself\b", "_device_circuit", source)
-                    for key in sorted(rename, key=len, reverse=True):
-                        source = re.sub(
-                            rf"\b{re.escape(key)}\b", rename[key], source
-                        )
-                    return source
-
-                body.extend(rewrite(line) for line in program.statements)
-                values = tuple(rewrite(value) for value in program.results)
+                rename["self"] = "_device_circuit"
+                lines, values = program.substitute(rename)
+                body.extend(lines)
             else:
                 token = f"_device_stage_{index}"
                 namespace[token] = method
@@ -2912,12 +2899,7 @@ def _bind_standalone(component: Any, circuit: Circuit, outputs: Sequence[str]) -
             (f"{name}(self, t)", source),
         ))
         function = env[name]
-        identifiers = set(_IDENTIFIERS.findall("\n".join((*body, *values))))
-        function._peslite_inline_program = _InlineProgram(
-            tuple(body), values, {
-                key: value for key, value in namespace.items() if key in identifiers
-            },
-        )
+        function._peslite_inline_program = _InlineProgram.capture(body, values, namespace)
         return function
 
     produced: dict[str, list[str]] = {}
@@ -3365,7 +3347,7 @@ def lower(circuit_model: str, subsystems: Mapping[str, Any], connections: Mappin
 class _CircuitPlan:
     """Static state mapping and exact-column metadata of one assembled circuit."""
 
-    __slots__ = ("circuit", "local_to_model", "transform", "inverse", "states", "exact",
+    __slots__ = ("circuit", "local_to_model", "transform", "inverse", "states", "placement", "exact",
                  "skipped", "groups", "labels", "interface")
 
     def __init__(self, circuit: Circuit, local_to_model: np.ndarray,
@@ -3376,6 +3358,8 @@ class _CircuitPlan:
         self.local_to_model = local_to_model
         self.transform, self.inverse = transform, inverse  # None is the identity
         self.states, self.exact, self.skipped = states, exact, skipped
+        self.placement = (None if circuit.netlist._ordered and states.size == circuit.n_states
+                          else np.ix_(states, states))
         self.groups, self.labels, self.interface = tuple(groups), tuple(labels), frozenset(interface)
 
     def implicit_block(self):
@@ -3630,21 +3614,20 @@ def circuit_linear_blocks(circuits: Sequence[Circuit]):
 
 
 def _placed_linear_matrix(circuit: Circuit, matrix: np.ndarray) -> np.ndarray:
-    """Place a netlist or full-circuit matrix in the assembled circuit state coordinates."""
+    """Map both axes from netlist insertion order to assembled circuit coordinates."""
     plan = circuit._structure_plan
     if plan is None:
         raise RuntimeError("circuit_structure must run before linear matrix evaluation")
     matrix = np.asarray(matrix, dtype=float)
-    if matrix.shape == (circuit.n_states, circuit.n_states):
-        placed = matrix
-    elif matrix.shape == (plan.states.size, plan.states.size):
-        placed = np.zeros((circuit.n_states, circuit.n_states))
-        placed[np.ix_(plan.states, plan.states)] = matrix
-    else:
+    if matrix.shape != (plan.states.size, plan.states.size):
         raise ValueError("a circuit linear matrix does not match its state layout")
+    if plan.placement is not None:
+        placed = np.zeros((circuit.n_states, circuit.n_states))
+        placed[plan.placement] = matrix
+        matrix = placed
     if plan.transform is None:
-        return placed.copy() if placed is matrix else placed
-    return np.asarray(plan.inverse @ (placed @ plan.transform))
+        return matrix.copy() if plan.placement is None else matrix
+    return np.asarray(plan.inverse @ (matrix @ plan.transform))
 
 
 def _block_identity(n: int, blocks) -> sp.csr_matrix:

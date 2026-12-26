@@ -395,13 +395,11 @@ def test_large_numeric_stage_dependencies_follow_the_network_structure(
 
 def test_generated_equations_keep_only_statements_used_by_the_requested_values():
     statements = ["    a = f(t)", "    b = g(t)", "    c = 2.0 * a", "    d = b + c"]
-    assert _live_statements(statements, ["c + 1.0"]) == [
-        "    a = f(t)", "    c = 2.0 * a",
-    ]
-    assert _live_statements(statements, ["d"]) == statements
-    assert _live_statements(["    x, y = pair(t)"], ["1.0"]) == [
-        "    x, y = pair(t)",
-    ]
+    assert _live_statements(statements, ["c + 1.0"]) == (
+        ["    a = f(t)", "    c = 2.0 * a"], {"f", "t"},
+    )
+    assert _live_statements(statements, ["d"]) == (statements, {"f", "g", "t"})
+    assert _live_statements(["    x, y = pair(t)"], ["1.0"])[0] == ["    x, y = pair(t)"]
 
 
 def test_selected_scalar_outputs_follow_a_dynamic_transformer_mode():

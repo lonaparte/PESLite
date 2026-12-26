@@ -8,7 +8,7 @@ import pytest
 
 import peslite
 from peslite.assembly.syntax import from_dict
-from test_cpp_export import _compiler
+from test_cpp_parameters import _compile
 
 pytestmark = pytest.mark.long
 
@@ -63,19 +63,8 @@ def test_independent_switches_grow_locally_and_export_deterministically(tmp_path
 
 
 def test_independent_switch_clusters_match_the_python_run(tmp_path):
-    compiler = _compiler()
-    if compiler is None:
-        pytest.skip("no C++17 compiler installed")
     params = from_dict(_interleaved(4, t_end=0.0004))
-    project = tmp_path / "native"
-    peslite.export(params, "cpp", project)
-    executable = project / "peslite"
-    subprocess.run(
-        [compiler, "-O2", "-DNDEBUG", "-std=c++17", str(project / "peslite.cpp"),
-         "-o", str(executable)],
-        check=True,
-        timeout=30,
-    )
+    executable = _compile(params, tmp_path / "native", variables=())
     subprocess.run([str(executable), str(tmp_path / "cpp-output")], check=True, timeout=30)
     peslite.Simulation(params).run(out_dir=tmp_path / "python-output")
     for name in ("states.csv", "plant.csv"):
@@ -86,3 +75,25 @@ def test_independent_switch_clusters_match_the_python_run(tmp_path):
         actual = np.array([[float(row[key]) for key in columns] for row in native])
         expected = np.array([[float(row[key]) for key in columns] for row in python])
         np.testing.assert_allclose(actual, expected, rtol=2e-9, atol=2e-9, err_msg=name)
+
+
+def test_inline_and_table_networks_match_through_commutations(tmp_path, monkeypatch):
+    from peslite.assembly import cpp
+
+    tree = _interleaved(1, t_end=0.002)
+    tree["units"]["conv0"]["bridge"]["lower_controlled"] = False
+    tree["elements"]["load"]["r"] = 200.0
+    params = from_dict(tree)
+    for mode in ("inline", "table"):
+        if mode == "table":
+            monkeypatch.setattr(cpp, "_NETWORK_INLINE_BUDGET", 0)
+        project = tmp_path / mode
+        executable = _compile(params, project, variables=())
+        source = (project / "peslite.cpp").read_text(encoding="utf-8")
+        assert "_physical(" in source
+        assert ("physical_offsets" in source) == (mode == "table")
+        subprocess.run([executable, project / "output"], check=True, timeout=30)
+    for name in ("states.csv", "plant.csv"):
+        assert (tmp_path / "inline/output" / name).read_bytes() == (
+            tmp_path / "table/output" / name
+        ).read_bytes()
