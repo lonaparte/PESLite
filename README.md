@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-horizontal-lihua-transparent.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-horizontal-shizhu-transparent.svg">
-    <img src="https://raw.githubusercontent.com/lonaparte/PESLite/main/docs/assets/logo-horizontal-shizhu-transparent.svg" alt="PESLite" height="56">
+    <img src="https://raw.githubusercontent.com/lonaparte/PESLite/main/docs/assets/logo-horizontal-shizhu-transparent.svg" alt="PESLite" height="45">
   </picture>
 </h1>
 
