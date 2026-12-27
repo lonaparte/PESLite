@@ -5,11 +5,12 @@ on:
   pull_request:
     paths:
       - "src/peslite/gui/**"
-      - "src/peslite/addons/functions/__init__.py"
+      - "src/peslite/addons/addons.toml"
       - "src/peslite/addons/functions/legacy_yaml.py"
       - "packages/distributions.json"
       - "packages/gui/**"
       - "packages/distributions.py"
+      - "packages/web_site.*"
       - "tests/test_gui_*.py"
       - ".github/workflows/gui.yml"
   push:
@@ -17,11 +18,12 @@ on:
       - main
     paths:
       - "src/peslite/gui/**"
-      - "src/peslite/addons/functions/__init__.py"
+      - "src/peslite/addons/addons.toml"
       - "src/peslite/addons/functions/legacy_yaml.py"
       - "packages/distributions.json"
       - "packages/gui/**"
       - "packages/distributions.py"
+      - "packages/web_site.*"
       - "tests/test_gui_*.py"
       - ".github/workflows/gui.yml"
   workflow_dispatch:

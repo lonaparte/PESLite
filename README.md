@@ -1,14 +1,19 @@
-# PESLite
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-horizontal-lihua-transparent.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-horizontal-shizhu-transparent.svg">
+    <img src="https://raw.githubusercontent.com/lonaparte/PESLite/main/docs/assets/logo-horizontal-shizhu-transparent.svg" alt="PESLite" height="45">
+  </picture>
+</h1>
 
 **[Documentation](https://github.com/lonaparte/PESLite/wiki)**
 · **[PyPI](https://pypi.org/project/peslite/)**
 · **[Releases](https://github.com/lonaparte/PESLite/releases)**
 
-PESLite is an open-source, lightweight, multirate, and extensible power electronics simulator in
-Python. It provides time-domain simulation for power-electronic converters and converter-based
-systems—combining switching and averaged models, sampled control, event-driven operation,
-and flexible multi-time-scale numerical integration via readable simulation files and a Python
-API—designed as a deterministic simulation backend for LLM reasoning and verification.
+PESLite is an instant simulator for power electronics. It is deterministic, lightweight, and
+extensible, combining averaged and switching models with a wide range of solvers that support multirate,
+accelerated computation, all in an open-source Python environment with plain-text simulation files.
+It is designed for both engineers and AI agents.
 
 ## Features
 
@@ -117,6 +122,8 @@ python -m pytest
 Use `python -m pytest --run-long` for long numerical and compiler tests,
 `python -m pytest --run-ui` for graphical-interface tests, or
 `python -m pytest --run-full` for all three suites.
+
+We track planned work in [GitHub Issues](https://github.com/lonaparte/PESLite/issues).
 
 ## License
 

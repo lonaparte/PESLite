@@ -18,7 +18,9 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .assembly.addons import PROJECT_ADDONS
 from .assembly.syntax import Params, _load_case, _unit_items, dumps, to_dict
+from .defaults import DEFAULT_OUTPUT_DIRECTORY
 from .solver.model import ConfigError
 from .solver.simulation import Simulation, SimulationResult, json_value, validate_model
 
@@ -45,7 +47,7 @@ def _example_configs_dir() -> Path:
 
 
 _EXAMPLE_CONFIGS = _example_configs_dir()
-_RESULTS = Path.cwd() / "output"
+_RESULTS = Path.cwd() / DEFAULT_OUTPUT_DIRECTORY
 _CONFIG_SUFFIXES = (".pes",)
 
 
@@ -136,7 +138,7 @@ def _payload(command: str, *, config: str | Path | None = None, status: str = "o
     }
 
 
-def _summary_diagnostics(p: Params, summary: Mapping[str, Any]) -> list[dict[str, str]]:
+def _summary_diagnostics(summary: Mapping[str, Any]) -> list[dict[str, str]]:
     diagnostics = []
     diagnostics.extend({
         "severity": "warning",
@@ -146,7 +148,9 @@ def _summary_diagnostics(p: Params, summary: Mapping[str, Any]) -> list[dict[str
             f"but started at {item['actual']!r}"
         ),
     } for item in summary.get("initial_state_adjustments", ()))
-    for unit_name, _cfg in _unit_items(p.units):
+    units = dict.fromkeys(key.rpartition(".")[0] for key in summary
+                          if key.endswith((".trip_cause", ".alarms")))
+    for unit_name in units:
         trip_cause = summary.get(f"{unit_name}.trip_cause")
         alarms = summary.get(f"{unit_name}.alarms") or []
         messages = ([f"tripped: {trip_cause}"] if trip_cause else []) + list(alarms)
@@ -169,12 +173,26 @@ def _run_exit(summary: Mapping[str, Any]) -> tuple[int, str | None]:
     return 0, None
 
 
+def report_run(summary: Mapping[str, Any], wall: float, out: str | Path, detail: str) -> int:
+    """Print a finished run's warnings and completion line, and return its exit status.
+
+    ``detail`` says how it ran: its RHS evaluations, or the program that ran it.
+    """
+    for diagnostic in _summary_diagnostics(summary):
+        print(f"warning: {diagnostic['message']}", file=sys.stderr)
+    status = summary.get("status", "completed").replace("_", " ").title()
+    trip = ", tripped" if summary.get("tripped") else ""
+    print(f"{status}: t = {summary.get('t_stop', 0):.6g} s, wall = {wall:.1f} s, "
+          f"{detail}{trip}, output = {out}")
+    return _run_exit(summary)[0]
+
+
 def _run_outcome(config: Path, out: Path, result: SimulationResult) -> _CommandOutcome:
     summary = result.summary
     simulation_status = summary.get("status", "completed")
     reason = summary.get("stop_reason")
     code, error_code = _run_exit(summary)
-    diagnostics = _summary_diagnostics(result.params, summary)
+    diagnostics = _summary_diagnostics(summary)
     output = {
         "directory": _absolute(out),
         "summary": _absolute(out / "summary.json"),
@@ -248,6 +266,11 @@ def _ls_main(argv=None) -> int | _CommandOutcome:
 
 _BRIDGE_PRESETS = {"switching": ("fixed", "RK4"), "pwm_averaging": ("fixed", "RK4"),
                    "averaging": ("adaptive", "DP45")}
+
+
+def case_name(config: Path, model: str | None = None) -> str:
+    """Return the name of a case's results and exports: its file's, then its bridge model."""
+    return config.stem if model is None else f"{config.stem}-{model.replace('_', '-')}"
 
 
 def _command_parser(*args, **kwargs) -> argparse.ArgumentParser:
@@ -335,6 +358,23 @@ def _load_command_params(args, extra_overrides: Mapping[str, Any] | None = None
     return config, p.replace(**changes) if changes else p, model, interface_text
 
 
+def _add_run_arguments(ap):
+    ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
+    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                    help="stop after this much wall time")
+    ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT",
+                    help="stop after this many solver RHS evaluations")
+
+
+def _parse_run_args(ap, argv):
+    args = _parse_command_args(ap, argv)
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0.0):
+        ap.error("--timeout must be finite and positive")
+    if args.max_rhs is not None and args.max_rhs <= 0:
+        ap.error("--max-rhs must be positive")
+    return args
+
+
 def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     """Run a simulation file and save its states, summary and configured signals."""
     ap = _command_parser(
@@ -346,11 +386,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     ap.add_argument("--out", default=None,
                     help="output directory (default: output/<file name>, or "
                          "a bridge-mode suffix with --switching/--pwm-averaging/--averaging)")
-    ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
-    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
-                    help="stop after this much wall time")
-    ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT",
-                    help="stop after this many solver RHS evaluations")
+    _add_run_arguments(ap)
     ap.add_argument("--progress", action=argparse.BooleanOptionalAction, default=None,
                     help="show or hide the terminal progress bar")
     ap.add_argument("--watch", action="append", default=None, metavar="NAME",
@@ -386,13 +422,9 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
         plots.add_argument("--plot-no-grid", dest="grid", action="store_false", help="disable the background grid"),
         plots.add_argument("--plot-no-legend", dest="legend", action="store_false", help="disable the legend"),
     ]
-    args = _parse_command_args(ap, argv)
+    args = _parse_run_args(ap, argv)
 
     plot_options = {action.dest: getattr(args, action.dest) for action in presentation}
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0.0):
-        ap.error("--timeout must be finite and positive")
-    if args.max_rhs is not None and args.max_rhs <= 0:
-        ap.error("--max-rhs must be positive")
     if args.json and (args.progress is not None or args.watch):
         ap.error("--json cannot be combined with terminal progress options")
     if args.plot is None and any(plot_options[action.dest] != action.default for action in presentation):
@@ -421,8 +453,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
         except (ImportError, RuntimeError) as exc:
             ap.error(f"--plot: {exc}")
     sim = _assemble_command(p, config, args.json, interface_text)
-    suffix = "-" + model.replace("_", "-") if model is not None else ""
-    out = Path(args.out) if args.out else _RESULTS / f"{config.stem}{suffix}"
+    out = Path(args.out) if args.out else _RESULTS / case_name(config, model)
     reporter = None
     if args.report:
         try:
@@ -441,11 +472,6 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
         r = sim.result
     else:
         r = sim.run(out_dir=out, info={"config": str(config)}, name=config.stem, **limits)
-    s = r.summary
-    diagnostics = _summary_diagnostics(p, s)
-    if not args.json:
-        for diagnostic in diagnostics:
-            print(f"warning: {diagnostic['message']}", file=sys.stderr)
     if args.plot:
         output, plot_options["output"] = plot_options["output"], None
         if output:
@@ -457,14 +483,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
             ap.error(str(exc))
     if args.json:
         return _run_outcome(config, out, r)
-    t_stop = s.get("t_stop", 0)
-    status = s.get("status", "completed").replace("_", " ").title()
-    trip = ", tripped" if s.get("tripped") else ""
-    print(
-        f"{status}: t = {t_stop:.6g} s, wall = {r.wall_time:.1f} s, "
-        f"RHS = {r.n_rhs}{trip}, output = {out}"
-    )
-    return _run_exit(s)[0]
+    return report_run(r.summary, r.wall_time, out, f"RHS = {r.n_rhs}")
 
 
 def _assemble_command(p: Params, config: Path, json_output: bool,
@@ -534,7 +553,7 @@ def _create_main(argv=None) -> int | _CommandOutcome:
             ap.error("Python file names must be ASCII Python identifiers")
         kind = "component" if name.stem == "component" else "controller"
         template = templates / f"{kind}.py"
-        target = Path.cwd() / "PESaddons" / ("components" if kind == "component" else "control") / name
+        target = Path.cwd() / PROJECT_ADDONS / ("components" if kind == "component" else "control") / name
         replacements = ((f"Template{kind.title()}", class_name),
                         (f"template_{kind}", name.stem.lower()))
     try:
@@ -634,58 +653,73 @@ def _inspect_main(argv=None) -> int | _CommandOutcome:
     return 0
 
 
-def _export_main(argv=None) -> int | _CommandOutcome:
-    """Export a standalone C++ simulator or an Imperix ELF executable."""
+def export_arguments(argv=None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    """Parse the arguments of ``peslite export``."""
     ap = _command_parser(prog="peslite export", description=_export_main.__doc__)
     _add_configuration_arguments(ap)
     ap.add_argument("parameters", nargs="*", metavar="PARAM",
                     help="variable parameter path, common or all")
     ap.add_argument("--out", default=None, help="export directory")
     ap.add_argument("--run", action="store_true",
-                    help="compile and run the exported C++ simulator")
-    ap.add_argument("--imperix", action="store_true", help="export an Imperix ELF")
+                    help="run the exported C++ or WebAssembly simulator")
+    target = ap.add_mutually_exclusive_group()
+    target.add_argument("--wasm", dest="target", action="store_const", const="wasm",
+                        help="compile the simulator to WebAssembly using the WASI SDK")
+    target.add_argument("--imperix", dest="target", action="store_const", const="imperix",
+                        help="export an Imperix ELF")
     ap.add_argument("--imperix-config", metavar="FILE", help="ADC/PWM bindings; default: PESFILE.imperix.json")
     ap.add_argument("--imperix-sdk", metavar="DIRECTORY", help="installed official Imperix SDK")
     ap.add_argument("--imperix-source-only", action="store_true", help="generate sources without building an ELF")
     ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
     args = _parse_command_args(ap, argv)
-    if args.imperix and args.run:
-        ap.error("--run is available only for C++ export")
-    if not args.imperix and (args.imperix_config or args.imperix_sdk or args.imperix_source_only):
+    if args.target == "imperix" and args.run:
+        ap.error("--run is available for C++ and WebAssembly export")
+    if args.target != "imperix" and (args.imperix_config or args.imperix_sdk or args.imperix_source_only):
         ap.error("Imperix options require --imperix")
-    try:
-        config, p, model, interface_text = _load_command_params(args)
-    except FileNotFoundError as exc:
-        ap.error(str(exc))
+    return ap, args
+
+
+def export_case(args: argparse.Namespace) -> tuple[Path, Params, str, Any]:
+    """Load, assemble and export the case that ``peslite export`` arguments select.
+
+    Returns the simulation file, its parameters, the case's name and the export.
+    """
+    config, p, model, interface_text = _load_command_params(args)
     simulation = _assemble_command(p, config, args.json, interface_text)
-    suffix = "-" + model.replace("_", "-") if model is not None else ""
-    out = Path(args.out) if args.out else Path("export") / f"{config.stem}{suffix}"
-    export_format = "imperix" if args.imperix else "cpp"
+    name = case_name(config, model)
     options = {}
-    if args.imperix:
+    if args.target == "imperix":
         options = dict(target_config=args.imperix_config or config.with_suffix(".imperix.json"),
                        sdk=args.imperix_sdk, build=not args.imperix_source_only)
     try:
-        result = simulation.export(export_format, out, name=f"{config.stem}{suffix}",
+        result = simulation.export(args.target or "cpp", args.out or None, name=name,
                                    variables=args.parameters, **options)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         if args.json:
             raise _CommandFailure(4, "export_error", str(exc), config=config) from None
+        raise
+    if not args.json:
+        for item in result.diagnostics:
+            print("warning:", item["message"], file=sys.stderr)
+    return config, p, name, result
+
+
+def _export_main(argv=None) -> int | _CommandOutcome:
+    """Export a standalone C++ simulator, WebAssembly module or Imperix ELF executable."""
+    ap, args = export_arguments(argv)
+    try:
+        config, p, name, result = export_case(args)
+    except ConfigError:
+        raise
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         ap.error(str(exc))
-    diagnostics = [{"severity": item.get("severity", "warning"),
-                    "code": item.get("code", "export_warning"), "message": item["message"]}
-                   for item in result.diagnostics]
     run = None
     run_code, run_error = 0, None
     if args.run:
-        from .assembly.cpp import compile_source
-
-        run_out = _RESULTS / f"{config.stem}{suffix}"
+        run_out = _RESULTS / name
         try:
-            build = compile_source(result.files[0])
-            completed = subprocess.run(
-                [str(build.executable), str(run_out)], check=False
-            )
+            build = result.build()
+            completed = build.run(run_out)
             if completed.returncode:
                 raise RuntimeError(
                     f"exported simulator exited with code {completed.returncode}"
@@ -697,7 +731,6 @@ def _export_main(argv=None) -> int | _CommandOutcome:
                 raise _CommandFailure(4, "export_run_error", str(exc), config=config) from None
             ap.error(str(exc))
         run_code, error_code = _run_exit(summary)
-        diagnostics.extend(_summary_diagnostics(p, summary))
         run_error = (None if run_code == 0 else
                      {"code": error_code, "message": summary.get("stop_reason"), "path": None})
         run = {
@@ -707,7 +740,12 @@ def _export_main(argv=None) -> int | _CommandOutcome:
             "build_cache_hit": build.cache_hit,
         }
     if args.json:
-        output = {"directory": _absolute(out), "summary": None,
+        diagnostics = [{"severity": item.get("severity", "warning"),
+                        "code": item.get("code", "export_warning"), "message": item["message"]}
+                       for item in result.diagnostics]
+        if run is not None:
+            diagnostics.extend(_summary_diagnostics(summary))
+        output = {"directory": _absolute(result.out_dir), "summary": None,
                   "files": [_absolute(path) for path in result.files]}
         simulation = (None if run is None else {
             "status": summary.get("status", "completed"),
@@ -722,14 +760,12 @@ def _export_main(argv=None) -> int | _CommandOutcome:
             "export", config=config, status="ok" if run_code == 0 else "error",
             code=run_code, output=output, simulation=simulation,
             diagnostics=diagnostics, error=run_error,
-            export={"format": export_format, "run": run},
+            export={"format": args.target or "cpp", "run": run},
         ))
-    for diagnostic in diagnostics:
-        print("warning:", diagnostic["message"], file=sys.stderr)
     print("wrote", ", ".join(str(path) for path in result.files))
     if run is not None:
-        source = "cached" if build.cache_hit else "compiled"
-        print(f"ran {source} simulator; output: {run_out}")
+        report_run(summary, summary.get("wall_time", 0.0), run_out,
+                   f"{'cached' if build.cache_hit else 'compiled'} simulator")
     return run_code
 
 
@@ -766,13 +802,6 @@ def _debug_run_result(config: Path, run_dir: Path, report: Mapping[str, Any],
         debug={"status": status, "checks": report["checks"],
                "record": report.get("record") or None},
     ))
-
-
-def _validate_debug_limits(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0.0):
-        parser.error("--timeout must be finite and positive")
-    if args.max_rhs is not None and args.max_rhs <= 0:
-        parser.error("--max-rhs must be positive")
 
 
 def _stage_limits(parser: argparse.ArgumentParser, written: list[str], *, option: str,
@@ -812,6 +841,15 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
             raise ConfigError("the debug command requires the standard peslite installation") from None
         raise
 
+    def saved_run(args):
+        config, p, _model, interface_text = _load_command_params(args, {
+            "simulation.progress.enable": False,
+        })
+        source = debug_root(config, _RESULTS) / args.run
+        if source.is_symlink() or not source.is_dir():
+            raise ConfigError(f"unknown debug run ID: {args.run!r}")
+        return config, p, interface_text, source
+
     values = list(argv or ())
     history_command = values.pop(0) if values and values[0] in {"ls", "rm", "zoom", "loops"} else None
     if history_command == "loops":
@@ -837,11 +875,8 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
                         metavar="[STAGE=]FRACTION")
         ap.add_argument("--skip-events", action="store_true",
                         help="omit case events after the operating point")
-        ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
-        ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
-        ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
-        args = _parse_command_args(ap, values)
-        _validate_debug_limits(ap, args)
+        _add_run_arguments(ap)
+        args = _parse_run_args(ap, values)
         overshoot, stage_overshoot = _stage_limits(
             ap, args.overshoot, option="--overshoot", default=25.0,
             valid=lambda value: value >= 0.0,
@@ -851,12 +886,7 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
             valid=lambda value: 0.0 < value < 1.0,
         )
         try:
-            config, p, _model, interface_text = _load_command_params(args, {
-                "simulation.progress.enable": False,
-            })
-            source = debug_root(config, _RESULTS) / args.run
-            if source.is_symlink() or not source.is_dir():
-                raise ConfigError(f"unknown debug run ID: {args.run!r}")
+            config, p, interface_text, source = saved_run(args)
             directory, report = debug_loops(
                 config, p, interface_text, source, units=tuple(args.unit),
                 stage_names=tuple(args.stage), at=args.at, period=args.period,
@@ -899,18 +929,10 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
         ap.add_argument("--finding", help="finding ID; defaults to the run assessment primary")
         ap.add_argument("--before", type=float, metavar="SECONDS")
         ap.add_argument("--after", type=float, metavar="SECONDS")
-        ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
-        ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
-        ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
-        args = _parse_command_args(ap, values)
-        _validate_debug_limits(ap, args)
+        _add_run_arguments(ap)
+        args = _parse_run_args(ap, values)
         try:
-            config, p, _model, interface_text = _load_command_params(args, {
-                "simulation.progress.enable": False,
-            })
-            source = debug_root(config, _RESULTS) / args.run
-            if source.is_symlink() or not source.is_dir():
-                raise ConfigError(f"unknown debug run ID: {args.run!r}")
+            config, p, interface_text, source = saved_run(args)
             plan = zoom_plan(source, p, finding=args.finding,
                              before=args.before, after=args.after)
             run_dir, report = execute_debug(
@@ -989,11 +1011,8 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
                     help="observe a typed graph source or input; repeatable")
     ap.add_argument("--analysis", action="append", default=[], metavar="NAME",
                     help="add small_signal, or retain a named analysis configured in .pesdbg")
-    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
-    ap.add_argument("--max-rhs", type=int, default=None, metavar="COUNT")
-    ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
-    args = _parse_command_args(ap, values)
-    _validate_debug_limits(ap, args)
+    _add_run_arguments(ap)
+    args = _parse_run_args(ap, values)
     try:
         config, p, _model, interface_text = _load_command_params(args, {
             "simulation.progress.enable": False,
@@ -1057,11 +1076,8 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
 
 
 def _warning_diagnostics(caught) -> list[dict[str, str]]:
-    return [{
-        "severity": "warning",
-        "code": "warning",
-        "message": str(item.message),
-    } for item in caught]
+    messages = dict.fromkeys(str(item.message) for item in caught)
+    return [{"severity": "warning", "code": "warning", "message": text} for text in messages]
 
 
 def _error_outcome(command: str, code: int, error_code: str, message: str, *,
@@ -1109,25 +1125,17 @@ def _json_command(command: str, invoke: Callable[[], int | _CommandOutcome]) -> 
 def main(argv=None) -> int:
     """Create, run, list, validate, inspect, export or debug a PESLite simulation."""
     values = list(sys.argv[1:] if argv is None else argv)
-    commands = {"run", "ls", "create", "validate", "inspect", "export", "debug"}
-    explicit_command = bool(values and values[0] in commands)
-    command = values.pop(0) if explicit_command else "run"
-    json_output = "--json" in values
-    if command == "run":
-        invoke = lambda: _run_main(values, prog="peslite run" if explicit_command else "peslite")
-    elif command == "ls":
-        invoke = lambda: _ls_main(values)
-    elif command == "validate":
-        invoke = lambda: _validate_main(values)
-    elif command == "inspect":
-        invoke = lambda: _inspect_main(values)
-    elif command == "create":
-        invoke = lambda: _create_main(values)
-    elif command == "debug":
-        invoke = lambda: _debug_main(values)
-    else:
-        invoke = lambda: _export_main(values)
-    if json_output:
+    commands = {
+        "run": _run_main, "ls": _ls_main, "create": _create_main, "validate": _validate_main,
+        "inspect": _inspect_main, "export": _export_main, "debug": _debug_main,
+    }
+    explicit = bool(values and values[0] in commands)
+    command = values.pop(0) if explicit else "run"
+
+    def invoke():
+        return commands[command](values) if explicit else _run_main(values, prog="peslite")
+
+    if "--json" in values:
         return _json_command(command, invoke)
     try:
         return int(invoke())

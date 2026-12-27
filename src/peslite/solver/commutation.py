@@ -170,9 +170,11 @@ class Commutation:
                 trial, upper_margin = self._trial(
                     t, target, state.copy(), guarded, located, max_step=max_step,
                 )
+            left = None
             if upper_margin < 0.0:
                 upper_checkpoint = _accepted_checkpoint()
                 lower, upper = origin_t, target
+                left = origin_state
                 if lower_margin is None:
                     lower_margin = self._margin(lower, origin_state, guarded, located)
                 bisect_next = False
@@ -202,7 +204,7 @@ class Commutation:
                         upper, upper_margin, trial = middle, margin, value
                         upper_checkpoint = candidate_checkpoint
                     else:
-                        lower, lower_margin = middle, margin
+                        lower, lower_margin, left = middle, margin, value
                     if interpolated:
                         # Verify the opposite side of an interpolated zero in time, rather than
                         # accepting a small residual (a valid guard may have a zero plateau).
@@ -218,15 +220,19 @@ class Commutation:
                                 upper, upper_margin, trial = adjacent, margin, value
                                 upper_checkpoint = candidate_checkpoint
                             else:
-                                lower, lower_margin = adjacent, margin
+                                lower, lower_margin, left = adjacent, margin, value
                 _accepted_restore(upper_checkpoint)
                 target = upper
+                # Only a resolved continuous crossing bounds the projection error.
+                tolerance = commutation_tolerance(upper)
+                if lower_margin < 0.0 or upper - lower > tolerance or scheduled <= upper + tolerance:
+                    left = None
                 for index, direction, commutates in guarded:
                     if not commutates and direction * trial[index] < 0.0:
                         trial[index] = 0.0
             state = trial
             if self.commutating and (upper_margin < 0.0 or scheduled <= target):
-                state = self._settle(target, state)
+                state = self._settle(target, state, left)
             if target == t1:
                 return state
             stalled = stalled + 1 if target - t <= commutation_tolerance(t) else 0
@@ -313,7 +319,7 @@ class Commutation:
                 margin = value
         return float(margin)
 
-    def _settle(self, t: float, state: NDArray[np.float64]) -> NDArray[np.float64]:
+    def _settle(self, t: float, state: NDArray[np.float64], left=None) -> NDArray[np.float64]:
         """Dispatch every due schedule and invalid mode at the same physical boundary.
 
         Scheduled and located guards share this path, including the initial boundary and events
@@ -344,10 +350,15 @@ class Commutation:
                 scheduled = sub in self._scheduled and float(sub.next_commutation_time()) <= due
                 if changed and not scheduled and sub.commutation_margin() >= 0.0:
                     continue
-                sub.commutate(t)
+                locate = getattr(sub, "commutate_located", None)
+                if left is not None and locate is not None:
+                    locate(t, left)
+                else:
+                    sub.commutate(t)
                 state[:] = self.model.get_initial_values()
                 changed = True
                 commutated = True
+            left = None
         names = sorted(self.model.name_of(sub) for sub in pending)
         raise CommutationError(
             f"t = {t:.12g} s: {names} commutated {self.max_transitions} times without time "

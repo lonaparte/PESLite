@@ -5,6 +5,7 @@
   "version": "0.6.0",
   "private": true,
   "publisher": "peslite",
+  "icon": "icon-shizhu-128.png",
   "license": "AGPL-3.0-only",
   "repository": { "type": "git", "url": "https://github.com/lonaparte/PESLite.git" },
   "engines": {

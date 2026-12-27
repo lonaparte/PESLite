@@ -18,6 +18,7 @@ from .magcomponent import (
     _magnetic_description,
     _validate_magnetic_config,
     _validate_winding_names,
+    _winding_energy_rate,
 )
 from .magcomponent import inductance_modes
 from ...solver import Bag, ConfigError, OutputMethod, Port, directional_derivative
@@ -394,16 +395,7 @@ class TabulatedEnergyLaw:
     ) -> float:
         return self._evaluate(flux_linkage)[0]
 
-    @staticmethod
-    def stored_energy_rate(
-        _t: float,
-        _flux_linkage: np.ndarray,
-        currents: np.ndarray,
-        _state: Mapping[str, float],
-        flux_rate: np.ndarray,
-        _state_rate: Mapping[str, float],
-    ) -> float:
-        return float(currents @ flux_rate)
+    stored_energy_rate = staticmethod(_winding_energy_rate)
 
 
 class TabulatedMagneticLaw:
@@ -456,16 +448,7 @@ class TabulatedMagneticLaw:
     ) -> float:
         return float(self._energy_integral(flux_linkage[0]) - self._energy_origin)
 
-    @staticmethod
-    def _stored_energy_rate(
-        _t: float,
-        _flux_linkage: np.ndarray,
-        currents: np.ndarray,
-        _state: Mapping[str, float],
-        flux_rate: np.ndarray,
-        _state_rate: Mapping[str, float],
-    ) -> float:
-        return float(currents @ flux_rate)
+    _stored_energy_rate = staticmethod(_winding_energy_rate)
 
 def _numeric_vector(values: Any, size: int, label: str) -> np.ndarray:
     try:

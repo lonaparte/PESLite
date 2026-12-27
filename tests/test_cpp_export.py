@@ -17,7 +17,7 @@ import yaml
 
 import peslite
 from conftest import EXAMPLES
-from peslite.assembly.syntax import from_dict, to_dict
+from peslite.assembly.syntax import from_dict, read_tree, to_dict
 from peslite.components import Bag, Port
 from peslite.assembly.elements import Element
 from peslite.solver import BlackBoxSubsystem
@@ -197,6 +197,90 @@ def _run_generated(params, project: Path, compiler: str, *, variables=()):
     subprocess.run([str(executable), str(cpp_out)], check=True)
     peslite.Simulation(params).run(out_dir=python_out)
     return source, cpp_out, python_out
+
+
+@pytest.mark.parametrize("case", ["port-injection", "series-port-injection", "reference-signal",
+                                  "gfl"])
+def test_native_time_signals_match_python(tmp_path, case):
+    compiler = _compiler()
+    if not compiler:
+        pytest.skip("a C++17 compiler is required")
+    tree = read_tree(EXAMPLES / f"{case}-example.pes")
+    tree["simulation"]["t_end"] = 0.004
+    tree["simulation"]["output"].update(precision=17, signals=True)
+    if case == "gfl":
+        tree["events"] = {}
+        tree["units"]["vsc"]["bridge"] = {"model": "averaging"}
+        tree["simulation"]["solver"] = {"type": "fixed", "method": "rk4", "dt": 1e-5}
+        tree["elements"] = {"stimulus": {
+            "type": "port_injection", "kind": "current", "bus": "pcc", "axis": "q",
+            "amplitude": 5.0, "frequency": 75.0, "frame_frequency": 50.0,
+            "tones": [120.0], "tone_amplitudes": [2.0], "tone_phases": [0.3],
+        }}
+        tree["signals"] = {"profile": {"time": [0.0, 0.001, 0.003],
+                                       "value": [1.0, 1.01, 0.99], "interpolation": "pchip"}}
+        tree["units"]["vsc"]["ctrl"]["references"] = {"vdc_ref_pu": "signals.profile"}
+    if case == "reference-signal":
+        tree["events"] = {"override": {"type": "set", "t": 0.003,
+                                       "set": {"units.converter.ctrl.references.duty": 0.3}}}
+    _, native, python = _run_generated(from_dict(tree), tmp_path / case, compiler,
+                                       variables=("common",))
+    for path in python.glob("*.csv"):
+        expected = np.genfromtxt(path, delimiter=",", names=True)
+        actual = np.genfromtxt(native / path.name, delimiter=",", names=True)
+        assert actual.dtype.names == expected.dtype.names
+        for column in expected.dtype.names:
+            np.testing.assert_allclose(actual[column], expected[column], rtol=2e-8, atol=2e-8,
+                                       err_msg=f"{path.name}: {column}")
+
+
+@pytest.mark.parametrize(("outside", "error"), [
+    ("error", "outside the table interval"), ("linear", "controller references.duty"),
+])
+def test_native_reference_limits_follow_runtime_duration(tmp_path, outside, error):
+    compiler = _compiler()
+    if not compiler:
+        pytest.skip("a C++17 compiler is required")
+    tree = read_tree(EXAMPLES / "reference-signal-example.pes")
+    tree["signals"]["duty_profile"] = {"time": [0.0, 0.001], "value": [0.3, 0.8],
+                                       "extrapolation": outside}
+    tree["simulation"]["t_end"] = 0.0005
+    _, native, _ = _run_generated(from_dict(tree), tmp_path / "table", compiler,
+                                   variables=("simulation.t_end",))
+    command = [native.parent / "peslite", native, "--set"]
+    subprocess.run([*command, "simulation.t_end=0.001"], check=True)
+    failed = subprocess.run([*command, "simulation.t_end=0.002"], capture_output=True, text=True)
+    assert failed.returncode != 0 and error in failed.stderr
+
+
+def test_native_reference_table_boundaries(tmp_path):
+    from peslite.assembly.cpp import _REFERENCE_TABLE, _RUNTIME_SUPPORT, _reference_table
+    from peslite.solver import TableSignal
+    from peslite.solver.timing import TIME_EPS
+
+    compiler = _compiler()
+    if not compiler:
+        pytest.skip("a C++17 compiler is required")
+    tables = [TableSignal([0.25, 0.5, 1.0], [1.0, -0.5, 2.0], repeat=repeat,
+                          interpolation=mode, extrapolation=outside)
+              for mode in ("linear", "zero_order_hold", "cubic", "pchip")
+              for outside in ("hold", "zero", "linear") for repeat in (True, False)]
+    tables.append(TableSignal([0.5], [2.0]))
+    times = (0.0, 0.25, 0.3, 0.5 - TIME_EPS / 2, 0.5, 0.65, 1.0, 1.25, 2.5)
+    source = tmp_path / "tables.cpp"
+    executable = tmp_path / "tables"
+    lines = ["#include <algorithm>", "#include <cmath>", "#include <iostream>",
+             "#include <stdexcept>", "#include <string_view>", f"constexpr double time_eps = {TIME_EPS};",
+             _RUNTIME_SUPPORT, _REFERENCE_TABLE, "int main() {", "std::cout.precision(17);",
+             f"const double times[] = {{{', '.join(map(str, times))}}};"]
+    for i, table in enumerate(tables):
+        lines += [_reference_table(f"r{i}", table),
+                  f"for (auto t : times) std::cout << r{i}(t) << std::endl;"]
+    source.write_text("\n".join([*lines, "}"]), encoding="utf-8")
+    subprocess.run([compiler, "-std=c++17", str(source), "-o", str(executable)], check=True)
+    values = subprocess.check_output([executable], text=True)
+    np.testing.assert_allclose(np.fromstring(values, sep=" "),
+                               [table(t) for table in tables for t in times], atol=1e-14, rtol=1e-14)
 
 
 def _quick(mode: str):
@@ -543,7 +627,7 @@ def test_native_continuous_control_feedback_checks_convergence(tmp_path):
                                         subsystems={}, linearisations=0)
     source, native, python = _run_generated(from_dict(tree), tmp_path / "feedback", compiler)
     generated = source.read_text()
-    assert "if (!control_converged) throw" in generated
+    assert "if (!control_converged) fail(" in generated
     assert "class CsvStream" in generated and "CsvStream states" in generated
     actual, expected = _final_csv(native / "states.csv"), _final_csv(python / "states.csv")
     np.testing.assert_allclose(list(actual.values()), list(expected.values()),
@@ -631,8 +715,16 @@ def test_native_loaded_example_regulates_power_across_the_load_step(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "wpt-load-example.pes")
+    params = peslite.load(EXAMPLES / "wpt-load-example.pes", **{"simulation.output.precision": 17})
     _, native, python = _run_generated(params, tmp_path / "load-example", compiler)
+    actual, expected = (
+        np.genfromtxt(directory / "ctrl.charger.primary.csv", delimiter=",", names=True,
+                      deletechars="") for directory in (native, python)
+    )
+    assert expected["power"][0] == pytest.approx(500.0)
+    for channel in ("t", "power", "PowerControl.power", "modulation", "duty"):
+        np.testing.assert_allclose(actual[channel], expected[channel], rtol=2e-7, atol=2e-8,
+                                   err_msg=channel)
     for output in (native, python):
         with (output / "plant.csv").open(newline="") as stream:
             rows = list(csv.DictReader(stream))
@@ -1392,7 +1484,8 @@ def test_cpp_export_rejects_an_already_run_simulation(tmp_path):
         simulation.export("cpp", tmp_path / "export")
 
 
-def test_generated_cpp_runtime_parameters(tmp_path):
+@pytest.mark.parametrize("flags", [(), ("-fno-exceptions",)], ids=["default", "no-exceptions"])
+def test_generated_cpp_runtime_parameters(tmp_path, flags):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
@@ -1403,7 +1496,7 @@ def test_generated_cpp_runtime_parameters(tmp_path):
         "units.vsc.ctrl.references.p_ref_pu",
     ])
     executable = project / "peslite"
-    subprocess.run([compiler, "-O3", "-DNDEBUG", "-std=c++17",
+    subprocess.run([compiler, "-O3", "-DNDEBUG", "-std=c++17", *flags,
                     str(project / "peslite.cpp"), "-o", str(executable)], check=True)
 
     listed = subprocess.run([executable, "--list-params"], check=True,
@@ -1450,8 +1543,9 @@ def test_generated_cpp_runtime_parameters(tmp_path):
     viewed_output = project / "viewed-output"
     viewed_run = subprocess.run([
         executable, "--config", viewed,
-        "--set", "simulation.t_end=0.205", "--out", viewed_output,
-    ], capture_output=True, text=True)
+        "--set", "simulation.t_end=0.204", "--set", "-", "--out", viewed_output,
+    ], input="simulation.t_end=0.201\n" * 1500 + "simulation.t_end=0.205\n",
+       capture_output=True, text=True)
     assert viewed_run.returncode == 0
     assert to_dict(peslite.load(viewed_output / "simulation.pes")) == to_dict(configured_params)
 
@@ -1461,6 +1555,21 @@ def test_generated_cpp_runtime_parameters(tmp_path):
     )
     assert rejected.returncode == 1
     assert "parameter 'units.vsc.ctrl.references.q_ref_pu' is not variable" in rejected.stderr
+
+    rejected = subprocess.run([executable, "--set", "-"], input="simulation.t_end=1\nunknown=2\n",
+                              capture_output=True, text=True)
+    assert rejected.returncode == 1
+    assert "parameter 'unknown' is not variable" in rejected.stderr
+
+    for value in ("abc", "1.0x", "1e500", "1e-500", "''"):
+        rejected = subprocess.run([executable, "--set", f"simulation.t_end={value}"],
+                                  capture_output=True, text=True)
+        assert rejected.returncode == 1
+        assert rejected.stderr.startswith("peslite: invalid numeric value")
+
+    rejected = subprocess.run([executable, "--out", config], capture_output=True, text=True)
+    assert rejected.returncode == 1
+    assert "cannot create output directory" in rejected.stderr
 
 
 def test_output_stages_share_symbolic_network_elimination(monkeypatch, tmp_path):
@@ -1486,3 +1595,44 @@ def test_output_stages_share_symbolic_network_elimination(monkeypatch, tmp_path)
     })
     peslite.export(params, "cpp", tmp_path)
     assert 0 < counts["factorizations"] < counts["traces"]
+
+
+def test_source_phasor_cache_returns_the_uncached_waveform(tmp_path, monkeypatch):
+    """Each AC source reuses its last exact angle; the run is bit-identical without the cache."""
+    from peslite.assembly import cpp
+
+    compiler = _compiler()
+    if compiler is None:
+        pytest.skip("a C++17 compiler is required")
+    params = peslite.load(EXAMPLES / "gfl-example.pes").replace(**{
+        "simulation.t_end": 0.004,
+        "units.vsc.bridge.model": "switching",
+        "events.connect_vsc.t": 0.0,
+        "events.connect_vsc.ramp": 0.0,
+    })
+
+    def run(name):
+        project = tmp_path / name
+        peslite.export(params, "cpp", project)
+        executable = project / "peslite"
+        subprocess.run([compiler, "-O2", "-DNDEBUG", "-std=c++17", str(project / "peslite.cpp"),
+                        "-o", str(executable)], check=True, timeout=120)
+        subprocess.run([str(executable), "--out", str(tmp_path / f"{name}-output")],
+                       check=True, timeout=60)
+        return (project / "peslite.cpp").read_text(encoding="utf-8")
+
+    cached = run("cached")
+    assert "LastValue<Complex> waveform_0" in cached
+    assert "waveform_0.evaluate(" in cached
+    monkeypatch.setattr(
+        cpp._ModelGenerator, "source_output_lines",
+        lambda self, source: [f"{self.value(source.output, field)} = {value.code};"
+                              for field, value in self._source_equations(source).items()],
+    )
+    assert "waveform_0.evaluate(" not in run("direct")
+    tables = sorted(path.name for path in (tmp_path / "cached-output").glob("*.csv"))
+    assert "states.csv" in tables
+    assert tables == sorted(path.name for path in (tmp_path / "direct-output").glob("*.csv"))
+    for name in tables:
+        assert ((tmp_path / "cached-output" / name).read_bytes()
+                == (tmp_path / "direct-output" / name).read_bytes())

@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Literal, Mapping, Optional, Sequence
 import numpy as np
 
 from ...assembly.syntax import _parameterized, register_unit_type, unit_type
-from ...assembly.system import _UnitAssembly, _assemble_unit, _part
+from ...assembly.system import _UnitAssembly, _assemble_unit
 from ...assembly.elements import GROUND, Element, resolve_endpoints
 from ...components.pwm import PhaseClock
 from ...solver import Bag, ConfigError, Empty, OutputMethod, Port, StoragePort
@@ -32,6 +32,18 @@ __all__ = [
 ]
 
 SIDES = ("primary", "secondary")
+
+
+def _winding_energy_rate(
+    _t: float,
+    _flux_linkage: np.ndarray,
+    currents: np.ndarray,
+    _state: Mapping[str, float],
+    flux_rate: np.ndarray,
+    _state_rate: Mapping[str, float],
+) -> float:
+    """Return electrical power entering a conservative magnetic winding law."""
+    return float(currents @ flux_rate)
 
 
 def two_winding_modes(primary: Any, secondary: Any, mutual: Any):
@@ -120,16 +132,7 @@ class LinearEnergyLaw:
         return float(0.5 * np.asarray(flux_linkage, dtype=float)
                      @ self.currents(t, flux_linkage, state))
 
-    @staticmethod
-    def stored_energy_rate(
-        _t: float,
-        _flux_linkage: np.ndarray,
-        currents: np.ndarray,
-        _state: Mapping[str, float],
-        flux_rate: np.ndarray,
-        _state_rate: Mapping[str, float],
-    ) -> float:
-        return float(currents @ flux_rate)
+    stored_energy_rate = staticmethod(_winding_energy_rate)
 
 def _validate_winding_names(winding_names: Any) -> tuple[str, ...]:
     names = tuple(winding_names)
@@ -1399,7 +1402,7 @@ class _WPTSignals:
 
 def _assemble_wpt(name: str, cfg: Any, system: "System",
                   parts: Mapping[str, Any]) -> _UnitAssembly:
-    if _part(parts, name) is not None:
+    if parts.get(name) is not None:
         raise ConfigError(
             f"parts.{name}: a composite WPT unit is assembled from its primary and secondary parts"
         )

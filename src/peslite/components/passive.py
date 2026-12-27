@@ -14,6 +14,27 @@ __all__ = ["Passive", "SeriesRLC", "ParallelRLC", "RLBranch", "Capacitor", "Resi
 class Passive(Element):
     """Common two-terminal behavior of passive electrical elements."""
 
+    class Params:
+        type: str
+        bus: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        bus1: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        bus2: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+        r: float | None = field(
+            default=None,
+            metadata={"quantity": "resistance", "bind": "R",
+                      "presence_structural": True, "minimum": 0.0},
+        )
+        l: float | None = field(
+            default=None,
+            metadata={"quantity": "inductance", "aliases": ("x_pu",),
+                      "bind": "L", "presence_structural": True, "minimum": 0.0},
+        )
+        c: float | None = field(
+            default=None,
+            metadata={"quantity": "capacitance", "bind": "C",
+                      "presence_structural": True, "minimum": 0.0},
+        )
+
     Output = record_type("PassiveOutput", ("i", "u", "power"))
     outputs_need_inputs: ClassVar[bool] = False
     equation_fields = {"breaker_open": "breaker_open"}
@@ -25,13 +46,13 @@ class Passive(Element):
     ),)
     zero_absent: ClassVar[str] = ""
 
+    def _value(self, name, value):
+        return None if value == 0.0 and name.upper() in self.zero_absent else value
+
     def __init__(self, R: float | None, L: float | None, C: float | None, *,
                  i0: complex | float, u0: complex | float,
                  phases: int, breakable: bool) -> None:
-        R, L, C = (
-            None if name in self.zero_absent and value == 0.0 else value
-            for name, value in zip("RLC", (R, L, C))
-        )
+        R, L, C = map(self._value, "RLC", (R, L, C))
         self.power_scale, self.zero, initial_i = _phase_convention(phases, i0)
         _scale, _zero, initial_u = _phase_convention(phases, u0)
         self.R, self.L, self.C = R, L, C
@@ -59,10 +80,7 @@ class Passive(Element):
         self.breaker_open = False
 
     def set_parameters(self, **values) -> bool:
-        return super().set_parameters(**{
-            name: None if name.upper() in self.zero_absent and value == 0.0 else value
-            for name, value in values.items()
-        })
+        return super().set_parameters(**{k: self._value(k, v) for k, v in values.items()})
 
     def open_breaker(self) -> None:
         self.breaker_open = True
@@ -92,23 +110,10 @@ class Passive(Element):
 class SeriesRLC(Passive):
     """A series connection containing any nonempty combination of R, L and C."""
 
-    class Params:
-        bus: str | None = field(default=None, metadata={"connection": True, "runtime": False})
-        bus1: str | None = field(default=None, metadata={"connection": True, "runtime": False})
-        bus2: str | None = field(default=None, metadata={"connection": True, "runtime": False})
+    class Params(Passive.Params):
         r: float = field(
             default=0.0,
             metadata={"quantity": "resistance", "bind": "R", "minimum": 0.0},
-        )
-        l: float | None = field(
-            default=None,
-            metadata={"quantity": "inductance", "aliases": ("x_pu",),
-                      "bind": "L", "presence_structural": True, "minimum": 0.0},
-        )
-        c: float | None = field(
-            default=None,
-            metadata={"quantity": "capacitance", "bind": "C",
-                      "presence_structural": True, "minimum": 0.0},
         )
 
     type = "series_rlc"
@@ -147,25 +152,8 @@ class SeriesRLC(Passive):
 class ParallelRLC(Passive):
     """A parallel connection containing any nonempty combination of R, L and C."""
 
-    class Params:
-        bus: str | None = field(default=None, metadata={"connection": True, "runtime": False})
-        bus1: str | None = field(default=None, metadata={"connection": True, "runtime": False})
-        bus2: str | None = field(default=None, metadata={"connection": True, "runtime": False})
-        r: float | None = field(
-            default=None,
-            metadata={"quantity": "resistance", "bind": "R",
-                      "presence_structural": True, "minimum": 0.0},
-        )
-        l: float | None = field(
-            default=None,
-            metadata={"quantity": "inductance", "aliases": ("x_pu",),
-                      "bind": "L", "presence_structural": True, "minimum": 0.0},
-        )
-        c: float | None = field(
-            default=None,
-            metadata={"quantity": "capacitance", "bind": "C",
-                      "presence_structural": True, "minimum": 0.0},
-        )
+    class Params(Passive.Params):
+        pass
 
     type = "parallel_rlc"
 

@@ -159,6 +159,21 @@ def test_overlay_reuses_parameter_replacement_and_the_typed_control_graph():
     }
 
 
+def test_reference_event_keeps_frozen_loops_and_refreshes_input_probes():
+    params = _short_params().replace(events={
+        "step": {"type": "set", "t": 0.0002, "set": {"units.vsc.ctrl.references.iq_ref_pu": 0.1}},
+    })
+    plan = _bypass(policy="freeze", probes={"reference": "vsc.CurrentLoop.iq_ref"})
+    simulation = peslite.Simulation(prepare_debug(params, plan).params)
+    graph = simulation.unit().ctrl.graph
+    initial = graph.nodes["CurrentLoop"].get_state()
+    assert graph.probe_values(None)["reference"] == 0.0
+    simulation.run(out_dir=None)
+    assert graph.probe_values(None)["reference"] == 0.1
+    assert "CurrentLoop" not in graph.updated
+    assert graph.nodes["CurrentLoop"].get_state() == initial
+
+
 def test_frozen_equation_loop_compiles_in_continuous_control_graph():
     params = peslite.load(MODEL, **{
         "simulation.t_end": 0.0005,

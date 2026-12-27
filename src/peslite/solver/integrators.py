@@ -1,7 +1,7 @@
 """The solver interface ``solver(f, t0, t1, y0) -> SolverStep`` and the single-rate integrators.
 
 Fixed-step explicit Runge-Kutta (Euler, Heun, RK4), fixed-step implicit trapezoidal and Radau,
-SciPy's adaptive methods and a built-in Dormand-Prince RK5(4) all land exactly on the interval end.
+SciPy's adaptive methods, DP45 and exponential Rosenbrock all land exactly on the interval end.
 RK4 runs on Python floats when ``f``'s
 object offers ``rhs_list(t, v)``, with the same result as on arrays; on a non-finite value the
 interval is recomputed on arrays.
@@ -26,11 +26,12 @@ from numpy.typing import NDArray
 from ..defaults import (DEFAULT_SOLVER_ATOL, DEFAULT_SOLVER_MAX_STEP, DEFAULT_SOLVER_RTOL,
                         DEFAULT_SOLVER_WARM_START)
 from .model import ConfigError, SpectralBound, _component_plan, commutation_tolerance
-from .netlist import FORMS as CIRCUIT_MODELS, _lru
+from .netlist import FORMS as CIRCUIT_MODELS, _DENSE_GROUP, _lru
 
 __all__ = ["RHS", "SolverStep", "Solver", "FIXED_METHODS", "ADAPTIVE_METHODS", "EXPLICIT_FIXED_METHODS",
            "IMPLICIT_FIXED_METHODS", "IMPLICIT_ADAPTIVE_METHODS", "CIRCUIT_MODELS", "TABLEAUS", "combine",
            "canonical_method", "integrator", "make_solver", "FixedStepSolver", "AdaptiveSolver", "DormandPrince45", "AutoSolver",
+           "ExponentialSolver", "phi_action", "phi_matrices",
            "ImplicitSolver", "LinearSystem", "Structure", "linear_system", "ModeJacobian",
            "subintervals"]
 
@@ -159,7 +160,8 @@ class _Advancing:
 EXPLICIT_FIXED_METHODS = ("euler", "heun", "RK4")
 IMPLICIT_FIXED_METHODS = ("trapezoidal", "radau")
 FIXED_METHODS = EXPLICIT_FIXED_METHODS + IMPLICIT_FIXED_METHODS
-ADAPTIVE_METHODS = ("RK23", "RK45", "DOP853", "radau", "BDF", "LSODA", "DP45", "auto")
+ADAPTIVE_METHODS = ("RK23", "RK45", "DOP853", "radau", "BDF", "LSODA", "DP45", "auto",
+                    "exponential")
 IMPLICIT_ADAPTIVE_METHODS = ("radau", "BDF", "LSODA")
 MULTISTEP_ADAPTIVE_METHODS = ("BDF", "LSODA")
 
@@ -234,7 +236,9 @@ def integrator(method: str, dt: float, rtol: float = DEFAULT_SOLVER_RTOL,
     if method == "DP45":
         return DormandPrince45(rtol, atol, max_step)
     if method == "auto":
-        return AutoSolver(rtol, atol, max_step, warm_start, model=model)
+        return AutoSolver(rtol, atol, max_step, model=model)
+    if method == "exponential":
+        return ExponentialSolver(rtol, atol, max_step, linear_system(model, exact=False))
     if method in IMPLICIT_FIXED_METHODS and not adaptive:
         return ImplicitSolver(dt, method, rtol, atol, linear_system(model))
     return AdaptiveSolver(method, rtol, atol, max_step, warm_start, model=model)
@@ -339,6 +343,7 @@ class Structure:
                  labels: Sequence[str] = ()) -> None:
         self.groups = [np.asarray(g, dtype=np.intp) for g in groups if len(g)]
         self.interface = np.asarray(interface, dtype=np.intp)
+        self.networks = ()
         self.labels = list(labels) if labels else [f"group {k}" for k in range(len(self.groups))]
 
     @classmethod
@@ -391,6 +396,12 @@ def _coupled(J: NDArray[np.float64], rows: NDArray[np.intp], cols: NDArray[np.in
     return bool(np.any(np.abs(J[np.ix_(rows, cols)]) > 1e-6 * scale[:, None]))
 
 
+def _affine_direction(n: int) -> NDArray[np.float64]:
+    """A fixed direction with no zero entry for probing affine Jacobian columns (generated C++
+    uses the same values)."""
+    return np.array([0.5 + math.fmod(0.6180339887498949 * (j + 1), 1.0) for j in range(n)])
+
+
 def _same(a: NDArray[np.float64], b: NDArray[np.float64]) -> bool:
     scale = max(float(np.max(np.abs(a), initial=0.0)), float(np.max(np.abs(b), initial=0.0)))
     return float(np.max(np.abs(a - b), initial=0.0)) <= _PROBE_RTOL * scale + 1e-300
@@ -413,20 +424,26 @@ class LinearSystem:
         self.mode_key = mode_key
         self.exact_blocks = exact_blocks
         self.J: Optional[NDArray[np.float64]] = None
+        # Take a column as the secant over a unit-scale increment where it agrees with the tangent:
+        # exact for a state entering affinely, which an exponential step needs to be exact.
+        self.affine_columns = False
+        self.nonaffine = np.zeros(0, dtype=bool)  # finite-difference columns that failed that test
         self.n_rhs = 0
         self.n_jacobians = 0  # Jacobian columns formed by finite differences
         self.n_factorizations = 0
         self._blocks: list[_Block] = []
         self._factors: dict[Any, Any] = {}
         self._parts: dict[Any, Any] = {}  # per-group factorizations, reused while their entries hold
+        self._network = None
         self._mode: Any = None
-        self._modes: "OrderedDict[Any, NDArray[np.float64]]" = OrderedDict()
+        # Per exact mode identity: the Jacobian and its ``nonaffine`` columns.
+        self._modes: "OrderedDict[Any, tuple[NDArray[np.float64], NDArray[np.bool_]]]" = OrderedDict()
         self._exact = np.zeros(0, dtype=bool)
 
     # ---------------------------------------------------------------- Jacobian
     def invalidate(self) -> None:
         """Forget every Jacobian and factorization (parameters changed)."""
-        self.J = None
+        self.J = self._network = None
         self._factors.clear()
         self._parts.clear()
         self._mode = None
@@ -446,6 +463,7 @@ class LinearSystem:
             parts.append(self.structure.interface)
         self._blocks = [_Block(cols, n, seed) for seed, cols in enumerate(parts)]
         self._exact = np.zeros(n, dtype=bool)
+        self.nonaffine = np.zeros(n, dtype=bool)
 
     def _refresh_exact(self, *, clear: bool = False) -> bool:
         """Place exact netlist blocks into ``J``; return whether any stored coefficient changed."""
@@ -480,16 +498,48 @@ class LinearSystem:
         return changed
 
     def _columns(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64],
-                 cols: NDArray[np.intp]) -> NDArray[np.float64]:
+                 cols: NDArray[np.intp], *, tangent: bool = False) -> NDArray[np.float64]:
+        """Finite-difference columns; ``tangent`` skips the affinity test of known nonaffine ones."""
         out = np.empty((y.size, cols.size))
         dy = _increment(y)
+        affine_test = self.affine_columns and not tangent
         for k, j in enumerate(cols):
             yp = y.copy()
             yp[j] += dy[j]
-            out[:, k] = (f(t, yp) - f0) / dy[j]
-        self.n_rhs += cols.size
+            shifted = f(t, yp)
+            out[:, k] = (shifted - f0) / dy[j]
+            if affine_test:
+                wide = max(abs(float(y[j])), 1.0)
+                yp[j] = y[j] + wide
+                secant = (f(t, yp) - f0) / wide
+                rounding = 4.0 * _UNIT_ROUNDOFF * (np.abs(f0) + np.abs(shifted)) / dy[j]
+                affine = bool(np.all(np.abs(secant - out[:, k])
+                                     <= _AFFINE_COLUMN_RTOL * (np.abs(secant) + np.abs(out[:, k]))
+                                     + rounding))
+                if affine:
+                    out[:, k] = secant
+                self.nonaffine[j] = not affine
+        calls = cols.size * (2 if affine_test else 1)
+        self.n_rhs += calls
         self.n_jacobians += cols.size
         return out
+
+    def _bind_networks(self, f, t, y, f0, *, direct=False):
+        """Only Newton's matrix partition depends on network size."""
+        plans = [p for p in self.structure.networks if direct or p.states.size > _DENSE_GROUP]
+        if not plans:
+            return False
+        indices, topologies = zip(*(plan.implicit_block() for plan in plans))
+        if any(top.gauge_singular for top in topologies):
+            return False
+        key = topologies, self.mode_key() if self.mode_key is not None else None
+        if self._network is not None and self._network[0] == key:
+            return True
+        rest = np.setdiff1d(np.arange(y.size), np.concatenate(indices))
+        columns = self._columns(f, t, y, f0, rest) if rest.size else None
+        self._network = key, indices, rest, columns
+        self._factors.clear()
+        return True
 
     def ensure(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64]) -> None:
         """Form the Jacobian at ``(t, y)`` unless one is held."""
@@ -500,7 +550,8 @@ class LinearSystem:
             self._refresh_exact()
             return
         if mode is not None and mode in self._modes:
-            self.J = self._modes[mode].copy()
+            J, nonaffine = self._modes[mode]
+            self.J, self.nonaffine = J.copy(), nonaffine.copy()
             for block in self._blocks:
                 block.touch()
             self._refresh_exact()
@@ -516,6 +567,10 @@ class LinearSystem:
 
     def update(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64]) -> None:
         """The iteration stopped contracting: find the current topology or form ``J`` again."""
+        if self._network is not None:
+            self._network = None
+            self._bind_networks(f, t, y, f0)
+            return
         if self.J is None:
             return self.ensure(f, t, y, f0)
         self._refresh_exact()
@@ -536,10 +591,39 @@ class LinearSystem:
         if mode is None or self.J is None:
             return
         self._mode = mode
-        self._modes[mode] = self.J.copy()
+        self._modes[mode] = self.J.copy(), self.nonaffine.copy()
         self._modes.move_to_end(mode)
         while len(self._modes) > _MODE_CACHE:
             self._modes.popitem(last=False)
+
+    def verify_affine(self, f: RHS, t: float, y: NDArray[np.float64],
+                      f0: NDArray[np.float64]) -> bool:
+        """Compare the affine finite-difference columns with one wide secant along a fixed
+        direction and form them again at ``(t, y)`` if a held coefficient changed them; whether
+        they changed. The mode identity leaves out continuously varying coefficients."""
+        columns = np.flatnonzero(~self._exact & ~self.nonaffine)
+        if not columns.size:
+            return False
+        direction = np.zeros(y.size)
+        direction[columns] = _affine_direction(y.size)[columns]
+        wide = max(1.0, float(np.max(np.abs(y[columns]))))
+        probe = (f(t, y + wide * direction) - f0) / wide
+        self.n_rhs += 1
+        if _same(probe, self.J @ direction):
+            return False
+        self.J[:, columns] = self._columns(f, t, y, f0, columns)
+        self._store_mode(self.mode_key() if self.mode_key is not None else None)
+        return True
+
+    def refresh_nonaffine(self, f: RHS, t: float, y: NDArray[np.float64],
+                          f0: NDArray[np.float64]) -> bool:
+        """Form again at ``(t, y)`` the finite-difference columns which did not enter affinely;
+        whether there were any."""
+        columns = np.flatnonzero(self.nonaffine)
+        if not columns.size:
+            return False
+        self.J[:, columns] = self._columns(f, t, y, f0, columns, tangent=True)
+        return True
 
     def lookup(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64]) -> bool:
         """Probe every block; take a changed one from its cache or form it. Whether any changed."""
@@ -687,6 +771,36 @@ class _ShiftFactor:
         return x
 
 
+class _NetworkShift:
+    """Eliminate the remaining states first. Their equations do not read network states."""
+
+    def __init__(self, shift, owner):
+        (topologies, _mode), indices, self.rest, columns = owner._network
+        self.solvers = [(index, top.shifted_state_solver(shift))
+                        for index, top in zip(indices, topologies)]
+        owner.n_factorizations += len(self.solvers)
+        if self.rest.size:
+            factor, self.solve_rest = _lu_backend()
+            self.coupling = shift * columns
+            self.lu = factor(np.eye(self.rest.size) - self.coupling[self.rest], check_finite=False)
+            owner.n_factorizations += 1
+
+    def solve(self, r):
+        x = np.empty_like(r)
+        if self.rest.size:
+            x[self.rest] = self.solve_rest(self.lu, r[self.rest], check_finite=False)
+            r = r + self.coupling @ x[self.rest]
+        for index, solve in self.solvers:
+            x[index] = solve(r[index])
+        return x
+
+    def step(self, r, inputs):
+        x, dx = np.empty_like(r), np.empty_like(r)
+        for (index, solve), source in zip(self.solvers, inputs):
+            x[index], dx[index] = solve(r[index], source)
+        return x, dx
+
+
 class _Factor:
     """Diagonalize a real RK tableau and solve once per real mode or conjugate pair.
 
@@ -722,9 +836,8 @@ class _Factor:
                 # Eigenvectors have arbitrary phases. Pair them before transforming real residuals.
                 vectors[:, partner] = vectors[:, stage].conjugate()
                 shift = h * value
-            factor = _ShiftFactor(
-                J, structure, shift, owner, (h, method, factor_index)
-            )
+            factor = (_NetworkShift(shift, owner) if owner._network is not None else
+                      _ShiftFactor(J, structure, shift, owner, (h, method, factor_index)))
             factor_index += 1
             if partner is None:
                 self.real.append((stage, factor))
@@ -763,9 +876,30 @@ class ImplicitSolver(_Advancing):
         self.linear = linear if linear is not None else linear_system()
         self._A, self._c, self._e0 = _TABLEAUX[method]
         self.n_rhs = 0
+        self._endpoint = None
 
     def parameters_changed(self) -> None:
+        self._endpoint = None
         self.linear.invalidate()
+
+    def _direct_inputs(self, model):
+        plans = self.linear.structure.networks
+        if self.method == "trapezoidal" and sum(p.states.size for p in plans) == model.n_states:
+            inputs = [p.step_inputs(model) for p in plans]
+            if all(inputs):
+                return inputs
+        return None
+
+    def _continue_network(self, f, t, y):
+        """Reuse the last direct derivative only if the equations and inputs still match."""
+        previous, time, state, rates, inputs, network = self._endpoint
+        self._endpoint = None
+        if (f != previous or t != time or network is not self.linear._network
+                or not np.array_equal(y, state)):
+            return None, None
+        if all(read.unchanged(t) for read in inputs):
+            return rates, inputs
+        return None, None
 
     def advance(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64], *,
                 max_step: float = math.inf) -> SolverStep:
@@ -776,28 +910,62 @@ class ImplicitSolver(_Advancing):
         y = np.array(y0, dtype=float)
         lin = self.linear
         before = lin.n_rhs
-        f0 = f(t0, y)
-        self.n_rhs += 1
-        lin.ensure(f, t0, y, f0)
-        for k in range(n):
-            y, f0 = self._step(f, t0 + k * h, y, h, f0, 0)
+        f0 = inputs = None
+        if self._endpoint is not None:
+            f0, inputs = self._continue_network(f, t0, y)
+        if f0 is None:
+            f0 = f(t0, y)
+            self.n_rhs += 1
+            model = getattr(f, "__self__", None)
+            network = False
+            if (lin.structure is not None and lin.structure.networks and model is not None
+                    and f == getattr(model, "rhs", None)):
+                inputs = self._direct_inputs(model)
+                network = lin._bind_networks(f, t0, y, f0, direct=inputs is not None)
+            if not network:
+                inputs = None
+                if lin._network is not None:
+                    lin.invalidate()
+                lin.ensure(f, t0, y, f0)
+        # Recover nominal grid steps lost to timestamp subtraction. A genuine
+        # shorter interval keeps its own step and factorization.
+        nominal = min(self.dt, max_step)
+        span = t1 - t0
+        if (abs(span - n * nominal) <= max(math.ulp(t0), math.ulp(t1))
+                and math.isclose(span, n * nominal, rel_tol=1e-12)):
+            h = nominal
+        direct = lin.factor(h, self.method).real[0][1] if inputs else None
+        start = t0
+        for k in range(1, n + 1):
+            end = t1 if k == n else t0 + k * h
+            if direct is None:
+                y, f0 = self._step(f, start, end, y, h, f0, 0)
+            else:
+                y, f0 = direct.step(y + (h * 0.5) * f0, [read(end) for read in inputs])
+                _accepted(end, y)
+            start = end
+        if direct is not None:
+            self._endpoint = f, t1, y.copy(), f0, inputs, lin._network
         self.n_rhs += lin.n_rhs - before
         return SolverStep(t1, y, self.n_rhs)
 
-    def _step(self, f: RHS, t: float, y: NDArray[np.float64], h: float, f0: NDArray[np.float64],
-              depth: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    def _step(self, f: RHS, t: float, end: float, y: NDArray[np.float64], h: float,
+              f0: NDArray[np.float64], depth: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        # Both implicit tableaus have a final stage at the exact step boundary.
+        times = [t + c * h for c in self._c[:-1]] + [end]
         for _attempt in range(2):
-            result = self._newton(f, t, y, h, f0)
+            result = self._newton(f, times, y, h, f0)
             if result is not None:
-                _accepted(t + h, result[0])
+                _accepted(end, result[0])
                 return result
             self.linear.update(f, t, y, f0)
         if depth >= _MAX_SPLITS:
             raise RuntimeError(f"{self.method}: the Newton iteration does not converge at t = {t:.12g} s")
-        y_mid, f_mid = self._step(f, t, y, 0.5 * h, f0, depth + 1)
-        return self._step(f, t + 0.5 * h, y_mid, 0.5 * h, f_mid, depth + 1)
+        mid = t + 0.5 * h
+        y_mid, f_mid = self._step(f, t, mid, y, 0.5 * h, f0, depth + 1)
+        return self._step(f, mid, end, y_mid, 0.5 * h, f_mid, depth + 1)
 
-    def _newton(self, f: RHS, t: float, y: NDArray[np.float64], h: float,
+    def _newton(self, f: RHS, times: list[float], y: NDArray[np.float64], h: float,
                 f0: NDArray[np.float64]) -> Optional[tuple[NDArray[np.float64], NDArray[np.float64]]]:
         A, c, e0 = self._A, self._c, self._e0
         s = c.size
@@ -807,7 +975,7 @@ class ImplicitSolver(_Advancing):
         scale = _NEWTON_SCALE * (self.atol + self.rtol * np.maximum(np.abs(y), np.abs(y + Z[-1])))
         previous = None
         for _ in range(_NEWTON_ITERATIONS):
-            F = np.array([f(t + c[i] * h, y + Z[i]) for i in range(s)])
+            F = np.array([f(t, y + Z[i]) for i, t in enumerate(times)])
             self.n_rhs += s
             G = Z - h * (A @ F) - explicit
             dZ = -factor.solve(G)
@@ -859,11 +1027,12 @@ class ModeJacobian:
         return self.linear.J.copy()
 
 
-def linear_system(model: Any = None) -> LinearSystem:
-    """Use the assembled state partition when supplied, otherwise one dense block."""
+def linear_system(model: Any = None, *, exact: bool = True) -> LinearSystem:
+    """Use the assembled state partition when supplied, otherwise one dense block; ``exact=False``
+    measures every column on the right-hand side instead of taking the netlist's exact blocks."""
     structure = getattr(model, "linear_structure", None)
     mode_key = getattr(model, "linear_mode_key", None)
-    exact_blocks = getattr(model, "linear_blocks", None)
+    exact_blocks = getattr(model, "linear_blocks", None) if exact else None
     return LinearSystem(
         structure() if callable(structure) else None,
         cache=True,
@@ -1504,69 +1673,468 @@ class DormandPrince45(_Advancing):
         return SolverStep(t1, np.asarray(y), self.n_rhs)
 
 
-class AutoSolver(_Advancing):
-    """Use DP45 until its stage estimates detect stiffness, then use adaptive Radau.
+# ---------------------------------------------------------------- exponential integration
 
-    The existing DP45 stages supply the stiffness estimate. Returning to DP45 uses the Jacobian
-    already computed by Radau; neither decision runs a second model or probes extra RHS values.
+# The largest ||A||_1 for which the degree-m Taylor polynomial of exp(A) has a backward error below
+# unit roundoff (Al-Mohy and Higham, SIAM J. Sci. Comput. 33 (2011), Table 3.1; Higham, Functions of
+# Matrices, Table A.3).
+_TAYLOR_THETA = (
+    (1, 2.29e-16), (2, 2.58e-8), (3, 1.39e-5), (4, 3.40e-4), (5, 2.40e-3), (6, 9.07e-3),
+    (7, 2.38e-2), (8, 5.00e-2), (9, 8.96e-2), (10, 1.44e-1), (11, 2.14e-1), (12, 3.00e-1),
+    (13, 4.00e-1), (14, 5.14e-1), (15, 6.41e-1), (16, 7.81e-1), (17, 9.31e-1), (18, 1.09),
+    (19, 1.26), (20, 1.44), (21, 1.62), (22, 1.82), (23, 2.01), (24, 2.22), (25, 2.43),
+    (26, 2.64), (27, 2.86), (28, 3.08), (29, 3.31), (30, 3.54), (35, 4.7), (40, 6.0), (45, 7.2),
+    (50, 8.5), (55, 9.9),
+)
+_UNIT_ROUNDOFF = 2.0 ** -53
+_PHI_TERMS = 16  # Taylor terms of phi_k at a scaled argument with ||A||_1 <= 1/2: remainder < 1e-18
+_PHI_SCALED_NORM = 0.5
+_EXPONENTIAL_ORDER = 3  # exprb32 uses phi_1, phi_2 and phi_3
+_EXPONENTIAL_CACHE = 8
+# A correction bounded below this fraction of the smallest tolerance is neither formed nor added.
+_NEGLIGIBLE_CORRECTION = 1e-3
+# An interior Gauss node avoids sampling the same phase at whole multiples of a period.
+_DRIFT_NODE = 0.5 - math.sqrt(3.0) / 6.0
+_AFFINE_COLUMN_RTOL = 1e-7
+# Python pays about one microsecond-scale dispatch per NumPy product whatever its size; in
+# multiply-adds that is this many, which the choice between the Taylor action (many small
+# products) and dense phi matrices (few large ones) adds per product. Generated C++ has no such cost.
+_PYTHON_PRODUCT_OVERHEAD = 3.0e4
+
+
+def taylor_plan(norm: float) -> tuple[int, int]:
+    """The Taylor degree and number of sub-steps for ``||A||_1``: as few sub-steps as the largest
+    tabulated degree allows, then the smallest degree whose bound covers each sub-step."""
+    if not math.isfinite(norm):
+        raise FloatingPointError("the linearized step has a non-finite matrix norm")
+    if norm <= 0.0:
+        return 0, 1
+    steps = max(1, math.ceil(norm / _TAYLOR_THETA[-1][1]))
+    part = norm / steps
+    low, high = 0, len(_TAYLOR_THETA) - 1
+    while low < high:  # the first bound at least ``part``
+        middle = (low + high) // 2
+        if _TAYLOR_THETA[middle][1] >= part:
+            high = middle
+        else:
+            low = middle + 1
+    return _TAYLOR_THETA[low][0], steps
+
+
+def _power_of_two_at_least(value: float) -> float:
+    """``2**-k`` with ``2**k`` the smallest power of two not below ``value > 1``."""
+    mantissa, exponent = math.frexp(value)
+    return math.ldexp(1.0, -(exponent if mantissa > 0.5 else exponent - 1))
+
+
+def phi_action(J: NDArray[np.float64], h: float,
+               vectors: Sequence[Optional[NDArray[np.float64]]]) -> NDArray[np.float64]:
+    """Return ``sum_k h**k phi_k(h J) vectors[k]`` with ``phi_0 = exp``; ``None`` is a zero vector.
+
+    The terms are the first block of ``exp(A) [vectors[0]; e_p / eta]`` for one augmented matrix
+    ``A = [[hJ, eta V], [0, S]]`` with ``V = [h^p v_p, ..., h v_1]`` and ``S`` the nilpotent shift.
+    Its truncated Taylor series is applied ``s`` times at ``1/s`` of the step, with the degree and
+    ``s`` taken from the 1-norm (Al-Mohy and Higham 2011); a sub-step ends early once two terms
+    in a row are below unit roundoff of the sum. The result is accurate for any ``||hJ||``; the
+    number of products grows with it.
+    """
+    J = np.asarray(J, dtype=float)
+    n = J.shape[0]
+    order = len(vectors) - 1
+    total = np.zeros(n) if vectors[0] is None else np.array(vectors[0], dtype=float)
+    columns = [None if vectors[k] is None else h ** k * np.asarray(vectors[k], dtype=float)
+               for k in range(order, 0, -1)]
+    scaled_norm = h * float(np.abs(J).sum(axis=0).max(initial=0.0))
+    norms = [0.0 if column is None else float(np.abs(column).sum()) for column in columns]
+    coupling = max(norms, default=0.0)
+    reference = max(scaled_norm, 1.0)
+    eta = _power_of_two_at_least(coupling / reference) if coupling > reference else 1.0
+    norm = max([scaled_norm] + [eta * value + (c > 0) for c, value in enumerate(norms)])
+    degree, steps = taylor_plan(norm)
+    shift = [0.0] * order
+    if order:
+        shift[-1] = 1.0 / eta
+    for _ in range(steps):
+        term, coefficients = total.copy(), shift.copy()
+        previous = float(np.abs(term).max(initial=0.0))
+        for j in range(1, degree + 1):
+            product = h * (J @ term)
+            reciprocal = 1.0 / (steps * j)
+            # Each multiplication by the nilpotent shift removes one coefficient.
+            if coefficients:
+                for coefficient, column in zip(coefficients, columns):
+                    if coefficient and column is not None:
+                        product += (eta * coefficient) * column
+                coefficients = [value * reciprocal for value in coefficients[1:]]
+                for c, value in enumerate(coefficients):
+                    shift[c] += value
+            term = product * reciprocal
+            total += term
+            current = float(np.abs(term).max(initial=0.0))
+            if (not coefficients
+                    and previous + current <= _UNIT_ROUNDOFF * float(np.abs(total).max(initial=0.0))):
+                break
+            previous = current
+    return total
+
+
+def phi_matrices(J: NDArray[np.float64], h: float, order: int) -> list[NDArray[np.float64]]:
+    """Return ``[phi_0(hJ), ..., phi_order(hJ)]``.
+
+    The Taylor series is summed at ``hJ / 2**q`` with a 1-norm of at most one half and carried back
+    by the modified squaring ``phi_k(2A) = 2**-k [phi_0(A) phi_k(A) + sum_{j=1..k} phi_j(A)/(k-j)!]``
+    (Skaflestad and Wright 2009). The cost grows with ``log ||hJ||`` only.
+    """
+    J = np.asarray(J, dtype=float)
+    n = J.shape[0]
+    scaled = h * J
+    norm = float(np.abs(scaled).sum(axis=0).max(initial=0.0))
+    if not math.isfinite(norm):
+        raise FloatingPointError("the linearized step has a non-finite matrix norm")
+    squarings = math.ceil(math.log2(norm / _PHI_SCALED_NORM)) if norm > _PHI_SCALED_NORM else 0
+    scaled = scaled / 2.0 ** squarings
+    powers = [np.eye(n)]
+    for _ in range(_PHI_TERMS - 1):
+        powers.append(powers[-1] @ scaled)
+    phis = [sum(power / math.factorial(i + k) for i, power in enumerate(powers))
+            for k in range(order + 1)]
+    for _ in range(squarings):
+        phis = [(phis[0] @ phis[k] + sum((phis[j] / math.factorial(k - j) for j in range(1, k + 1)),
+                                         np.zeros((n, n)))) / 2.0 ** k
+                for k in range(order + 1)]
+    return phis
+
+
+def phi_costs(J: NDArray[np.float64], h: float, order: int = _EXPONENTIAL_ORDER,
+              overhead: float = 0.0) -> tuple[float, float]:
+    """Estimated multiply-adds of one Taylor action and of the dense phi matrices for ``hJ``;
+    ``overhead`` is added per matrix product."""
+    n = J.shape[0]
+    norm = h * float(np.abs(J).sum(axis=0).max(initial=0.0))
+    degree, steps = taylor_plan(max(norm, 1.0) + 1.0)
+    action = degree * steps * (np.count_nonzero(J) + n * (order + 1) + overhead)
+    squarings = math.ceil(math.log2(norm / _PHI_SCALED_NORM)) if norm > _PHI_SCALED_NORM else 0
+    products = _PHI_TERMS - 1 + squarings * (order + 1)
+    dense = (products * (n ** 3 + overhead)
+             + _PHI_TERMS * (order + 1) * n ** 2)
+    return float(action), float(dense)
+
+
+def phi3_bound(x: float) -> float:
+    """A bound on ``||phi_3(A)||`` whenever ``||A|| <= x``: ``phi_3(x) <= e^x / 6`` for ``x >= 0``,
+    every Taylor coefficient of ``phi_3`` being positive and at most that of ``e^x / 6``."""
+    return math.exp(x) / 6.0 if x < 700.0 else math.inf
+
+
+class ExponentialSolver(_Advancing):
+    """Adaptive third-order exponential Rosenbrock method with an embedded second-order solution.
+
+    With ``J`` the Jacobian, ``v`` the explicit time derivative of ``f`` and
+    ``g(t, y) = f(t, y) - J y - v t`` (Hochbruck, Ostermann and Schweitzer 2009, exprb32)::
+
+        U     = y + h phi_1(hJ) f(t, y) + h^2 phi_2(hJ) v
+        D     = g(t + h, U) - g(t, y)
+        y_new = U + 2 h phi_3(hJ) D            (error estimate: the correction itself)
+
+    For a right-hand side affine in the state and time between boundaries, such as a switched
+    linear circuit with held inputs, ``D`` vanishes: each step is that interval's exact solution
+    whatever the stiffness, and the controller lengthens the step to the whole interval. Elsewhere
+    ``D`` measures the nonlinearity and time variation the linear step left out, and the usual
+    error control shortens it. Nothing tests the model for linearity or stiffness beforehand.
+
+    The Jacobian comes from the shared linear system with every column a finite difference on the
+    integrated RHS: a wide secant where it agrees with the tangent, exact for an affine state; the
+    other columns are formed again at every step. ``D`` also serves as the remaining checks, so
+    none costs an evaluation while it vanishes: a held coefficient may have changed a cached affine
+    column only if ``D`` is not negligible on an interval's first step, and only then is one secant
+    probe spent on them; the explicit time derivative is formed again only once ``D`` is not
+    negligible after a step without one. The ``phi`` functions use the cheaper of two evaluations
+    accurate to rounding: a Taylor action on the vectors, whose cost grows with ``||hJ||``, or dense
+    matrices by modified squaring, whose cost grows with ``log ||hJ||`` and which are kept per
+    Jacobian and step length for repeated intervals.
     """
 
     def __init__(self, rtol: float = DEFAULT_SOLVER_RTOL,
                  atol: float = DEFAULT_SOLVER_ATOL,
                  max_step: float = DEFAULT_SOLVER_MAX_STEP,
-                 warm_start: bool = DEFAULT_SOLVER_WARM_START, *, model=None) -> None:
+                 linear: Optional[LinearSystem] = None, safety: float = 0.9) -> None:
+        self.rtol, self.atol, self.max_step, self.safety = rtol, atol, max_step, safety
+        self.linear = linear if linear is not None else LinearSystem(cache=True)
+        self.linear.affine_columns = True
+        self._h: float | None = None
+        self._dense: "OrderedDict[tuple[float, bytes], list[NDArray[np.float64]]]" = OrderedDict()
+        self._steady = False  # the last interior time probe saw no change
+        self.n_rhs = 0
+        self.n_steps = 0
+        self.n_rejected = 0
+        # The last step: whether it was exact (no correction) and its ``h ||J||_1``.
+        self.exact = True
+        self.scaled_norm = 0.0
+
+    def parameters_changed(self) -> None:
+        """A parameter event can change both the Jacobian and the time dependence."""
+        self.linear.invalidate()
+        self._steady = False
+
+    def _phi(self, J: NDArray[np.float64], h: float,
+             vectors: Sequence[Optional[NDArray[np.float64]]]) -> NDArray[np.float64]:
+        """``sum_k h^k phi_k(hJ) vectors[k]`` by the cheaper exact evaluation."""
+        if self.scaled_norm <= 1.0:
+            return phi_action(J, h, vectors)
+        key = (h, J.tobytes())
+        matrices = self._dense.get(key)
+        if matrices is None:
+            action, dense = phi_costs(J, h, overhead=_PYTHON_PRODUCT_OVERHEAD)
+            if dense >= action:
+                return phi_action(J, h, vectors)
+            matrices = phi_matrices(J, h, _EXPONENTIAL_ORDER)
+            self._dense[key] = matrices
+            while len(self._dense) > _EXPONENTIAL_CACHE:
+                self._dense.popitem(last=False)
+        else:
+            self._dense.move_to_end(key)
+        total = np.zeros(J.shape[0])
+        for k, vector in enumerate(vectors):
+            if vector is not None:
+                total = total + h ** k * (matrices[k] @ vector)
+        return total
+
+    def _drift(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64],
+               h: float) -> Optional[NDArray[np.float64]]:
+        """Differentiate the quadratic through the start, an interior point and the end at fixed y.
+
+        A local slope and the endpoint alone can both miss a whole oscillation. The interior
+        sample also detects held inputs without another evaluation at the end.
+        """
+        c = _DRIFT_NODE
+        change = f(t + c * h, y) - f0
+        self.n_rhs += 1
+        self._steady = not np.any(change)
+        if self._steady:
+            return None
+        self.n_rhs += 1
+        return (change / c - c * (f(t + h, y) - f0)) / ((1 - c) * h)
+
+    def _step(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64],
+              h: float, first: bool = False) -> tuple[NDArray[np.float64], float]:
+        """One exprb32 step: the new state and its scaled error estimate. ``first`` marks the first
+        step at an interval's start, where a held coefficient may have changed a cached column."""
+        before = self.linear.n_rhs
+        # States entering nonlinearly get their Jacobian columns at this point; affine ones are exact.
+        self.linear.refresh_nonaffine(f, t, y, f0)
+        self.n_rhs += self.linear.n_rhs - before
+        # Without a time derivative last time, try the step without one: D then includes the time
+        # variation over the step, so a negligible D also shows that leaving it out was negligible.
+        drift_known = not self._steady
+        drift = self._drift(f, t, y, f0, h) if drift_known else None
+        columns_known = not first
+        while True:
+            J = self.linear.J
+            self.scaled_norm = h * float(np.abs(J).sum(axis=0).max(initial=0.0))
+            first_terms = self._phi(J, h, [None, f0] if drift is None else [None, f0, drift])
+            stage = y + first_terms
+            nonlinear = f(t + h, stage) - f0 - J @ first_terms
+            if drift is not None:
+                nonlinear = nonlinear - h * drift
+            self.n_rhs += 1
+            # ||2h phi_3(hJ) D|| <= 2h phi_3(h||J||_1) ||D||_1: skip a correction that cannot matter.
+            bound = 2.0 * h * float(np.abs(nonlinear).sum()) * phi3_bound(self.scaled_norm)
+            floor = float(np.min(self.atol + self.rtol * np.abs(stage), initial=math.inf))
+            if bound <= _NEGLIGIBLE_CORRECTION * floor:
+                self.exact = True
+                return stage, bound / floor
+            # The bound grows like exp(h ||J||_1) and says nothing for a stiff step: form the
+            # correction, which is also the error estimate, and take a negligible one as exact.
+            correction = self._phi(J, h, [None, None, None, (2.0 / (h * h)) * nonlinear])
+            y1 = stage + correction
+            scale = self.atol + self.rtol * np.maximum(np.abs(y), np.abs(y1))
+            err = float(np.max(np.abs(correction) / scale)) if correction.size else 0.0
+            self.exact = err <= _NEGLIGIBLE_CORRECTION
+            if self.exact:
+                return y1, err
+            # D matters: only now find out which part of the linear model it reflects.
+            if not drift_known:
+                drift_known = True
+                drift = self._drift(f, t, y, f0, h)
+                if drift is not None:
+                    continue
+            if not columns_known:
+                columns_known = True
+                before = self.linear.n_rhs
+                changed = self.linear.verify_affine(f, t, y, f0)
+                self.n_rhs += self.linear.n_rhs - before
+                if changed:
+                    continue
+            return y1, err
+
+    def advance(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64], *,
+                max_step: float = math.inf,
+                step_callback: Callable[[float, NDArray[np.float64]], bool] | None = None) -> SolverStep:
+        """Integrate to ``t1``; an accepted-step callback returning true stops at that step."""
+        span = t1 - t0
+        y = np.asarray(y0, dtype=float)
+        if span <= 0.0:
+            return SolverStep(t1, y, 0)
+        step = min(self.max_step, max_step)
+        if step <= 0.0:
+            raise ValueError("max_step must be positive")
+        t = t0
+        h = min(self._h if self._h is not None else span, step)
+        f0 = f(t, y)
+        before = self.linear.n_rhs
+        self.linear.ensure(f, t, y, f0)
+        self.n_rhs += 1 + self.linear.n_rhs - before
+        refreshed_at = None
+        first = True
+        current = True  # f0 belongs to (t, y); the next interval forms its own after the boundary
+        while t < t1 - commutation_tolerance(t1):
+            if not current:
+                f0 = f(t, y)
+                self.n_rhs += 1
+                current = True
+            proposed = h
+            if t + h > t1:
+                h = t1 - t
+            y1, err = self._step(f, t, y, f0, h, first)
+            first = False
+            smallest = h <= commutation_tolerance(t)
+            if not math.isfinite(err):
+                if smallest:
+                    raise FloatingPointError("the exponential step is not finite")
+                err = math.inf
+            if err <= 1.0 or smallest:
+                t, y = t + h, y1
+                current = False
+                self.n_steps += 1
+                _accepted(t, y)
+                factor = 5.0 if err == 0.0 else min(5.0, max(0.2, self.safety * err ** (-1.0 / 3.0)))
+                # A step cut short at the interval's end does not shorten the ones after it.
+                h = min(max(proposed, h * factor) if proposed > h else h * factor, step)
+                if step_callback is not None and step_callback(t, y):
+                    self._h = h
+                    return SolverStep(t, y, self.n_rhs)
+            else:
+                self.n_rejected += 1
+                if refreshed_at != t:
+                    # The linearization may be stale for a nonlinear state: form it here once.
+                    refreshed_at = t
+                    before = self.linear.n_rhs
+                    self.linear.update(f, t, y, f0)
+                    self.n_rhs += self.linear.n_rhs - before
+                h *= max(0.1, self.safety * err ** (-1.0 / 3.0)) if math.isfinite(err) else 0.1
+        self._h = h
+        return SolverStep(t1, y, self.n_rhs)
+
+    def advance_guarded(
+        self,
+        f: RHS,
+        t0: float,
+        t1: float,
+        y0: NDArray[np.float64],
+        guard: Callable[[float, NDArray[np.float64] | list[float]], float],
+        *,
+        max_step: float = math.inf,
+        synchronized_guard: Callable | None = None,
+        step_callback: Callable[[float, NDArray[np.float64]], bool] | None = None,
+    ) -> _GuardedStep:
+        """Observe a generic guard after each accepted exponential step."""
+        y0 = np.asarray(y0, dtype=float)
+        if t1 <= t0:
+            return _GuardedStep.at(guard, t1, y0, self.n_rhs)
+        watch = _GuardWatch(guard, t0, y0)
+
+        def observe(t: float, y: NDArray[np.float64]) -> bool:
+            if watch.accept(t, y):
+                return True
+            return step_callback is not None and bool(step_callback(t, y))
+
+        result = self.advance(f, t0, t1, y0, max_step=max_step, step_callback=observe)
+        return watch.result(result.t, result.y, self.n_rhs)
+
+
+# ---------------------------------------------------------------- automatic selection
+
+# DP45's stability bound along the negative real axis, used for h rho(J) by both directions.
+_AUTO_STIFFNESS = 3.25
+_AUTO_STIFF_STEPS = 15
+_AUTO_ACCURACY_STEPS = 6
+_AUTO_BACKOFF_LIMIT = 64
+
+
+class AutoSolver(_Advancing):
+    """Start with DP45 and switch on sustained stiffness using the accepted stages.
+    Non-exact exponential steps well inside DP45's stability bound switch back.
+    """
+
+    def __init__(self, rtol: float = DEFAULT_SOLVER_RTOL,
+                 atol: float = DEFAULT_SOLVER_ATOL,
+                 max_step: float = DEFAULT_SOLVER_MAX_STEP, *, model=None) -> None:
+        self.rtol, self.atol, self.max_step = rtol, atol, max_step
         self._dp = DormandPrince45(rtol, atol, max_step)
-        self._warm_start, self._model = warm_start, model
-        self.stiff = False
+        self._exponential = ExponentialSolver(rtol, atol, max_step, linear_system(model, exact=False))
+        self.safety = self._dp.safety
+        self.exponential = False
         self.switches = 0
         self._backoff = 1
-        self._stiff_steps = self._nonstiff_steps = self._nonstiff_intervals = 0
+        self._stiff_steps = self._nonstiff_steps = self._accuracy_steps = 0
 
-    @functools.cached_property
-    def _implicit(self):
-        return AdaptiveSolver("radau", self._dp.rtol, self._dp.atol, self._dp.max_step,
-                              self._warm_start, model=self._model)
+    def _active(self) -> tuple[Any, Callable]:
+        """The integrator in use and its accepted-step callback."""
+        return ((self._exponential, self._exponential_step) if self.exponential
+                else (self._dp, self._dp_step))
 
     @property
-    def max_step(self) -> float:
-        return self._dp.max_step
+    def _h(self) -> float | None:
+        return self._active()[0]._h
 
     @property
     def n_rhs(self) -> int:
-        implicit = self.__dict__.get("_implicit")
-        return self._dp.n_rhs + (implicit.n_rhs if implicit is not None else 0)
+        return self._dp.n_rhs + self._exponential.n_rhs
 
     def parameters_changed(self) -> None:
-        implicit = self.__dict__.get("_implicit")
-        if implicit is not None:
-            implicit.parameters_changed()
-        self._stiff_steps = self._nonstiff_steps = self._nonstiff_intervals = 0
+        self._exponential.parameters_changed()
 
-    def _accepted_step(self, h, y6, y1, k6, k7) -> bool:
+    def _switch(self, exponential: bool) -> bool:
+        self.switches += 1
+        self.exponential = exponential
+        self._dp._err_prev = 1.0
+        self._stiff_steps = self._nonstiff_steps = self._accuracy_steps = 0
+        return True
+
+    def _hand_over(self, stopped: Any, result: Any) -> tuple[float, NDArray[np.float64]]:
+        """After a callback stopped ``stopped`` inside an interval: the integrator now in use
+        continues from that point with the step length the last accepted step proposed."""
+        self._active()[0]._h = stopped._h
+        return result.t, result.y
+
+    def _exponential_step(self, t: float, y: NDArray[np.float64]) -> bool:
+        """After an accepted exponential step: whether DP45 takes over here."""
+        step = self._exponential
+        if step.exact or step.scaled_norm > _AUTO_STIFFNESS:
+            self._accuracy_steps = 0
+            return False
+        self._accuracy_steps += 1
+        if self._accuracy_steps < _AUTO_ACCURACY_STEPS * self._backoff:
+            return False
+        self._backoff = min(2 * self._backoff, _AUTO_BACKOFF_LIMIT)
+        return self._switch(False)
+
+    def _dp_step(self, h, y6, y1, k6, k7) -> bool:
+        """After an accepted DP45 step: whether the exponential solver takes over here."""
         denominator = sum((a - b)**2 for a, b in zip(y1, y6))
+        stiff = False
         if denominator > 0.0:
-            stiffness = h * h * sum((a - b)**2 for a, b in zip(k7, k6)) / denominator
-            if stiffness > 3.25**2:
-                self._nonstiff_steps = 0
-                self._stiff_steps += 1
-                if self._stiff_steps >= 15 * self._backoff:
-                    self.stiff = True
-                    self.switches += 1
-                    self._implicit._h_last = h
-                    return True
-            else:
-                self._nonstiff_steps += 1
-                if self._nonstiff_steps >= 6:
-                    self._stiff_steps = 0
+            stiff = h * h * sum((a - b)**2 for a, b in zip(k7, k6)) / denominator > _AUTO_STIFFNESS**2
+        if stiff:
+            self._nonstiff_steps = 0
+            self._stiff_steps += 1
+            if self._stiff_steps >= _AUTO_STIFF_STEPS * self._backoff:
+                return self._switch(True)
+        else:
+            self._nonstiff_steps += 1
+            if self._nonstiff_steps >= _AUTO_ACCURACY_STEPS:
+                self._stiff_steps = 0
         return False
-
-    def _spectral_radius(self) -> float:
-        """Return the smaller induced-norm upper bound of the Jacobian radius."""
-        matrix = self._implicit.jac.linear.J
-        if matrix is None or not matrix.size:
-            return 0.0
-        magnitude = np.abs(matrix)
-        return float(min(magnitude.sum(axis=1).max(), magnitude.sum(axis=0).max()))
 
     def advance_guarded(
         self,
@@ -1582,50 +2150,24 @@ class AutoSolver(_Advancing):
         """Observe the same guard while the automatic solver changes integrators."""
         t, y = t0, np.asarray(y0, dtype=float)
         while True:
-            if self.stiff:
-                result = self._implicit.advance_guarded(
-                    f, t, t1, y, guard, max_step=max_step,
-                    synchronized_guard=synchronized_guard,
-                )
-                self._maybe_leave_stiff()
-            else:
-                result = self._dp.advance_guarded(
-                    f, t, t1, y, guard, max_step=max_step,
-                    synchronized_guard=synchronized_guard,
-                    step_callback=self._accepted_step,
-                )
+            solver, callback = self._active()
+            result = solver.advance_guarded(
+                f, t, t1, y, guard, max_step=max_step,
+                synchronized_guard=synchronized_guard, step_callback=callback,
+            )
             if result.crossed or result.t >= t1 - commutation_tolerance(t1):
                 result.n_rhs = self.n_rhs
                 return result
-            t, y = result.t, result.y
-
-    def _maybe_leave_stiff(self) -> None:
-        """Return to DP45 after Radau remains inside DP45's stability region."""
-        h = self._implicit._h_last
-        if h is not None and h * self._spectral_radius() <= 3.25:
-            self._nonstiff_intervals += 1
-            if self._nonstiff_intervals >= 6 * self._backoff:
-                self.stiff = False
-                self.switches += 1
-                self._backoff = min(2 * self._backoff, 64)
-                self._stiff_steps = self._nonstiff_steps = self._nonstiff_intervals = 0
-                self._dp._h = h
-                self._dp._err_prev = 1.0
-        else:
-            self._nonstiff_intervals = 0
+            t, y = self._hand_over(solver, result)
 
     def advance(self, f: RHS, t0: float, t1: float, y0: NDArray[np.float64], *,
                 max_step: float = math.inf) -> SolverStep:
         if t1 <= t0:
             return SolverStep(t1, y0, self.n_rhs)
-        if not self.stiff:
-            result = self._dp.advance(f, t0, t1, y0, max_step=max_step,
-                                      step_callback=self._accepted_step)
-            if not self.stiff or result.t >= t1 - commutation_tolerance(t1):
+        t, y = t0, y0
+        while True:
+            solver, callback = self._active()
+            result = solver.advance(f, t, t1, y, max_step=max_step, step_callback=callback)
+            if result.t >= t1 - commutation_tolerance(t1):
                 return SolverStep(t1, result.y, self.n_rhs)
-            t0, y0 = result.t, result.y
-        result = self._implicit.advance(f, t0, t1, y0, max_step=max_step)
-        self._maybe_leave_stiff()
-        return SolverStep(t1, result.y, self.n_rhs)
-
-
+            t, y = self._hand_over(solver, result)

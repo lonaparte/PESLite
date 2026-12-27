@@ -926,8 +926,6 @@ class SolverParams:
         default="fixed", metadata={"choices": ("fixed", "adaptive"), "normalize": str.casefold},
     )
     method: str = field(default="RK4", metadata={"normalize": canonical_method})
-    # fixed: euler|heun|RK4|trapezoidal|radau
-    #                      adaptive: RK23|RK45|DOP853|radau|BDF|LSODA|DP45|auto
     dt: float = 1e-6  # s; fixed: maximum system step
     rtol: float = DEFAULT_SOLVER_RTOL  # adaptive error; fixed implicit Newton convergence
     atol: float = DEFAULT_SOLVER_ATOL  # adaptive error; fixed implicit Newton convergence
@@ -2720,7 +2718,9 @@ def _progress(progress) -> None:
 
 def _reference_signals(p: Params) -> None:
     """Validate each bound signal over the actual simulation window."""
-    window = p.simulation.initial.t, p.simulation.t_end
+    # Check the configured window without specializing an exported duration to its default.
+    window = tuple(getattr(t, "_peslite_numeric_value", t)
+                   for t in (p.simulation.initial.t, p.simulation.t_end))
     for name, unit in _unit_items(p.units):
         control = unit.ctrl
         if control is None or not control._reference_bindings:

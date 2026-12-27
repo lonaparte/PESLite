@@ -236,9 +236,12 @@ peslite export case.pes simulation.t_end units.vsc.ctrl.references.p_ref_pu
 peslite export case.pes common --out export/my-simulator
 peslite export case.pes all
 peslite export case.pes --run
+peslite export case.pes --wasm
+peslite export case.pes --wasm --run
 ```
 
-Items after the simulation file are variable parameter paths, `common` or `all`. See
+Use `--wasm` to compile to [WebAssembly](Cpp-Export.md#webassembly). Items after the
+simulation file are variable parameter paths, `common` or `all`. See
 [C++ Export](Cpp-Export.md) for compilation, cached execution, runtime options and backend limits.
 
 Use `--imperix` for [Imperix ELF export (Experimental)](Imperix-Export.md):

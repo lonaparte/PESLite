@@ -14,6 +14,7 @@ real columns of ``states.csv`` and resolved from ``initial.states`` values.
 from __future__ import annotations
 
 import cmath
+import inspect
 import keyword
 import linecache
 import math
@@ -24,6 +25,7 @@ import weakref
 from collections import Counter, deque
 from dataclasses import Field, dataclass, field
 from functools import lru_cache
+from hashlib import blake2b
 from types import MethodType
 from typing import (Any, Callable, ClassVar, Iterable, Mapping, Protocol, Sequence,
                     get_args, get_origin, get_type_hints, runtime_checkable)
@@ -74,7 +76,7 @@ def _parameter_type(cls: type, *, type_name: str | None = None) -> type:
         if not parameters.frozen:
             raise TypeError(f"{cls.__name__} parameters must be frozen")
     else:
-        annotations = cls.__dict__.get("__annotations__", {})
+        annotations = inspect.get_annotations(cls)
         if type_name is not None and "type" not in annotations:
             cls.__annotations__ = {"type": str, **annotations}
             cls.type = field(default=type_name, metadata={"structural": True})
@@ -230,6 +232,9 @@ class OutputMethod:
     rhs: bool = True
 
 
+_IDENTIFIERS = re.compile(r"\b[A-Za-z_]\w*\b")
+
+
 @dataclass(frozen=True)
 class _InlineProgram:
     """Straight-line implementation of a generated subsystem method.
@@ -243,6 +248,24 @@ class _InlineProgram:
     statements: tuple[str, ...]
     results: tuple[str, ...]
     namespace: Mapping[str, Any]
+
+    @classmethod
+    def capture(cls, statements, results, namespace):
+        """Retain just the bindings referenced by the generated code."""
+        used = set(_IDENTIFIERS.findall("\n".join((*statements, *results))))
+        return cls(tuple(statements), results, {k: v for k, v in namespace.items() if k in used})
+
+    def substitute(self, names, records=()):
+        """Rename identifiers in one pass, without rewriting replacement text."""
+        def rename(match):
+            return names.get(match[0], match[0])
+
+        def rewrite(source):
+            for name, replacement in records:
+                source = source.replace(name, replacement)
+            return _IDENTIFIERS.sub(rename, source)
+
+        return [rewrite(line) for line in self.statements], tuple(map(rewrite, self.results))
 
 
 @runtime_checkable
@@ -1034,6 +1057,10 @@ class _PlanCodeEmitter:
         self.ref, self.put, _value, self._step = _source_writers(env)
         self._operation_cache: dict[int, tuple[str, ...]] = {}
 
+    def load(self, state_ops):
+        return [self.put(st, name, f"complex(v[{i}], v[{i + 1}])" if is_complex else f"v[{i}]")
+                for st, name, i, is_complex in state_ops]
+
     def inline(self, method: Callable) -> tuple[list[str], tuple[str, ...]] | None:
         """Bind an explicitly generated method body to its owning subsystem."""
         function = getattr(method, "__func__", method)
@@ -1053,20 +1080,7 @@ class _PlanCodeEmitter:
         replacements.update(
             {name: self.ref(value) for name, value in program.namespace.items()}
         )
-        pattern = re.compile(
-            r"\b(" + "|".join(map(re.escape, sorted(replacements, key=len, reverse=True)))
-            + r")\b"
-        )
-
-        def substitute(source: str) -> str:
-            for name, replacement in records.items():
-                source = source.replace(name, replacement)
-            return pattern.sub(lambda match: replacements[match.group(1)], source)
-
-        return (
-            [substitute(line) for line in program.statements],
-            tuple(substitute(result) for result in program.results),
-        )
+        return program.substitute(replacements, records.items())
 
     def operation(self, operation: tuple) -> tuple[str, ...]:
         """Return the statements for one output, copy or algebraic operation."""
@@ -1096,9 +1110,18 @@ class _PlanCodeEmitter:
                                 for name, expression in zip(values, expressions))], values
 
 
-def _function(signature: str, body: list[str]) -> list[str]:
-    """Source lines for a generated function."""
-    return [f"def {signature}:"] + ["    " + line for line in body or ["pass"]]
+@lru_cache(maxsize=128)
+def _compile_generated(source: str, filename: str):
+    """Share bytecode across builds while each execution binds its own namespace."""
+    return compile(source, filename, "exec")
+
+
+def _straight_line_source(programs: Sequence[tuple[str, Sequence[str]]]) -> str:
+    lines = []
+    for signature, body in programs:
+        lines.append(f"def {signature}:")
+        lines.extend("    " + line for line in body or ("pass",))
+    return "\n".join(lines) + "\n"
 
 
 def _compile_straight_line(
@@ -1106,12 +1129,19 @@ def _compile_straight_line(
     programs: Sequence[tuple[str, Sequence[str]]],
 ) -> str:
     """Compile ordered straight-line functions and return their generated source."""
-    source = "\n".join(
-        line for signature, body in programs
-        for line in _function(signature, list(body))
-    ) + "\n"
-    exec(compile(source, filename, "exec"), env)
+    source = _straight_line_source(programs)
+    exec(_compile_generated(source, filename), env)
     return source
+
+
+_source_users: Counter[str] = Counter()
+
+
+def _release_source(filename: str) -> None:
+    _source_users[filename] -= 1
+    if not _source_users[filename]:
+        del _source_users[filename]
+        linecache.cache.pop(filename, None)
 
 
 def _signal_error(a: Any, b: Any) -> tuple[float, float]:
@@ -1471,10 +1501,8 @@ def _dependency_plan(dependencies) -> _DependencyPlan:
     )
 
 
-def _ordered_components(graph: _DependencyPlan) -> tuple[tuple[int, ...], ...]:
-    """Return one analyzed graph's SCCs in condensation-graph order."""
-    if not graph.residual:
-        return tuple((node,) for node in graph.order)
+def _condense(graph: _DependencyPlan):
+    """Collapse each SCC once and retain the ordering and dependencies of the resulting DAG."""
     components = tuple(sorted(
         tuple((node,) for node in graph.order) + graph.components,
         key=lambda component: min(component),
@@ -1491,12 +1519,16 @@ def _ordered_components(graph: _DependencyPlan) -> tuple[tuple[int, ...], ...]:
     condensation = _dependency_plan(compact)
     if condensation.residual:
         raise RuntimeError("internal error while ordering dependency components")
-    return tuple(components[index] for index in condensation.order)
+    return components, owner, condensation
 
 
 def _component_plan(dependencies) -> tuple[tuple[int, ...], ...]:
     """Analyze dependencies and return their ordered strongly connected components."""
-    return _ordered_components(_dependency_plan(dependencies))
+    graph = _dependency_plan(dependencies)
+    if not graph.residual:
+        return tuple((node,) for node in graph.order)
+    components, _, condensation = _condense(graph)
+    return tuple(components[index] for index in condensation.order)
 
 
 def _no_linear_mode():
@@ -1641,6 +1673,7 @@ class Model:
     ) -> None:
         self._linear_structure_builder = linear_structure
         self._solver_check_builder = solver_check
+        self.solver_check = solver_check if not callable(solver_check) else None
         self.linear_mode_key = linear_mode_key or _no_linear_mode
         self.linear_blocks = linear_blocks or _no_linear_data
         self.equation_revision = 0
@@ -1677,11 +1710,7 @@ class Model:
         self._build_state_layout()
         self.plan_revision = 0
         self._external_state_dependency_cache: dict[frozenset[int], bool] = {}
-        self._build_evaluation_plan()
-        self._compile()
-        self._structure = (self._linear_structure_builder(self)
-                           if self._linear_structure_builder is not None else None)
-        self.solver_check = solver_check(self) if callable(solver_check) else solver_check
+        self._prepare_plan()
         # energy declaration per subsystem (default if none declared)
         self.energy_specs: dict[str, _energy.EnergySpec] = {n: _energy.spec_of(s) for n, s in zip(names, subsystems)}
         self._held_input_refresh = tuple(
@@ -1689,16 +1718,19 @@ class Model:
             if callable(refresh := getattr(subsystem, "held_inputs_changed", None))
         )
 
-    def rebuild_evaluation_plan(self) -> None:
-        """Rebuild scheduling after a subsystem changes its declared output stages."""
+    def _prepare_plan(self) -> None:
         self._build_evaluation_plan()
         self._compile()
-        self._energy_balance_plan = None
-        self._external_state_dependency_cache.clear()
         self._structure = (self._linear_structure_builder(self)
                            if self._linear_structure_builder is not None else None)
         if callable(self._solver_check_builder):
             self.solver_check = self._solver_check_builder(self)
+
+    def rebuild_evaluation_plan(self) -> None:
+        """Rebuild scheduling after a subsystem changes its declared output stages."""
+        self._energy_balance_plan = None
+        self._external_state_dependency_cache.clear()
+        self._prepare_plan()
         self.plan_revision += 1
 
     def linear_structure(self):
@@ -1965,10 +1997,9 @@ class Model:
                 )
         if residual:
             # Residual nodes can be downstream of a loop. Only cyclic SCCs become solver groups.
-            components = _ordered_components(graph)
-            component_of = {node: ci for ci, component in enumerate(components) for node in component}
-            compact_ops, compact_owners, compact_deps, compact_rhs = [], [], [], []
-            for ci, component in enumerate(components):
+            components, component_of, graph = _condense(graph)
+            compact_ops, compact_owners, compact_rhs = [], [], []
+            for component in components:
                 members = set(component)
                 cyclic = len(component) > 1 or any(node in dependencies[node] for node in component)
                 if not cyclic:
@@ -2011,18 +2042,9 @@ class Model:
                 compact_ops.append(operation)
                 compact_owners.append((own_group, srcs))
                 compact_rhs.append(any(rhs_required[node] for node in component))
-                compact_deps.append({component_of[dep] for node in component
-                                     for dep in dependencies[node] if component_of[dep] != ci})
-
-            operations, owners, dependencies, rhs_required = (
-                compact_ops, compact_owners, compact_deps, compact_rhs)
-            output_nodes = {
-                key: component_of[node] for key, node in output_nodes.items()
-            }
-            graph = _dependency_plan(dependencies)
-            order, residual = list(graph.order), graph.residual
-            if residual:
-                raise RuntimeError("internal error while collapsing algebraic output groups")
+            operations, owners, rhs_required = compact_ops, compact_owners, compact_rhs
+            output_nodes = {key: component_of[node] for key, node in output_nodes.items()}
+            dependencies, order = graph.dependencies, graph.order
         # An observational producer is still part of the derivative plan when a required
         # downstream copy or output stage consumes it.  Propagate liveness towards producers in
         # reverse topological order; this retains continuous-control signal paths while pruning
@@ -2081,24 +2103,34 @@ class Model:
                     raise KeyError("an output requirement is not a model subsystem") from None
                 raise KeyError(f"{name}.output.{field}: no output producer")
             nodes.append(node)
-        selected = self._operation_closure(nodes)
+        return self._selected_evaluator(self._operation_closure(nodes), load_state=True)
+
+    def time_input_evaluator(self, subsystem, fields):
+        """Return the input plan if it depends on time and held values alone."""
+        seeds = []
+        for i, (kind, item) in enumerate(self._plan):
+            if kind == "algebraic":
+                if subsystem in self._plan_owners[i][0]:
+                    return None
+            elif kind == "copy" and item[0] is subsystem.input and item[1] in fields:
+                seeds.append(i)
+        selected = self._operation_closure(seeds)
+        for i in selected:
+            kind = self._plan[i][0]
+            owners, sources = self._plan_owners[i]
+            if kind == "algebraic" or any(sub.state_names for sub in (
+                    owners if kind == "output" else sources)):
+                return None
+        return self._selected_evaluator(selected, load_state=False)
+
+    def _selected_evaluator(self, selected, *, load_state):
         env: dict[str, Any] = {}
         emitter = _PlanCodeEmitter(env)
-        load = [
-            emitter.put(
-                state, name,
-                f"complex(v[{index}], v[{index + 1}])" if complex_value else f"v[{index}]",
-            )
-            for state, name, index, complex_value in self._state_ops
-        ]
-        plan = [
-            line
-            for index in selected
-            for line in emitter.operation(self._plan[index])
-        ]
-        _compile_straight_line(
-            env, "<peslite selected outputs>", (("evaluate(t, v)", [*load, *plan]),)
-        )
+        lines = emitter.load(self._state_ops) if load_state else []
+        for index in selected:
+            lines.extend(emitter.operation(self._plan[index]))
+        signature = "evaluate(t, v)" if load_state else "evaluate(t)"
+        _compile_straight_line(env, "<peslite selected outputs>", ((signature, lines or ["pass"]),))
         return env["evaluate"]
 
     def _compile(self) -> None:
@@ -2106,9 +2138,7 @@ class Model:
         owners = {id(s): n for n, s in zip(self.names, self.subsystems)}
         env: dict[str, Any] = {}
         emitter = _PlanCodeEmitter(env)
-        put = emitter.put
-        load = [put(st, name, f"complex(v[{idx}], v[{idx + 1}])" if is_c else f"v[{idx}]")
-                for st, name, idx, is_c in self._state_ops]
+        load = emitter.load(self._state_ops)
 
         plan_by_operation, derivative_by_operation = [], []
         for operation, (op_owners, _srcs), rhs_required in zip(
@@ -2133,18 +2163,23 @@ class Model:
             for d, is_c in zip(got, flags):
                 packed += [f"{d}.real", f"{d}.imag"] if is_c else [d]
 
-        filename = f"<peslite model {id(self):#x}>"
-        source = _compile_straight_line(env, filename, (
+        source = _straight_line_source((
             ("_load(v)", load),
             ("_outputs(t)", plan),
             ("_zoh_outputs(t)", zoh_plan),
             ("rhs_list(t, v)", load + derivative_plan + derive
              + [f"return [{', '.join(packed)}]"]),
         ))
-        linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
-        # Rebuilt models own their debugging source; collecting one must release its cache entry.
-        weakref.finalize(self, linecache.cache.pop, filename, None)
-        self.compiled_source = source
+        filename = f"<peslite model {blake2b(source.encode(), digest_size=16).hexdigest()}>"
+        exec(_compile_generated(source, filename), env)
+        if source != getattr(self, "compiled_source", None):
+            if hasattr(self, "_source_cleanup"):
+                self._source_cleanup()
+            _source_users[filename] += 1
+            self._source_cleanup = weakref.finalize(self, _release_source, filename)
+            self.compiled_source = source
+        if filename not in linecache.cache:
+            linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
         names = ("_load", "_outputs", "_zoh_outputs", "rhs_list")
         compiled = tuple(env[name] for name in names)
         previous = getattr(self, "_compiled_plan_functions", None)

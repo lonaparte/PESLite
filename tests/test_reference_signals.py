@@ -10,7 +10,6 @@ import peslite
 from peslite.addons.functions.reference_signals import (
     reference_csv, reference_expression, reference_table,
 )
-from peslite.assembly.cpp import _validate_native_control_graph
 from peslite.assembly.syntax import from_dict, read_initial, read_tree, to_dict
 from peslite.solver import TableSignal
 from peslite.solver import ConfigError
@@ -671,13 +670,20 @@ def test_expression_helper_rejects_non_mathematical_python():
         )
 
 
-def test_unknown_signal_and_native_export_fail_explicitly(examples):
+def test_unknown_reference_signal_is_rejected(examples):
     tree = _signal_case(examples)
     tree["units"]["converter"]["ctrl"]["references"]["duty"] = "signals.missing"
     with pytest.raises(ConfigError, match="unknown signal"):
         from_dict(tree)
 
+
+def test_bound_reference_is_not_a_tunable_initial_sample(examples, tmp_path):
     params = from_dict(_signal_case(examples))
-    ctrl = peslite.Simulation(params).unit("converter").ctrl
-    with pytest.raises(TypeError, match="time-varying controller reference signals"):
-        _validate_native_control_graph(ctrl)
+    path = "units.converter.ctrl.references.duty"
+    result = peslite.export(params, "cpp", tmp_path, variables=("common",))
+    assert path not in {v.path for v in result.variables}
+    with pytest.raises(ValueError, match="not variable"):
+        peslite.export(params, "cpp", tmp_path, variables=(path,))
+    with pytest.raises(TypeError, match="Imperix.*reference tables"):
+        peslite.export(params, "imperix", tmp_path, target_config={"units": {"converter": {}}},
+                       build=False)

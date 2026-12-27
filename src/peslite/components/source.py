@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import field, replace
-from typing import Any, Callable, ClassVar, Optional
+from typing import Any, Callable, ClassVar, NamedTuple, Optional
 
 from ..solver.energy import Port, StoragePort
 from ..solver.model import Empty, record_type
@@ -17,13 +17,60 @@ __all__ = [
 ]
 
 
+class PhaseLaw(NamedTuple):
+    """Relative phase on one interval of a source timeline."""
+
+    phase: float
+    slope: float
+    start: float
+    angle: float
+
+    def __call__(self, t: float) -> float:
+        return self.phase + self.slope * (t - self.start) + self.angle
+
+
+class _Sinusoid:
+    """The same phase and waveform law for both electrical source quantities."""
+
+    waveforms = {1: math.cos, 3: lambda angle: complex(math.cos(angle), math.sin(angle))}
+
+    def _init_waveform(self, w0, phase, phases):
+        self.w0, self.phase = w0, phase
+        self.waveform = self.waveforms[phases]
+
+    def set_outputs(self, t: float) -> None:
+        phi = self.phase(t) if self.phase is not None else 0.0
+        theta = self.w0 * t + phi
+        self.output.phi, self.output.theta = phi, theta
+        setattr(self.output, self.quantity, getattr(self, self.quantity) * self.waveform(theta))
+
+    def uses_standard_outputs(self, method: Any) -> bool:
+        return (getattr(method, "__func__", None) is _Sinusoid.set_outputs
+                and self.waveform is _Sinusoid.waveforms[self.phases])
+
+    def output_law(self):
+        """Return interval coefficients when the waveform has a known phase law."""
+        if not self.uses_standard_outputs(self.set_outputs):
+            return None
+        law = PhaseLaw(0.0, 0.0, 0.0, 0.0) if self.phase is None else self.phase
+        if type(law) is PhaseLaw:
+            return getattr(self, self.quantity), self.w0, law
+        return None
+
+    def cpp_output_stage(self, generator: Any, method: Any):
+        if self.uses_standard_outputs(method):
+            return generator.source_output_lines(self)
+
+
 class VoltageSource(Element):
     """Common ideal voltage source and its existing series R-L branch."""
 
+    quantity = "voltage"
     state_names: ClassVar[tuple[str, ...]] = ()
     outputs_need_inputs: ClassVar[bool] = False
     storage: ClassVar[tuple[StoragePort, ...]] = ()
     has_source: ClassVar[bool] = True
+
     def __init__(self, output: Any, *, R: float = 0.0, L: float | None = None,
                  phases: int, breakable: bool) -> None:
         self.power_scale, zero, _ = _phase_convention(phases)
@@ -77,7 +124,7 @@ class VoltageSource(Element):
         }
 
 
-class ACVoltageSource(VoltageSource):
+class ACVoltageSource(_Sinusoid, VoltageSource):
     """Single- or three-phase sinusoidal voltage source behind a series R-L branch."""
 
     class Params:
@@ -107,36 +154,18 @@ class ACVoltageSource(VoltageSource):
                  R: float = 0.0, L: float | None = None, phases: int = 3,
                  breakable: bool = True) -> None:
         _scale, zero, _ = _phase_convention(phases)
-        self.w0, self.voltage = w0, 0.0
-        self.phase = None
-        self.waveform = ((lambda angle: complex(math.cos(angle), math.sin(angle)))
-                         if phases == 3 else math.cos)
+        self._init_waveform(w0, phi, phases)
+        self.voltage = e_peak
         super().__init__(
             self.Output(voltage=zero, phi=0.0, theta=0.0),
             R=R, L=L, phases=phases, breakable=breakable,
         )
-        self.set_parameters(voltage=e_peak, r=R, l=L, phase=phi)
 
     def set_parameters(self, *, voltage: float, r: float,
                        l: float | None, phase: Optional[Callable[[float], float]]) -> bool:
         """Apply the AC magnitude, phase law and series impedance."""
         self.phase = phase
         return super().set_parameters(voltage=voltage, r=r, l=l)
-
-    def set_outputs(self, t: float) -> None:
-        phi = self.phase(t) if self.phase is not None else 0.0
-        theta = self.w0 * t + phi
-        self.output.phi = phi
-        self.output.theta = theta
-        self.output.voltage = self.voltage * self.waveform(theta)
-
-    @classmethod
-    def uses_standard_outputs(cls, method: Any) -> bool:
-        return getattr(method, "__func__", None) is cls.set_outputs
-
-    def cpp_output_stage(self, generator: Any, method: Any):
-        return (generator.source_output_lines(self)
-                if self.uses_standard_outputs(method) else None)
 
 
 class DCVoltageSource(VoltageSource):
@@ -154,10 +183,9 @@ class DCVoltageSource(VoltageSource):
     def __init__(self, voltage: float, *, R: float = 0.0,
                  breakable: bool = False) -> None:
         super().__init__(
-            self.Output(voltage=0.0), R=R, phases=1,
+            self.Output(voltage=voltage), R=R, phases=1,
             breakable=breakable,
         )
-        self.set_parameters(voltage=voltage, r=R, l=None)
 
     @property
     def voltage(self) -> float:
@@ -171,6 +199,7 @@ class DCVoltageSource(VoltageSource):
 class CurrentSource(Element):
     """Common ideal current source connected from ground into its power port."""
 
+    quantity = "current"
     state_names: ClassVar[tuple[str, ...]] = ()
     outputs_need_inputs: ClassVar[bool] = False
     storage: ClassVar[tuple[StoragePort, ...]] = ()
@@ -209,7 +238,7 @@ class CurrentSource(Element):
         nb.supplies(self)
 
 
-class ACCurrentSource(CurrentSource):
+class ACCurrentSource(_Sinusoid, CurrentSource):
     """Single- or three-phase sinusoidal current source."""
 
     Output = record_type("ACCurrentSourceOutput", ("current", "phi", "theta"))
@@ -219,28 +248,18 @@ class ACCurrentSource(CurrentSource):
                  phi: Optional[Callable[[float], float]] = None, *,
                  phases: int = 3) -> None:
         _scale, zero, _ = _phase_convention(phases)
-        self.w0, self.current = w0, 0.0
-        self.phase = None
-        self.waveform = ((lambda angle: complex(math.cos(angle), math.sin(angle)))
-                         if phases == 3 else math.cos)
+        self._init_waveform(w0, phi, phases)
+        self.current = i_peak
         super().__init__(
             self.Output(current=zero, phi=0.0, theta=0.0),
             phases=phases,
         )
-        self.set_parameters(current=i_peak, phase=phi)
 
     def set_parameters(self, *, current: float,
                        phase: Optional[Callable[[float], float]]) -> bool:
         """Apply the AC magnitude and optional phase law."""
         self.phase = phase
         return super().set_parameters(current=current)
-
-    def set_outputs(self, t: float) -> None:
-        phi = self.phase(t) if self.phase is not None else 0.0
-        theta = self.w0 * t + phi
-        self.output.phi = phi
-        self.output.theta = theta
-        self.output.current = self.current * self.waveform(theta)
 
 
 class DCCurrentSource(CurrentSource):
@@ -249,10 +268,7 @@ class DCCurrentSource(CurrentSource):
     Output = record_type("DCCurrentSourceOutput", ("current",))
 
     def __init__(self, current: float) -> None:
-        super().__init__(
-            self.Output(current=0.0), phases=1,
-        )
-        self.set_parameters(current=current)
+        super().__init__(self.Output(current=current), phases=1)
 
     @property
     def current(self) -> float:

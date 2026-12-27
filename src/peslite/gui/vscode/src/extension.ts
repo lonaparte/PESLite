@@ -145,6 +145,9 @@ async function openPreview(context: vscode.ExtensionContext, uri?: vscode.Uri) {
       let result: unknown;
       if (method === 'workspace.active') {
         result = { path: filename };
+      } else if (method === 'workspace.remember') {
+        // The panel shows the editor's document: nothing to remember.
+        result = {};
       } else if (method === 'file.read') {
         const document = await vscode.workspace.openTextDocument(resource(folder, params.path));
         result = { path: params.path, text: document.getText() };

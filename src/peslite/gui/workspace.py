@@ -1,19 +1,47 @@
-"""Read-only workspace access for the GUI host adapters."""
+"""Read sources and results within the selected workspace."""
 
 from __future__ import annotations
 
+import base64
 import csv
+import functools
+import hashlib
+import io
 import json
 import math
+import os
+import re
+import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
-TEXT_SUFFIXES = frozenset({".pes", ".pesdbg", ".yaml", ".yml", ".json"})
-READ_SUFFIXES = TEXT_SUFFIXES | {".csv"}
+from ..assembly.addons import PROJECT_ADDONS, project_directory
+from ..defaults import DEFAULT_OUTPUT_DIRECTORY
+
+READ_SUFFIXES = frozenset({".pes", ".pesdbg", ".yaml", ".yml", ".json", ".csv"})
 MAX_FILE_SIZE = 4 * 1024 * 1024
+# A download, one file or the files of a directory as a ZIP archive.
+MAX_DOWNLOAD = 16 * MAX_FILE_SIZE
 MAX_ROWS = 4000
 MAX_SCANNED_ROWS = 20000
 MAX_CSV_RECORD_BYTES = 1024 * 1024
+# What a file or directory name cannot hold on some file system, in an archive or a download.
+_UNPORTABLE = re.compile(r'[\x00-\x1f\x7f<>:"|?*\\]|[ .]$')
+
+
+def is_addon(name: str) -> bool:
+    """A Python addon of a project: a .py file inside a PESaddons directory, outside the results.
+    It can be listed and read like a source and still runs only after explicit trust."""
+    path = PurePosixPath(name)
+    return (path.suffix.lower() == ".py" and PROJECT_ADDONS in path.parts[:-1]
+            and path.parts[0] != DEFAULT_OUTPUT_DIRECTORY)
+
+
+def _mark(handle: BinaryIO, offset: int) -> str:
+    """A digest of the bytes just before a cursor: a file that was started over has another."""
+    start = max(0, offset - 64)
+    handle.seek(start)
+    return hashlib.sha256(handle.read(offset - start)).hexdigest()[:16]
 
 
 class WorkspaceError(ValueError):
@@ -23,13 +51,24 @@ class WorkspaceError(ValueError):
 
 
 class FileConflict(WorkspaceError):
-    """A streamed result cursor no longer refers to the current file."""
+    """A streamed result was replaced or truncated."""
 
     status = 409
 
 
+def _reported(operation):
+    """Report a file operation that the system refuses by its workspace path."""
+    @functools.wraps(operation)
+    def checked(self, name="", *arguments, **options):
+        try:
+            return operation(self, name, *arguments, **options)
+        except OSError as exc:
+            raise WorkspaceError(f"{name or 'workspace'}: {exc.strerror or 'not accessible'}") from exc
+    return checked
+
+
 class Workspace:
-    """Directory-scoped, symlink-free access to source and result files."""
+    """Directory-scoped, symlink-free access to source, addon and result files."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root).expanduser().resolve(strict=True)
@@ -40,12 +79,14 @@ class Workspace:
              directory: bool = False) -> Path:
         if directory and name == "":
             return self.root
-        if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
+        if not isinstance(name, str) or not name:
             raise WorkspaceError("a workspace-relative POSIX path is required")
         relative = PurePosixPath(name)
-        if relative.is_absolute() or any(part in (".", "..") or part.startswith(".")
-                                     for part in relative.parts):
+        if relative.is_absolute() or any(part.startswith(".") for part in relative.parts):
             raise WorkspaceError("absolute, hidden or parent-directory paths are forbidden")
+        if any(_UNPORTABLE.search(part) for part in relative.parts):
+            raise WorkspaceError('names cannot hold control characters or any of <>:"|?*\\, '
+                                 "or end in a space or a dot")
         candidate = self.root.joinpath(*relative.parts)
         # Reject links at every ancestor, including dangling links.  Resolving a
         # link within the root is also forbidden to avoid read/write aliasing.
@@ -54,12 +95,35 @@ class Workspace:
                 break
             if segment.is_symlink():
                 raise WorkspaceError("symlink paths are not allowed")
+            if segment != candidate and segment.is_file():
+                raise WorkspaceError(f"{segment.relative_to(self.root).as_posix()} is a file, "
+                                     "not a directory")
         if not candidate.resolve().is_relative_to(self.root):
             raise WorkspaceError("path escapes the workspace")
         if suffixes is not None and candidate.suffix.lower() not in suffixes:
             raise WorkspaceError("unsupported file type")
         return candidate
 
+    def handled(self, path: Path) -> bool:
+        """Whether the page lists and reads a file: a source, a result or an addon."""
+        return (path.suffix.lower() in READ_SUFFIXES
+                or is_addon(path.relative_to(self.root).as_posix()))
+
+    def file(self, name: str) -> Path:
+        """The path of a file that the page handles."""
+        path = self.path(name, suffixes=None)
+        if not self.handled(path):
+            raise WorkspaceError("only .pes, .pesdbg, .yaml, .yml, .json and .csv files are "
+                                 f"handled, and .py files inside a {PROJECT_ADDONS} directory")
+        return path
+
+    def shown(self, path: Path) -> bool:
+        """Whether the page shows a directory entry: no hidden entry and no link, and of the
+        files those it handles."""
+        return (not path.name.startswith(".") and not path.is_symlink()
+                and (self.handled(path) or path.is_dir()))
+
+    @_reported
     def tree(self, directory: str = "") -> list[dict[str, Any]]:
         path = self.path(directory, suffixes=None, directory=True)
         if not path.is_dir():
@@ -67,27 +131,35 @@ class Workspace:
         return [{"name": child.name, "path": child.relative_to(self.root).as_posix(),
                  "directory": child.is_dir()}
                 for child in sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
-                if not child.name.startswith(".") and not child.is_symlink()
-                and (child.is_dir() or child.suffix.lower() in READ_SUFFIXES)]
+                if self.shown(child)]
 
+    def walk(self, base: Path) -> Iterator[Path]:
+        """The files under a directory that the page shows, each once."""
+        for directory, names, files in os.walk(base):
+            names[:] = sorted(item for item in names if self.shown(Path(directory, item)))
+            yield from (path for path in (Path(directory, item) for item in sorted(files))
+                        if self.shown(path))
+
+    @_reported
     def read(self, name: str) -> dict[str, str]:
-        path = self.path(name, suffixes=TEXT_SUFFIXES)
+        """A handled file's text, with a digest for detecting external changes."""
+        path = self.file(name)
         if not path.is_file() or path.stat().st_size > MAX_FILE_SIZE:
-            raise WorkspaceError("text file not found or larger than 4 MiB")
+            raise WorkspaceError(f"{name} is not a file of at most 4 MiB")
         data = path.read_bytes()
-        if len(data) > MAX_FILE_SIZE:
-            raise WorkspaceError("text file larger than 4 MiB")
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise WorkspaceError("file is not UTF-8") from exc
-        return {"path": name, "text": text}
+            raise WorkspaceError(f"{name} is not UTF-8") from exc
+        return {"path": name, "text": text, "version": hashlib.sha256(data).hexdigest()}
 
-    def csv(self, name: str, *, offset: int = 0, limit: int = 1000,
-            stride: int = 1, byte_offset: int | None = None) -> dict[str, Any]:
+    @_reported
+    def csv(self, name: str, *, offset: int = 0, limit: int = 1000, stride: int = 1,
+            byte_offset: int | None = None, mark: str | None = None) -> dict[str, Any]:
         """Read at most MAX_SCANNED_ROWS records from a numeric CSV stream.
 
-        A byte cursor avoids rescanning millions of rows during live tailing.
+        A byte cursor avoids rescanning millions of rows during live tailing; the mark that
+        came with it tells a file that was started over, even one as long as before.
         The row-based offset is retained for existing clients. No incomplete
         record is consumed, so a growing simulator output can be read later.
         """
@@ -101,7 +173,7 @@ class Workspace:
             header = handle.readline(MAX_CSV_RECORD_BYTES + 1)
             if not header:
                 return {"columns": [], "rows": [], "nextOffset": 0,
-                        "nextByteOffset": 0, "eof": True}
+                        "nextByteOffset": 0, "mark": _mark(handle, 0), "eof": True}
             if len(header) > MAX_CSV_RECORD_BYTES or not header.endswith(b"\n"):
                 raise WorkspaceError("CSV header exceeds the record limit or is incomplete")
             columns = next(csv.reader([header.decode("utf-8-sig")]))
@@ -110,7 +182,8 @@ class Workspace:
             first_row = handle.tell()
             index = offset
             if byte_offset is not None:
-                if byte_offset < first_row or byte_offset > path.stat().st_size:
+                if (byte_offset < first_row or byte_offset > path.stat().st_size
+                        or mark is not None and mark != _mark(handle, byte_offset)):
                     raise FileConflict("CSV changed or truncated; restart reading from the beginning")
                 handle.seek(byte_offset)
             else:
@@ -155,10 +228,11 @@ class Workspace:
                                 values.append(cell)
                     rows.append(values)
                 index += 1
-            if handle.tell() >= path.stat().st_size:
+            position = handle.tell()
+            if position >= path.stat().st_size:
                 eof = True
             return {"columns": columns, "rows": rows, "nextOffset": index,
-                    "nextByteOffset": handle.tell(), "eof": eof}
+                    "nextByteOffset": position, "mark": _mark(handle, position), "eof": eof}
 
     def summary(self, name: str) -> dict:
         path = self.path(name, suffixes={".json"})
@@ -171,11 +245,35 @@ class Workspace:
                 if model.is_file() and not model.is_symlink() else None}
 
     def json_document(self, name: str) -> dict[str, Any]:
-        """Read any workspace JSON file through the same bounded, read-only path."""
+        """Read any workspace JSON file through the same bounded path."""
         return {"document": json.loads(self.read(name)["text"])}
 
+    @_reported
+    def download(self, name: str) -> str:
+        """A file's bytes, base64-encoded, for download."""
+        path = self.file(name)
+        if not path.is_file() or path.stat().st_size > MAX_DOWNLOAD:
+            raise WorkspaceError("file not found or larger than 64 MiB")
+        return base64.b64encode(path.read_bytes()).decode("ascii")
+
+    @_reported
+    def zip(self, name: str) -> str:
+        """A directory (or one file) as a base64 ZIP archive, for download."""
+        source = self.path(name, suffixes=None, directory=True)
+        if not source.exists():
+            raise WorkspaceError("file or directory does not exist")
+        paths = list(self.walk(source)) if source.is_dir() else [self.file(name)]
+        if not paths:
+            raise WorkspaceError("nothing to download")
+        if sum(path.stat().st_size for path in paths) > MAX_DOWNLOAD:
+            raise WorkspaceError("more than 64 MiB to download; download a folder inside it")
+        base = source.parent if name else source
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
+            for path in paths:
+                archive.write(path, path.relative_to(base).as_posix())
+        return base64.b64encode(buffer.getvalue()).decode("ascii")
+
     def has_project_addons(self, name: str) -> bool:
-        path = self.path(name, suffixes={".pes"})
-        return any((directory / "PESaddons").is_dir() for directory in
-                   [self.root, *[parent for parent in path.parents if parent != self.root
-                                   and parent.is_relative_to(self.root)]])
+        """Whether a run of a simulation file imports project addons."""
+        return project_directory(self.path(name, suffixes={".pes"})).is_dir()

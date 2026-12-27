@@ -1,6 +1,7 @@
 """Component switching, retuning and registered circuit elements."""
 
 from dataclasses import field
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -332,11 +333,11 @@ def test_numeric_network_event_recompiles_device_equations():
     system = peslite.System(p)
     circuit, = system.circuits
     old_netlist = circuit.netlist
-    old_equations = old_netlist._dynamic_scalar_function(old_netlist.topology())
+    old_equations = old_netlist._scalar_function(old_netlist.topology())
     system.apply(p.changes[0])
 
     new_netlist = circuit.netlist
-    new_equations = new_netlist._dynamic_scalar_function(new_netlist.topology())
+    new_equations = new_netlist._scalar_function(new_netlist.topology())
     assert new_netlist is not old_netlist
     assert new_equations is not old_equations
     assert system.sources["grid"].branch.L == p.changes[0].params.sources["grid"].l
@@ -349,19 +350,39 @@ def test_numeric_network_event_recompiles_device_equations():
     )
 
 
-def test_continuous_controller_retune_rebinds_its_ode_states(tmp_path):
+@pytest.mark.parametrize("model", ["pwm_averaging", "averaging"])
+def test_controller_retune_preserves_states_and_prepares_flow_once(tmp_path, model):
     tree = _tree()
+    tree["units"]["vsc"]["bridge"] = {"model": model}
     tree["events"]["connect_vsc"].update(t=0.0, ramp=0.0)
     tree["events"]["retune"] = {"type": "set", "t": 1e-4, "set": {
         "units.vsc.ctrl.loops.SRFPLL.kp_pu": 10.0,
         "units.vsc.ctrl.loops.DCVoltageControl.kp": 0.4,
+        "units.vsc.ctrl.references.iq_ref_pu": 0.1,
     }}
     tree["simulation"].update(t_end=2e-4, energy_check="off")
     tree["simulation"]["progress"] = {"enable": 0}
     simulation = peslite.Simulation(from_dict(tree))
+    graph = simulation.unit().ctrl.graph
 
-    result = simulation.run(out_dir=tmp_path)
+    with patch.object(graph, "_prepare_flow", wraps=graph._prepare_flow) as prepare:
+        result = simulation.run(out_dir=tmp_path)
 
-    assert simulation.unit().ctrl.graph.nodes["SRFPLL"].kp == 10.0
-    assert simulation.unit().ctrl.graph.nodes["DCVoltageControl"].kp == -0.4
+    assert prepare.call_count == int(graph.continuous)
+    assert graph.nodes["SRFPLL"].kp == 10.0
+    assert graph.nodes["DCVoltageControl"].kp == -0.4
     assert all(np.isfinite(values[-1]) for values in result.states.values())
+
+
+def test_branch_can_switch_without_any_scheduled_event():
+    system = peslite.System(from_dict({
+        "base": _tree()["base"],
+        "buses": {"bus": {"phases": 1, "c": 1e-3}},
+        "branches": {"line": {"bus1": "bus", "bus2": "ground", "r": 10.0, "l": 1e-3}},
+        "simulation": {"t_end": 1e-3},
+    }))
+    for connected in (True, False, True):
+        system.switch("line", connected, 0.0)
+        system.reconcile_circuits(0.0)
+        derivative = system.model.rhs_list(0.0, [10.0, 0.0])
+        assert derivative[1] == pytest.approx(10000.0 if connected else 0.0)

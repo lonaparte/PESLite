@@ -22,6 +22,10 @@ SUITES = ("fast", "long", "ui")
 
 def pytest_addoption(parser):
     parser.addoption(
+        "--fail-on-skip", action="store_true",
+        help="require every selected comparison and its external dependencies",
+    )
+    parser.addoption(
         "--run-long",
         action="store_true",
         help="run only long numerical, compiler and external-reference tests",
@@ -36,6 +40,13 @@ def pytest_addoption(parser):
         action="store_true",
         help="run the fast, long and UI test suites",
     )
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if exitstatus == 0 and session.config.getoption("--fail-on-skip"):
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter.stats.get("skipped"):
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def _selected_suite(config):

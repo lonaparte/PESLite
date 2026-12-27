@@ -1,19 +1,13 @@
-"""File-backed GUI checks independent of the PESLite simulation runtime."""
+"""File-backed GUI checks: workspace paths and bounded reads, previews and run commands."""
 
-import importlib.util
+import io
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.ui
+from peslite.gui import workspace
 
-MODULE = Path(__file__).resolve().parents[1] / "src/peslite/gui/workspace.py"
-spec = importlib.util.spec_from_file_location("peslite_workspace_standalone", MODULE)
-workspace = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = workspace
-spec.loader.exec_module(workspace)
+pytestmark = pytest.mark.ui
 
 
 def test_traversal_symlinks_hidden_and_disallowed_suffix(tmp_path):
@@ -188,6 +182,28 @@ def test_csv_byte_cursor_tails_without_rescanning_and_skips_partial_rows(tmp_pat
     assert second['nextByteOffset'] == file.stat().st_size
     with pytest.raises(workspace.FileConflict):
         backend.csv('plant.csv', byte_offset=file.stat().st_size + 1)
+
+
+def test_csv_cursor_mark_tells_a_file_that_was_started_over(tmp_path):
+    from peslite.gui.host import Host
+
+    file = tmp_path / 'plant.csv'
+    file.write_bytes(b't,signal\n0,5\n1,6\n')
+    host = Host(tmp_path)
+    first = host.dispatch('csv.read', {'path': 'plant.csv'})
+    cursor = {'path': 'plant.csv', 'offset': first['nextOffset'],
+              'byteOffset': first['nextByteOffset'], 'mark': first['mark']}
+    with file.open('ab') as handle:
+        handle.write(b'2,7\n')
+    second = host.dispatch('csv.read', cursor)
+    assert second['rows'] == [[2, 7]] and second['mark'] != first['mark']
+    # A new run wrote as many bytes as the page had read of the last one.
+    file.write_bytes(b't,signal\n0,8\n1,9\n')
+    assert host.dispatch('csv.read', {**cursor, 'mark': None})['rows'] == []
+    with pytest.raises(workspace.FileConflict, match='restart reading from the beginning'):
+        host.dispatch('csv.read', cursor)
+    file.write_bytes(b'')
+    assert host.dispatch('csv.read', {'path': 'plant.csv'})['mark'] == workspace._mark(io.BytesIO(), 0)
 
 
 def test_large_csv_windows_scan_a_bounded_number_of_records(tmp_path):

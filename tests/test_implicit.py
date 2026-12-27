@@ -10,7 +10,7 @@ from scipy.linalg import expm
 import peslite
 from conftest import EXAMPLES
 from peslite.solver import AdaptiveSolver, AutoSolver, ConfigError, DormandPrince45, FixedStepSolver, make_solver
-from peslite.solver.integrators import (ImplicitSolver, LinearSystem, ModeJacobian, Structure,
+from peslite.solver.integrators import (ExponentialSolver, ImplicitSolver, LinearSystem, ModeJacobian, Structure,
                                         _Factor, _ShiftFactor, _TABLEAUX, _increment, integrator,
                                         linear_system)
 
@@ -51,7 +51,7 @@ def test_implicit_methods_have_their_design_order(method, order):
 
 
 @pytest.mark.parametrize("lists", [False, True])
-def test_auto_reuses_dp45_without_constructing_an_unused_implicit_solver(lists):
+def test_auto_reuses_dp45_on_nonstiff_systems(lists):
     class Oscillator:
         def rhs_list(self, t, y):
             return [y[1], -4.0 * y[0]]
@@ -67,7 +67,7 @@ def test_auto_reuses_dp45_without_constructing_an_unused_implicit_solver(lists):
     expected = DormandPrince45(rtol=1e-8, atol=1e-11)(rhs, 0.0, 0.5, y0)
     np.testing.assert_array_equal(actual.y, expected.y)
     assert actual.n_rhs == expected.n_rhs
-    assert solver.switches == 0 and "_implicit" not in vars(solver)
+    assert solver.switches == 0 and solver._exponential.n_rhs == 0
 
 
 def test_auto_switches_for_stiffness_and_returns_when_the_dynamics_change():
@@ -81,19 +81,19 @@ def test_auto_switches_for_stiffness_and_returns_when_the_dynamics_change():
 
     solver = AutoSolver(rtol=1e-8, atol=1e-11)
     result = solver(rhs, 0.0, 0.05, np.array([2.0]))
-    assert solver.stiff and solver.switches == 1
+    assert solver.exponential and solver.switches == 1
     assert result.n_rhs == calls < 3000
     np.testing.assert_allclose(result.y, [math.cos(0.05)], rtol=1e-8, atol=1e-10)
     rate = 1.0
     solver.parameters_changed()
     for k in range(6):
         result = solver(rhs, 0.05 + k * 0.02, 0.05 + (k + 1) * 0.02, result.y)
-    assert not solver.stiff and solver.switches == 2
+    assert not solver.exponential and solver.switches == 2
     assert result.n_rhs == calls
     np.testing.assert_allclose(result.y, [math.cos(0.17)], rtol=1e-8, atol=1e-10)
 
 
-def test_auto_keeps_the_implicit_solver_on_a_stiff_cable(tmp_path):
+def test_auto_uses_exponential_steps_on_a_stiff_cable(tmp_path):
     params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **QUIET, **{
         "simulation.t_end": 0.002,
         "simulation.energy_check": "off",
@@ -106,7 +106,7 @@ def test_auto_keeps_the_implicit_solver_on_a_stiff_cable(tmp_path):
     })
     simulation = peslite.Simulation(params)
     result = simulation.run(out_dir=tmp_path)
-    assert simulation.solver.stiff and simulation.solver.switches == 1
+    assert simulation.solver.exponential and simulation.solver.switches == 1
     assert result.n_rhs < 2400
 
 
@@ -242,6 +242,47 @@ def test_exact_circuit_block_retains_continuous_control_feedback(form):
     np.testing.assert_allclose(
         linear.J[np.ix_(other_states, circuit_states)], feedback, rtol=1e-8, atol=1e-10
     )
+
+
+@pytest.mark.parametrize("example", sorted(path.stem for path in EXAMPLES.glob("*.pes")))
+def test_exact_circuit_blocks_match_the_rhs_jacobian(example):
+    """Netlist matrices are in netlist state order; placement must map them, transforms included.
+    Each advertised column covers every row of its circuit."""
+    model = peslite.System(peslite.load(EXAMPLES / f"{example}.pes", **QUIET)).model
+    for y in (model.get_initial_values(),
+              model.get_initial_values() + np.linspace(0.5, 2.0, model.n_states)):
+        f0 = model.rhs(0.0, y)
+        for states, matrix, exact, _skipped in model.linear_blocks():
+            states = np.asarray(states, dtype=int)
+            exact = np.asarray(exact, dtype=int)
+            position = {int(state): column for column, state in enumerate(states)}
+            for state in exact:
+                step = 1e-6 * max(1.0, abs(y[state]))
+                unit = np.eye(1, model.n_states, state)[0] * step
+                forward = (model.rhs(0.0, y + unit) - f0) / step
+                backward = (f0 - model.rhs(0.0, y - unit)) / step
+                scale = max(np.abs(forward).max(), np.abs(backward).max(), 1.0)
+                if np.abs(forward - backward).max() > 1e-6 * scale:
+                    continue  # a switching boundary: one-sided derivatives differ
+                np.testing.assert_allclose(np.asarray(matrix)[:, position[state]], forward[states],
+                                           rtol=1e-6, atol=1e-6 * scale)
+
+
+
+def test_partial_netlist_keeps_the_branch_voltage_derivative():
+    params = peslite.load(EXAMPLES / "buck-example.pes", **{
+        "units.converter.bridge.model": "averaging",
+    })
+    model = peslite.System(params).model
+    y = model.get_initial_values().copy()
+    y[:2] = [12.0, 1.0]
+    linear = linear_system(model)
+    linear.ensure(model.rhs, 0.0, y, model.rhs(0.0, y).copy())
+    numerical = np.column_stack([
+        (model.rhs(0.0, y + delta).copy() - model.rhs(0.0, y - delta)) / 2e-5
+        for delta in np.eye(y.size) * 1e-5
+    ])
+    np.testing.assert_allclose(linear.J, numerical, rtol=1e-6, atol=1e-5)
 
 
 @pytest.mark.parametrize("method", ["trapezoidal", "radau"])
@@ -463,3 +504,114 @@ def test_circuit_models_preserve_the_same_simulation_equations(method, tmp_path)
 def test_implicit_solver_settings_reject_ineffective_combinations(changes, message):
     with pytest.raises(ConfigError, match=message):
         peslite.load(EXAMPLES / "gfl-example.pes", **changes)
+
+
+@pytest.mark.parametrize("method", ["trapezoidal", "radau"])
+def test_nominal_steps_share_factors_and_land_on_the_exact_boundary(method):
+    solver = ImplicitSolver(5e-5, method)
+    times = []
+
+    def rhs(t, y):
+        times.append(t)
+        return -y
+
+    y = np.array([1.0])
+    for i in range(20):
+        end = (i + 1) * solver.dt
+        y = solver(rhs, i * solver.dt, end, y).y
+        assert max(times) == end
+        if i == 0:
+            initial_count = solver.linear.n_factorizations
+    assert solver.linear.n_factorizations == initial_count
+
+
+def _network_params(method, n=26):
+    from peslite.assembly.syntax import from_dict
+
+    return from_dict({
+        "base": {"s_base": 1e6, "v_ll_rms": 690.0, "f0": 50.0},
+        "buses": {f"n{i}": {"c": 1e-4} for i in range(n)},
+        "branches": {
+            f"s{i}": {"bus1": f"n{i}", "bus2": f"n{i + 1}", "r": 0.1, "l": 1e-3}
+            for i in range(n - 1)
+        },
+        "sources": {"grid": {"bus": "n0", "l": 1e-3, "r": 0.02},
+                    "remote": {"bus": f"n{n - 1}", "l": 2e-3, "angle": 0.4}},
+        "events": {
+            "frequency": {"type": "set", "t": 2e-4, "set": {"sources.grid.f": 49.0}},
+            "open": {"type": "disconnect", "target": "s3", "t": 4e-4},
+            "phase": {"type": "set", "t": 6e-4, "set": {"sources.remote.angle": 0.1}},
+            "close": {"type": "connect", "target": "s3", "t": 8e-4},
+        },
+        "simulation": {"solver": {"method": method, "dt": 2e-5, "circuit_model": "nodal"},
+                       "t_end": 1e-3, "progress": {"enable": 0}, "energy_check": "off",
+                       "output": {"states": False, "signals": False, "energy": False}},
+    })
+
+
+@pytest.mark.parametrize("method,n", [("trapezoidal", 8), ("trapezoidal", 26), ("radau", 26)])
+def test_network_steps_match_dense_after_source_and_topology_changes(method, n):
+    params = _network_params(method, n)
+    sparse, dense = peslite.Simulation(params), peslite.Simulation(params)
+    dense.system.model.linear_structure().networks = ()
+    for sim in (sparse, dense):
+        sim.run(out_dir=None)
+    assert sparse.solver.linear._network is not None
+    assert dense.solver.linear.J is not None
+    assert sparse.result.final_states() == pytest.approx(
+        dense.result.final_states(), abs=1e-8, rel=1e-9)
+    if method == "trapezoidal":
+        assert 0 < sparse.result.n_rhs < dense.result.n_rhs
+
+
+def test_direct_network_reuses_only_unchanged_endpoints_and_nominal_steps(monkeypatch):
+    sim = peslite.Simulation(_network_params("trapezoidal", 8))
+    solver, model = sim.solver, sim.system.model
+    plan_type = type(model.linear_structure().networks[0])
+    bind = plan_type.step_inputs
+    bindings = []
+    evaluations = []
+
+    def track(plan, model):
+        bindings.append(plan)
+        read = bind(plan, model)
+
+        def evaluate(t):
+            evaluations.append(t)
+            return read(t)
+
+        evaluate.unchanged = read.unchanged
+        return evaluate
+
+    monkeypatch.setattr(plan_type, "step_inputs", track)
+    y = initial = model.get_initial_values()
+    dt = solver.dt
+    for i in range(20):
+        y = solver(model.rhs, i * dt, (i + 1) * dt, y).y
+    assert solver.n_rhs == solver.linear.n_factorizations == 1
+    assert len(bindings) == 1
+    assert evaluations == pytest.approx(np.arange(1, 21) * dt)
+    reference = ImplicitSolver(dt, linear=linear_system(model))
+    np.testing.assert_allclose(y, reference(model.rhs, 0.0, 20 * dt, initial).y)
+
+    # Manual changes can occur between calls without a scheduled event.
+    for i, change in enumerate(("state", "source", "switch"), start=20):
+        start, stop = i * dt, (i + 1) * dt
+        if change == "state":
+            y[0] += 1.0
+        elif change == "source":
+            sim.system.sources["grid"].voltage *= 0.5
+        else:
+            sim.system.switch("s3", False, start)
+        reference.parameters_changed()
+        expected = reference(model.rhs, start, stop, y).y
+        calls = solver.n_rhs
+        y = solver(model.rhs, start, stop, y).y
+        assert solver.n_rhs == calls + 1
+        np.testing.assert_allclose(y, expected)
+
+    count = solver.linear.n_factorizations
+    stop = 24 * dt - dt * 1e-10
+    result = solver(model.rhs, 23 * dt, stop, y)
+    assert solver.linear.n_factorizations == count + 1
+    np.testing.assert_allclose(result.y, reference(model.rhs, 23 * dt, stop, y).y)

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Added adaptive exponential integration and automatic switching between DP45 and exponential
+  steps in Python and generated C++.
+- Fixed missing Jacobian terms for circuits with signal feedback and reduced redundant work
+  at independent converter boundaries.
+- Added a [static web edition](docs/Graphical-Interface.md#web-edition) with Python and
+  WebAssembly execution, live results and local downloads.
+- Updated the GUI to use the PESLite palette and logo assets.
+- `peslite export --wasm` builds a standalone WebAssembly simulator with the WASI SDK.
+  Add `--run` to execute it with Node.js.
+- Standalone C++ simulations support table-driven controller references, series voltage injection
+  and shunt current injection.
+- `peslite export --run` reuses compiled programs across case names and adjustable parameter
+  changes, streams large parameter sets through standard input and supports Windows executable paths.
+- Generated C++ supports builds without exceptions and rechecks RK4 stability after parameter changes.
+- Reduced compilation memory use for shared expressions and reused implicit solver factorizations.
+- Corrected diode transition timing and source rates across circuit models.
+- CLI JSON results list repeated warnings once per command. The graphical interface refreshes
+  the file tree when a simulation finishes.
 - Removed unused netlist convenience methods, factorization counters and solver-specific evaluation
   counters; `n_rhs` remains the common solver workload metric.
 - The VS Code extension opens `.pesdbg` plans through the same read-only preview and shared Python

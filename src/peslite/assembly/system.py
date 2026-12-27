@@ -1166,11 +1166,9 @@ class _UnitAssembly:
 
     def include(self, other: "_UnitAssembly") -> None:
         """Merge one child assembly while preserving its single public unit mapping."""
-        _check_unique(self.units, other.units, "assembled unit name")
-        _check_unique(self.subsystems, other.subsystems, "assembled subsystem name")
-        self.units.update(other.units)
+        _merge_unique(self.units, other.units, "assembled unit name")
         self.components += other.components
-        self.subsystems.update(other.subsystems)
+        _merge_unique(self.subsystems, other.subsystems, "assembled subsystem name")
         self.signal_sources += other.signal_sources
         self.attached_ports += other.attached_ports
         _merge_unique(self.endpoints, other.endpoints, "unit endpoint")
@@ -1220,25 +1218,18 @@ def set_source_parameters(source: ACVoltageSource, cfg: Any,
     )
 
 
-def _part(parts: Mapping[str, Any], name: str, suffix: str = "") -> Any:
-    key = f"{name}.{suffix}" if suffix else name
-    return parts.get(key)
-
-
-def _assemble_dclink(name: str, cfg: Any, parts: Mapping[str, Any]) -> Any:
-    """Construct the ordinary DC-link component attached to a Unit's DC port."""
-    link = _part(parts, name, "dclink") or _parameterized(
-        lambda c: make_dclink(c.dclink), cfg,
-    )
+def _assemble_converter(converter, power_components, name: str, cfg: Any, system: "System",
+                        parts: Mapping[str, Any]) -> _UnitAssembly:
+    """Assemble a converter and bind its electrical parts to the public ports."""
+    link = parts.get(f"{name}.dclink") or _parameterized(lambda c: make_dclink(c.dclink), cfg)
     link.name, link.cfg, link.model = f"{name}.dclink", cfg.dclink, link
     link.assembled_port_bindings = ((f"{name}.bus.dc", link.port),)
     link.assembled_series_connections = {}
-    return link
-
-
-def _converter_assembly(name: str, cfg: Any, unit: Unit, dclink: Any,
-                        power_components: tuple[str, ...]) -> _UnitAssembly:
-    """Finish the common public-port assembly around one physical converter."""
+    unit = parts.get(name) or converter(
+        name, cfg, system.p.simulation,
+        system.buses[cfg.bus] if cfg.bus is not None else None,
+        link, ctrl=parts.get(f"{name}.ctrl"), modulator=parts.get(f"{name}.modulator"),
+    )
     spec = unit_type(cfg.type)
     power_bus = cfg.bus or unit.power_bus
     ports = {
@@ -1249,50 +1240,17 @@ def _converter_assembly(name: str, cfg: Any, unit: Unit, dclink: Any,
         unit.dc_bus: (ports["dc"],),
         power_bus: (ports["power"],),
         f"{name}.dclink": (ports["dc"],),
-        **{f"{name}.{part}": (ports["power"],) for part in power_components},
+        **{f"{name}.{part}": (ports["power"],) for part in power_components
+           if getattr(unit, part) is not None},
     }
     return _UnitAssembly(
         units={name: unit},
-        components=(dclink,),
+        components=(link,),
         ports=ports,
         default_port=spec.default_port,
         unit_port_bindings=bindings,
     )
 
-
-def _assemble_vsc(name: str, cfg: Any, system: "System",
-                  parts: Mapping[str, Any]) -> _UnitAssembly:
-    dclink = _assemble_dclink(name, cfg, parts)
-    unit = _part(parts, name) or VSC(
-        name,
-        cfg,
-        system.p.simulation,
-        system.buses[cfg.bus],
-        dclink,
-        ctrl=_part(parts, name, "ctrl"),
-        modulator=_part(parts, name, "modulator"),
-    )
-    return _converter_assembly(name, cfg, unit, dclink, ("branch_f",))
-
-
-def _assemble_dc_converter(name: str, cfg: Any, system: "System",
-                           parts: Mapping[str, Any]) -> _UnitAssembly:
-    dclink = _assemble_dclink(name, cfg, parts)
-    unit = _part(parts, name) or DCConverter(
-        name,
-        cfg,
-        system.p.simulation,
-        system.buses[cfg.bus] if cfg.bus is not None else None,
-        dclink,
-        ctrl=_part(parts, name, "ctrl"),
-        modulator=_part(parts, name, "modulator"),
-    )
-    power_components = []
-    if unit.branch_f is not None:
-        power_components.append("branch_f")
-    if unit.conduction is not None:
-        power_components.append("conduction")
-    return _converter_assembly(name, cfg, unit, dclink, tuple(power_components))
 
 def _assemble_unit(name: str, cfg: Any, system: "System",
                    parts: Mapping[str, Any]) -> _UnitAssembly:
@@ -1782,10 +1740,18 @@ class System:
         for circuit in changed:
             circuit.plan_changed = False
 
-    def plan_export(self) -> None:
-        """Build a fixed model schedule that covers all compiled circuit modes."""
+    def plan_export(self, *, mode_budget: int | None = None) -> None:
+        """Specialize event-owned connections for the exported schedule and equations."""
+        commands = {path for change in self.p.changes for path in change.connections}
+        self.fixed_connections = {
+            (id(breaker), "breaker_open")
+            for section, members in (("branches", self.branches), ("sources", self.sources))
+            for name, member in members.items()
+            if f"{section}.{name}.connected" not in commands
+            for breaker in (getattr(member, "branch", member),)
+        }
         for circuit in self.circuits:
-            circuit.plan_export()
+            circuit.plan_export(self.fixed_connections, mode_budget)
         self.refresh_circuit_plan()
 
     def check_events(self, p: Params) -> None:
@@ -1858,7 +1824,7 @@ register_unit_type(
     measurement_channels=frozenset(("u_g", "i_c", "u_dc")),
     current_channel="i_c",
     validator=_unit,
-    assembler=_assemble_vsc,
+    assembler=partial(_assemble_converter, VSC, ("branch_f",)),
 )
 register_unit_type(
     "dc_converter",
@@ -1871,5 +1837,5 @@ register_unit_type(
     measurement_channels=frozenset(("current", "voltage", "vin", "power")),
     current_channel="current",
     validator=_dc_converter,
-    assembler=_assemble_dc_converter,
+    assembler=partial(_assemble_converter, DCConverter, ("branch_f", "conduction")),
 )

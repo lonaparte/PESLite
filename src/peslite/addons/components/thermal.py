@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Mapping, Protocol, Sequence
 
 import numpy as np
-from scipy.interpolate import RegularGridInterpolator
 
 from ...assembly.elements import Element
 from ...solver import Bag, ConfigError, Empty, OutputMethod, Port
@@ -45,11 +44,6 @@ def _finite(value: float, label: str) -> float:
     if not np.isfinite(number):
         raise ValueError(f"{label} must be finite")
     return number
-
-
-def _record(prefix: str, names: tuple[str, ...]) -> type[Bag]:
-    """Return one cached state/input/output record type for a field layout."""
-    return record_type(prefix, names)
 
 
 @dataclass(frozen=True)
@@ -265,13 +259,13 @@ class SharedThermalModel:
         initial = network.ambient_K if initial_K is None else _finite(initial_K, "initial_K")
         if initial <= 0:
             raise ValueError("initial_K must be positive")
-        self.state = _record("_SharedThermalState", self.state_names)(
+        self.state = record_type("_SharedThermalState", self.state_names)(
             **dict.fromkeys(self.state_names, initial)
         )
-        self.input = _record("_SharedThermalInput", self.input_names)(
+        self.input = record_type("_SharedThermalInput", self.input_names)(
             **dict.fromkeys(self.input_names, 0.0)
         )
-        self.output = _record("_SharedThermalOutput", self.output_names)()
+        self.output = record_type("_SharedThermalOutput", self.output_names)()
         self.set_outputs(0.0)
 
     def _temperatures(self) -> np.ndarray:
@@ -421,6 +415,8 @@ class LossTable:
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "_names", tuple(self.axes))
         object.__setattr__(self, "_grid", tuple(grid))
+        from scipy.interpolate import RegularGridInterpolator
+
         object.__setattr__(self, "_interpolator", RegularGridInterpolator(
             grid, values, method="linear", bounds_error=self.out_of_range == "error",
             fill_value=None,
@@ -762,7 +758,7 @@ class ElectroThermalModel:
                      else _positive(initial_temperature_K, "initial_temperature_K"))
         values = ([reference - network.ambient_K] * len(self._temperature_names)
                   if self._foster else [reference] * len(self._temperature_names))
-        self.state = _record("_ThermalState", self.state_names)(
+        self.state = record_type("_ThermalState", self.state_names)(
             **dict(zip(self._temperature_names, values))
         )
         self.last_transition_id = -1

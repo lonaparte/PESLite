@@ -246,7 +246,7 @@ def test_adaptive_solver_locates_the_same_discontinuous_conduction(tmp_path):
         assert max(abs(fixed_i[t] - other[t]) for t in fixed_i) < 1e-6 * scale
 
 
-@pytest.mark.parametrize("method", ["DOP853", "DP45", "radau", "auto"])
+@pytest.mark.parametrize("method", ["DOP853", "DP45", "radau", "auto", "exponential"])
 def test_adaptive_solver_observes_commutations_at_its_own_steps(method, tmp_path):
     fixed = _tree(SS, 200.0, 0.2e-3)
     fixed["simulation"]["output"]["period"] = 2e-5

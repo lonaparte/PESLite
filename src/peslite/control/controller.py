@@ -690,9 +690,9 @@ class VSCController(_GraphRuntime):
             if graph.probe_names:
                 log.update(graph.probe_values(control_meas))
             self.last_log = log
-        commands = ({port: self.graph.output(port, control_meas) for port in self._carried_outputs}
-                    if self._carried_outputs else None)
-        commands = {**dict(zip(("d_a", "d_b", "d_c"), duty)), **(commands or {})}
+        commands = dict(zip(("d_a", "d_b", "d_c"), duty))
+        for port in self._carried_outputs:
+            commands[port] = graph.output(port, control_meas)
         return ControlOutput(log=log, theta=self.theta, omega=self.omega,
                              gates=gates, startup_complete=startup.complete, commands=commands)
 

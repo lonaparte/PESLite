@@ -282,6 +282,30 @@ def test_active_set_matches_independent_two_dimensional_active_set_enumeration()
         assert actual == pytest.approx(expected[0], abs=2e-8)
 
 
+def test_ccs_checks_and_predicts_with_the_bounded_plan():
+    plan = np.array([-1e-16, 1.0 + np.finfo(float).eps])
+    controller = CCSMPC(
+        LinearModel([[0.0]], [[1.0]]), 2, input_bounds=(0.0, 1.0),
+        backend=lambda _: SolverResult(plan, True, "optimal"),
+    )
+    result = controller.solve([0.0], [[0.0], [1.0]])
+    assert result.success
+    np.testing.assert_array_equal(result.action, [0.0])
+    np.testing.assert_array_equal(result.inputs[:, 0], [0.0, 1.0])
+    np.testing.assert_array_equal(result.states[:, 0], [0.0, 0.0, 1.0])
+
+
+def test_ccs_rejects_projection_that_violates_a_state_bound():
+    controller = CCSMPC(
+        LinearModel([[0.0]], [[10.0]]), 1, input_bounds=(0.0, 1.0),
+        state_bounds=(-1.0, -5e-7), feasibility_tolerance=1e-7,
+        backend=lambda _: SolverResult(np.array([-5e-8]), True, "optimal"),
+    )
+    result = controller.solve([0.0], [-5e-7])
+    assert result.status == "invalid_solution"
+    assert result.action is None
+
+
 @pytest.mark.parametrize("solution", [[np.nan, 0.0], [0.0], [2.0, 0.0], [0.0 + 1j, 0.0], ["bad", "data"]])
 def test_invalid_backend_solution_never_becomes_an_action(solution):
     controller = CCSMPC(LinearModel([[1.0]], [[1.0]]), 2, input_bounds=(-1.0, 1.0),

@@ -251,6 +251,24 @@ def test_explicit_step_check_and_linearization_share_the_exact_circuit_matrix(ex
         assert bound.maximum >= radius * (1.0 - 1e-12)
 
 
+@pytest.mark.parametrize("form", ["device", "statewise", "nodal"])
+def test_linear_blocks_follow_model_state_order(form):
+    model = peslite.Simulation(peslite.load(
+        EXAMPLES / "wpt-lcc-example.pes", **QUIET, **{"simulation.solver.circuit_model": form},
+    )).system.model
+    y = model.get_initial_values()
+    model.rhs(0.0, y)
+    indices, matrix, exact, _ = model.linear_blocks()[0]
+    np.testing.assert_array_equal(exact, indices)
+    for column, index in enumerate(indices):
+        delta = np.zeros_like(y)
+        delta[index] = 1e-3
+        plus = model.rhs(0.0, y + delta).copy()
+        minus = model.rhs(0.0, y - delta)
+        np.testing.assert_allclose(matrix[:, column], (plus - minus)[indices] / 2e-3,
+                                   rtol=1e-9, atol=1e-6)
+
+
 @pytest.mark.parametrize("method", ["euler", "heun", "RK4"])
 @pytest.mark.parametrize("step", [1e-4, 1e-2])
 def test_vectorized_stability_matches_the_scalar_tableau(method, step):

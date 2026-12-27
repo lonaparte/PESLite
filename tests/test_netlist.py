@@ -13,6 +13,7 @@ import peslite
 from conftest import EXAMPLES, QUIET
 from peslite.assembly.elements import (Circuit, NetlistBuilder, NetworkView, _live_statements,
                                       _ModeStructure, bind_device, compile_network)
+from peslite.assembly.syntax import from_dict
 from peslite.components.source import ACVoltageSource
 from peslite.solver import FixedStepSolver
 from peslite.solver import netlist as nl
@@ -36,6 +37,65 @@ def test_source_rate_uses_one_shared_central_difference_interval():
 
     assert len(evaluated) == 2
     assert actual == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("form", ("device", *FORMS))
+def test_source_rates_use_the_representable_time_interval(form):
+    net = Netlist(form)
+    a, b = Node(), Node()
+    net.add(VoltageSource(a, None, lambda t: t), Capacitor(a, None, 1e-3, [0]),
+            CurrentSource(None, b, lambda t: t), Inductor(b, None, 1e-3, [1]))
+    t = 1e6
+    np.testing.assert_allclose(net.evaluate(t, np.array([t, t])), [1., 1.], rtol=1e-14)
+
+
+def test_switch_plan_reads_live_bindings_and_callbacks_after_assembly():
+    net = Netlist()
+    builder = NetlistBuilder(net)
+    record = SimpleNamespace(open=False, gain=1)
+    node = Node()
+    assert net.switch_positions() == ()
+    net.add(Switch(node, None, builder.value(record, "open", invert=True)))
+    assert net.mode().closed == (True,)
+    net.add(Switch(node, None, builder.value(record, "gain", factor=-2)),
+            Switch(node, None, lambda: record.open))
+    assert net.mode().closed == (True, True, False)
+    record.open, record.gain = True, 0
+    assert net.mode().closed == (False, False, True)
+
+
+@pytest.mark.parametrize("form", ("device", *FORMS))
+def test_held_source_uses_zero_rate_unless_a_derivative_is_supplied(form):
+    net = Netlist(form)
+    builder = NetlistBuilder(net)
+    record = SimpleNamespace(voltage=2.0 + 1j, rate=1.0 - 3j)
+    a, b = Node(2), Node(2)
+    value = builder.value(record, "voltage")
+    net.add(VoltageSource(a, None, value), Capacitor(a, None, 1e-3, [0, 1]),
+            VoltageSource(b, None, value, builder.value(record, "rate")),
+            Capacitor(b, None, 1e-3, [2, 3]))
+    # No distinct central-difference samples are representable at this time.
+    t = 1e10
+    expected = [0.0, 0.0, 1.0, -3.0]
+    np.testing.assert_array_equal(net.rates(t), expected)
+    np.testing.assert_array_equal(net.source_rates(t), expected)
+    np.testing.assert_allclose(net.evaluate(t, np.array([2., 1., 2., 1.])), expected)
+
+
+def test_shifted_network_retries_an_inaccurate_factorization(monkeypatch):
+    original = nl.splu
+    calls = []
+
+    def factor(matrix, **options):
+        calls.append(options)
+        if len(calls) == 1:
+            return SimpleNamespace(solve=np.zeros_like)
+        return original(matrix, **options)
+
+    monkeypatch.setattr(nl, "splu", factor)
+    lu = nl._factor(nl.sp.identity(3), "test", prefer_diagonal=True)
+    np.testing.assert_array_equal(lu.solve(np.ones(3)), np.ones(3))
+    assert len(calls) == 2
 
 
 def test_symbolic_solve_uses_a_free_reference_only_for_a_proven_gauge():
@@ -335,13 +395,11 @@ def test_large_numeric_stage_dependencies_follow_the_network_structure(
 
 def test_generated_equations_keep_only_statements_used_by_the_requested_values():
     statements = ["    a = f(t)", "    b = g(t)", "    c = 2.0 * a", "    d = b + c"]
-    assert _live_statements(statements, ["c + 1.0"]) == [
-        "    a = f(t)", "    c = 2.0 * a",
-    ]
-    assert _live_statements(statements, ["d"]) == statements
-    assert _live_statements(["    x, y = pair(t)"], ["1.0"]) == [
-        "    x, y = pair(t)",
-    ]
+    assert _live_statements(statements, ["c + 1.0"]) == (
+        ["    a = f(t)", "    c = 2.0 * a"], {"f", "t"},
+    )
+    assert _live_statements(statements, ["d"]) == (statements, {"f", "g", "t"})
+    assert _live_statements(["    x, y = pair(t)"], ["1.0"])[0] == ["    x, y = pair(t)"]
 
 
 def test_selected_scalar_outputs_follow_a_dynamic_transformer_mode():
@@ -464,6 +522,24 @@ def test_scalar_reduction_does_not_treat_parallel_branches_as_a_series_path():
     )
     derivatives, _outputs, _selected_outputs = net.scalar_evaluators()
     assert derivatives(0.0, (1.0,))[0] == pytest.approx(9_000.0)
+
+
+@pytest.mark.parametrize("form", ("device", *FORMS))
+def test_commutation_margin_tracks_conduction_changes_at_the_same_time(form):
+    circuit = Circuit(form)
+    circuit.netlist = net = Netlist(form)
+    circuit.gather = list  # No energy storage in this circuit.
+    circuit.locate_commutations = True
+    source, load = Node(), Node()
+    diode = Diode(source, load)
+    net.add(VoltageSource(source, None, lambda _t: 10.0), diode, Resistor(load, None, 2.0))
+
+    net.evaluate(circuit.t, np.empty(0))
+    assert circuit.commutation_margin() == pytest.approx(-10.0)
+    net.set_conducting(diode, True)
+    assert circuit.commutation_margin() == pytest.approx(5.0)
+    net.set_conducting(diode, False)
+    assert circuit.commutation_margin() == pytest.approx(-10.0)
 
 
 def test_diode_state_relation_is_proved_from_compiled_network_equations():
@@ -688,7 +764,11 @@ def test_export_planning_covers_default_device_circuits_and_diode_modes():
     circuit, = direct.system.circuits
     decompositions = tuple(value for value in circuit._mode_decompositions.values() if value)
     assert decompositions
-    assert decompositions[-1].variables == (("closed", 0), ("closed", 1))
+    # The grid connection is fixed, the converter breaker can still trip.
+    variable, = decompositions[-1].variables
+    assert variable[0] == "closed"
+    switch = circuit.netlist._switches[variable[1]]
+    assert switch.closed.record is direct.system.units["vsc"].branch_f
 
     diode = peslite.Simulation(peslite.load(
         EXAMPLES / "buck-example.pes", **QUIET,
@@ -959,6 +1039,41 @@ def test_assembled_netlist_preserves_component_views(circuit_model):
     assert simulation.ph_report.verdict == "port-hamiltonian"
 
 
+@pytest.mark.parametrize("form", ("device", *FORMS))
+def test_resistive_bridge_power_follows_switching_without_storage(form, tmp_path):
+    simulation = peslite.Simulation(from_dict({
+        "base": {"s_base": 5000.0, "v_ll_rms": 400.0, "f0": 50.0},
+        "units": {"conv": {
+            "type": "dc_converter",
+            "dclink": {"vdc_ref": 400.0, "source": {"type": "voltage"}},
+            "bridge": {"type": "full_bridge", "model": "switching"},
+            "pwm": {"f_sw": 50e3},
+            "ctrl": {"type": "phase_shift", "computation": 0.0,
+                     "loops": {"PhaseShiftModulation": {}},
+                     "references": {"width": 0.6, "frequency": 50e3}},
+        }},
+        "elements": {"load": {"type": "resistor", "bus": "conv.power", "r": 10.0}},
+        "simulation": {
+            "t_end": 40e-6, "energy_check": "strict",
+            "solver": {"circuit_model": form, "dt": 1e-7, "phs_check_step": 1},
+            "output": {"period": 5e-7, "record_every": 1, "signals": True, "energy": True},
+        },
+    }))
+    model = simulation.system.model
+    assert model.n_states == 0
+    y = model.get_initial_values()
+    for q in (1.0, 0.0, -1.0):
+        model.set_zoh_input("conv.q", q)
+        power = (400.0 * q) ** 2 / 10.0
+        assert model.energy_powers(0.0, y) == pytest.approx((power, power))
+
+    result = simulation.run(out_dir=tmp_path)
+    power = result.plant["load.power"]
+    assert set(power) == {0.0, 16000.0}
+    np.testing.assert_allclose(result.energy["power_supplied_W"], power)
+    np.testing.assert_allclose(result.energy["power_dissipated_W"], power)
+
+
 def test_energy_audit_evaluates_device_circuit_power_once(monkeypatch):
     simulation = peslite.Simulation(peslite.load(
         EXAMPLES / "gfl-example.pes", **QUIET,
@@ -1038,3 +1153,76 @@ def test_symbolic_factors_replay_the_joint_elimination():
         assert nl._symbolic_source(factors.solve(right)) == nl._symbolic_source(joint)
     with pytest.raises(ValueError):
         factors.solve([0.0, 0.0, 0.0])
+
+
+@pytest.mark.parametrize("shift", [2.5e-5, 1.0e-5 + 4.0e-6j])
+def test_shifted_network_retains_source_rates_and_coupled_states(shift):
+    net = Netlist("nodal")
+    a, b, c, supply = Node(), Node(), Node(), Node()
+    net.add(VoltageSource(supply, None, lambda t: 10.0 + t), Switch(supply, a, lambda: True),
+            Capacitor(a, None, 1e-6, [0]), Resistor(a, b, 2.0),
+            Inductor(branches=[(b, None), (c, None)], state=[2, 1],
+                     L=[[1e-3, 0.1e-3], [0.1e-3, 2e-3]]),
+            Resistor(c, None, 3.0))
+    topology = net.topology()
+    solve = topology.shifted_state_solver(shift)
+    assert topology._state_space is None
+    r = np.array([3.0, -0.5, 0.1])
+    space = topology.state_space
+    matrix = np.eye(3) - shift * space.A
+    np.testing.assert_allclose(solve(r), np.linalg.solve(matrix, r), atol=1e-12)
+    u, du = np.array([5.0]), np.array([7.0])
+    x, dx = solve(r, np.concatenate((u, du)))
+    np.testing.assert_allclose(x, r + shift * dx)
+    np.testing.assert_allclose(dx, space.A @ x + space.B @ u + space.B1 @ du, atol=1e-10)
+
+
+@pytest.mark.parametrize("grounded", [False, True])
+@pytest.mark.parametrize("dim", [1, 2])
+def test_shifted_network_merges_short_chains_and_preserves_reference(grounded, dim):
+    net = Netlist("nodal")
+    a, b, c, d = (Node(dim) for _ in range(4))
+    reference = None if grounded else Node(dim)
+    net.add(Resistor(a, b, 0.0), Switch(b, c, lambda: True),
+            Inductor(c, d, 1e-3, list(range(dim))),
+            Capacitor(d, a, 1e-5, list(range(dim, 2 * dim))),
+            Switch(c, reference, lambda: True))
+    top = net.topology()
+    r = np.arange(1., 2 * dim + 1.)
+    shift = 2.5e-5
+    solve = top.shifted_state_solver(shift)
+    expected = np.linalg.solve(np.eye(r.size) - shift * top.state_space.A, r)
+    np.testing.assert_allclose(solve(r), expected, atol=1e-12)
+
+
+def test_network_inputs_share_voltage_and_current_waveforms_and_preserve_custom_laws():
+    from peslite.assembly.elements import circuit_structure, lower
+    from peslite.components.source import ACCurrentSource, DCCurrentSource, DCVoltageSource
+    from peslite.solver.model import Model
+
+    ac = ACVoltageSource(300.0, 20.0)
+    dc = DCVoltageSource(12.0)
+    current = ACCurrentSource(310.0, 5.0, phases=1)
+    held = DCCurrentSource(1.0)
+    custom = ACCurrentSource(320.0, 2.0, phi=lambda t: 0.1 * t * t, phases=1)
+    parts = dict(ac=ac, dc=dc, current=current, held=held, custom=custom)
+    ports = {"a": [ac.emf_port], "b": [dc.emf_port, current.port, held.port, custom.port]}
+    declarations = {id(sub): compile_network(sub) for sub in parts.values()}
+    subs, links, zoh, circuit = lower("nodal", parts, {}, {}, ports, declarations)
+    model = Model(subs, links, zoh, linear_structure=lambda m: circuit_structure(m, [circuit]))
+    y = model.get_initial_values()
+    net = circuit.netlist
+    inputs = None
+    for level in (1.0, 3.0):
+        held.set_parameters(current=level)
+        model.sync(0.0, y)
+        if inputs is not None:
+            assert not inputs.unchanged(0.03)
+        inputs = circuit._structure_plan.step_inputs(model)
+        for t in (0.001, 0.03):
+            values = inputs(t).copy()
+            assert inputs.unchanged(t)
+            model.sync(t, y)
+            np.testing.assert_allclose(values, net.inputs(t), rtol=1e-14, atol=1e-14)
+    custom.phase = lambda t: 0.5 * t
+    assert not inputs.unchanged(t)

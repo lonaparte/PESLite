@@ -20,10 +20,12 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cache, cached_property, partial
@@ -45,10 +47,15 @@ from ..components.pwm import PHASE_SHIFT_MODES
 from ..control.blocks import OutputLimit
 from ..control.controller import GraphController, VSCController
 from ..solver.energy import Port, re_product
-from ..solver.signals import DelayedSignal
-from ..solver.integrators import (DormandPrince45, FixedStepSolver, ImplicitSolver, TABLEAUS,
-                                  _JACOBIAN_STEP, _MAX_SPLITS, _NEWTON_ITERATIONS,
-                                  _NEWTON_SCALE, _STABILITY_HALF_DISK, _TABLEAUX, _THETA_MAX)
+from ..solver.signals import DelayedSignal, TableSignal
+from ..solver.integrators import (AutoSolver, DormandPrince45, ExponentialSolver, FixedStepSolver,
+                                  ImplicitSolver, TABLEAUS, _AFFINE_COLUMN_RTOL, _AUTO_ACCURACY_STEPS,
+                                  _AUTO_BACKOFF_LIMIT, _AUTO_STIFF_STEPS, _AUTO_STIFFNESS,
+                                  _DRIFT_NODE, _EXPONENTIAL_CACHE,
+                                  _EXPONENTIAL_ORDER, _JACOBIAN_STEP, _MAX_SPLITS, _MODE_CACHE,
+                                  _NEGLIGIBLE_CORRECTION, _NEWTON_ITERATIONS, _NEWTON_SCALE,
+                                  _PHI_SCALED_NORM, _PHI_TERMS, _PROBE_RTOL, _STABILITY_HALF_DISK,
+                                  _TABLEAUX, _TAYLOR_THETA, _THETA_MAX, _UNIT_ROUNDOFF)
 from ..solver.model import _dependency_plan, _record_fields, commutation_tolerance
 from ..solver.netlist import (Element as NetlistElement, Mode, Netlist, Topology,
                               _Degenerate, _FLOAT_RTOL, _MARGIN_RTOL, _MAX_PATTERNS,
@@ -56,12 +63,13 @@ from ..solver.netlist import (Element as NetlistElement, Mode, Netlist, Topology
                               _symbolic_source)
 from ..solver.timing import TIME_EPS
 from ..solver.commutation import Commutation
+from .control import _ReferenceValues
 from .elements import (_BoundValue, _NETWORK_DECLARATION, _mode_decomposition,
                        compile_network, unit_type)
 from ..control.protection import ProtectionStats
 from .syntax import (ConfigError, PARAMETER_DOMAINS, UnitParams,
                      _PARAMETER_RECORDER, _event_assignments,
-                     _native_text, _written_out, connection_defaults, dumps,
+                     _native_text, _unit_items, _written_out, connection_defaults, dumps,
                      parameter_leaves)
 from .exporter import ExportResult, _exporter, _signal_names
 from .system import Plant, _source_scenario
@@ -136,12 +144,12 @@ public:
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
         const auto result = std::to_chars(
             text, text + sizeof text, value, std::chars_format::general, precision_);
-        if (result.ec != std::errc{}) throw std::runtime_error("cannot format CSV value");
+        if (result.ec != std::errc{}) fail("cannot format CSV value");
         append(text, static_cast<std::size_t>(result.ptr - text));
 #else
         const int length = std::snprintf(text, sizeof text, "%.*g", precision_, value);
         if (length < 0 || static_cast<std::size_t>(length) >= sizeof text)
-            throw std::runtime_error("cannot format CSV value");
+            fail("cannot format CSV value");
         append(text, static_cast<std::size_t>(length));
 #endif
         return *this;
@@ -161,7 +169,7 @@ public:
     CsvStream& operator<<(T value) {
         char text[32];
         const auto result = std::to_chars(text, text + sizeof text, value);
-        if (result.ec != std::errc{}) throw std::runtime_error("cannot format CSV value");
+        if (result.ec != std::errc{}) fail("cannot format CSV value");
         append(text, static_cast<std::size_t>(result.ptr - text));
         return *this;
     }
@@ -179,6 +187,60 @@ private:
     std::string buffer_;
     int precision_ = 6;
 };'''
+
+_REFERENCE_TABLE = r'''enum class Outside { hold, zero, linear, error };
+
+template <std::size_t N, std::size_t K> struct ReferenceTable {
+    double time[N], polynomial[N][K];
+    bool repeat;
+    Outside outside;
+    double left_slope, right_slope;
+
+    std::size_t locate(double& t) const {
+        std::size_t pos = std::upper_bound(time, time + N, t) - time;
+        if (pos < N && time[pos] - t < time_eps) t = time[pos++];
+        else if (pos && t - time[pos - 1] < time_eps) t = time[pos - 1];
+        return pos;
+    }
+
+    double operator()(double t) const {
+        if (!std::isfinite(t)) fail("non-finite reference time");
+        auto pos = locate(t);
+        if (repeat && t >= time[N - 1]) {
+            t = time[0] + std::fmod(t - time[0], time[N - 1] - time[0]);
+            pos = locate(t);
+        }
+        if (!pos || t > time[N - 1]) {
+            const auto edge = pos ? N - 1 : 0;
+            const double value = polynomial[edge][K - 1];
+            switch (outside) {
+            case Outside::zero: return 0.0;
+            case Outside::hold: return value;
+            case Outside::linear: return value + (pos ? right_slope : left_slope) * (t - time[edge]);
+            case Outside::error: fail("reference time outside the table interval");
+            }
+        }
+        const auto i = pos - 1;
+        double value = 0.0;
+        for (double coefficient : polynomial[i]) value = value * (t - time[i]) + coefficient;
+        return value;
+    }
+};'''
+
+
+def _reference_table(symbol: str, table: TableSignal) -> str:
+    """Export the interpolation polynomials already fitted by TableSignal."""
+    pieces = table._coefficients
+    if table.interpolation == "zero_order_hold":
+        pieces = tuple((v,) for v in table.value[:-1])
+    width = len(pieces[0]) if pieces else 1
+    last = (0.0,) * (width - 1) + (table.value[-1],)
+    rows = ",\n    ".join("{" + ", ".join(map(_number, row)) + "}" for row in (*pieces, last))
+    return (f"constexpr ReferenceTable<{len(table.time)}, {width}> {symbol}{{\n"
+            f"    {{{', '.join(map(_number, table.time))}}}, {{{rows}}},\n"
+            f"    {str(table.repeat).lower()}, Outside::{table.extrapolation}, "
+            f"{_number(table._left_slope)}, {_number(table._right_slope)}}};")
+
 
 _MOVING_WINDOW = r'''template <std::size_t N> struct MovingWindow {
     std::array<double, N> buf{};
@@ -208,7 +270,7 @@ inline DenseFactor dense_factor(std::vector<double> matrix, std::size_t n) {
         factor.pivots[column] = pivot;
         if (!(std::abs(factor.lu[pivot * n + column])
                 > std::numeric_limits<double>::epsilon()))
-            throw std::runtime_error("singular dense linear system");
+            fail("singular dense linear system");
         if (pivot != column)
             for (std::size_t entry = 0; entry < n; ++entry)
                 std::swap(factor.lu[column * n + entry], factor.lu[pivot * n + entry]);
@@ -264,7 +326,22 @@ def _specialized_zero(value):
     return False
 
 
-_INLINE_ATTRIBUTES = r'''
+_LAST_VALUE = r'''
+template<class T> struct LastValue {
+    double key = std::numeric_limits<double>::quiet_NaN();
+    T value{};
+
+    template<class F> T evaluate(double x, F compute) noexcept {
+        if (x != key || std::signbit(x) != std::signbit(key)) {
+            value = compute(x);
+            key = x;
+        }
+        return value;
+    }
+};
+'''
+
+_RUNTIME_SUPPORT = r'''
 #if defined(_MSC_VER)
 #define PESLITE_FORCEINLINE __forceinline
 #define PESLITE_INLINE_LAMBDA
@@ -275,9 +352,23 @@ _INLINE_ATTRIBUTES = r'''
 #define PESLITE_FORCEINLINE inline
 #define PESLITE_INLINE_LAMBDA
 #endif
+
+inline int report_error(std::string_view message) {
+    std::cerr << "peslite: " << message << '\n';
+    return 1;
+}
+
+template <class Message>
+[[noreturn]] inline void fail(Message message) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    throw std::runtime_error(message);
+#else
+    std::exit(report_error(message));
+#endif
+}
 '''
 
-_ALGEBRAIC_SOLVER = _INLINE_ATTRIBUTES + r'''
+_ALGEBRAIC_SOLVER = r'''
 template <typename Value, typename Sweep>
 PESLITE_FORCEINLINE void solve_algebraic(Sweep sweep, Value& current, Value& inverse, bool& has_inverse,
                             int iterations, double rtol, double atol, double step_limit,
@@ -288,38 +379,29 @@ PESLITE_FORCEINLINE void solve_algebraic(Sweep sweep, Value& current, Value& inv
     auto close = [&](Value a, Value b) {
         return std::abs(a - b) <= atol + rtol * std::max({1.0, std::abs(a), std::abs(b)});
     };
-    Value x0 = current, y0 = sweep(x0), r0 = y0 - x0;
-    if (close(y0, x0)) {
-        if (has_inverse) {
-            const Value corrected = x0 - inverse * r0;
-            if (finite(corrected)
-                    && std::abs(corrected - x0) <= step_limit * std::max({1.0, std::abs(x0), std::abs(y0)}))
-                sweep(corrected);
-        }
-        return;
-    }
-    Value x1 = has_inverse ? x0 - inverse * r0 : y0;
-    if (!finite(x1) || std::abs(x1 - x0) > step_limit * std::max({1.0, std::abs(x0), std::abs(y0)}))
-        x1 = y0;
-    for (int iteration = 0; iteration < iterations - 1; ++iteration) {
-        const Value y1 = sweep(x1), r1 = y1 - x1, denominator = r1 - r0;
-        if (denominator != Value{}) {
-            const Value estimate = (x1 - x0) / denominator;
+    Value x = current, previous{}, residual{};
+    bool correcting = false;
+    for (int iteration = 0; ; ++iteration) {
+        const Value y = sweep(x);
+        if (correcting) return;
+        const Value r = y - x;
+        if (iteration && r != residual) {
+            const Value estimate = (x - previous) / (r - residual);
             if (finite(estimate)) { inverse = estimate; has_inverse = true; }
         }
-        if (close(y1, x1)) {
-            const Value corrected = has_inverse ? x1 - inverse * r1 : x1;
-            if (finite(corrected)
-                    && std::abs(corrected - x1) <= step_limit * std::max({1.0, std::abs(x1), std::abs(y1)}))
-                sweep(corrected);
-            return;
+        correcting = close(y, x);
+        const Value next = has_inverse ? x - inverse * r : (correcting ? x : y);
+        const bool valid = finite(next)
+            && std::abs(next - x) <= step_limit * std::max({1.0, std::abs(x), std::abs(y)});
+        if (correcting) {
+            if (!valid || (!iteration && !has_inverse)) return;
+        } else if (iteration + 1 >= iterations) {
+            fail(error);
         }
-        Value x2 = has_inverse ? x1 - inverse * r1 : y1;
-        if (!finite(x2) || std::abs(x2 - x1) > step_limit * std::max({1.0, std::abs(x1), std::abs(y1)}))
-            x2 = y1;
-        x0 = x1; r0 = r1; x1 = x2;
+        previous = x;
+        residual = r;
+        x = valid ? next : y;
     }
-    throw std::runtime_error(error);
 }
 '''
 
@@ -361,7 +443,7 @@ public:
 
     void accept(double t, Value value) {
         if (!times.empty() && t < times.back() - time_eps)
-            throw std::runtime_error("delay-history samples must be chronological");
+            fail("delay-history samples must be chronological");
         if (!times.empty() && std::abs(t - times.back()) <= time_eps) {
             times.back() = t;
             values.back() = value;
@@ -441,7 +523,7 @@ _CONDUCTION_KERNEL = r'''
     public:
         explicit Commutation(Simulator& owner) : sim(owner) {}
 
-        void synchronize(double t) {
+        void synchronize(double t, const State* left = nullptr) {
             if constexpr (commutation_count == 0) return;
             for (int iteration = 0; iteration < @@MAX_COMMUTATIONS@@; ++iteration) {
                 sim.sync(t);
@@ -458,10 +540,11 @@ _CONDUCTION_KERNEL = r'''
                     sim.sync(t);
                     if (sim.commutation_next(k) <= t + tolerance(t)
                             || sim.commutation_margin(k, t) < 0.0)
-                        sim.commutate(k, t);
+                        sim.commutate(k, t, left ? *left : sim.y);
                 }
+                left = nullptr;
             }
-            throw std::runtime_error("commutations cannot settle without time advancing");
+            fail("commutations cannot settle without time advancing");
         }
 
         void advance(double& t, double target) {
@@ -479,8 +562,11 @@ _CONDUCTION_KERNEL = r'''
                 State trial = sim.y;
                 auto trial_history = sim.history_checkpoint();
                 double upper_margin = margin(end, trial, guarded);
+                State lower_state;
+                const State* left = nullptr;
                 if (upper_margin < 0.0) {
                     double lower = begin, upper = end;
+                    lower_state = initial;
                     double lower_margin = margin(begin, initial, guarded);
                     bool bisect_next = false;
                     for (int iteration = 0; iteration < @@LOCATOR_ITERATIONS@@; ++iteration) {
@@ -504,7 +590,7 @@ _CONDUCTION_KERNEL = r'''
                             upper = middle; upper_margin = value; trial = sim.y;
                             trial_history = sim.history_checkpoint();
                         }
-                        else { lower = middle; lower_margin = value; }
+                        else { lower = middle; lower_margin = value; lower_state = sim.y; }
                         if (interpolated) {
                             const double adjacent = middle + (invalid ? -resolution : resolution);
                             if (lower < adjacent && adjacent < upper) {
@@ -514,23 +600,26 @@ _CONDUCTION_KERNEL = r'''
                                     upper = adjacent; upper_margin = value; trial = sim.y;
                                     trial_history = sim.history_checkpoint();
                                 }
-                                else { lower = adjacent; lower_margin = value; }
+                                else { lower = adjacent; lower_margin = value; lower_state = sim.y; }
                             }
                         }
                     }
                     end = upper;
+                    if (lower_margin >= 0.0 && upper - lower <= tolerance(end)
+                            && scheduled > end + tolerance(end))
+                        left = &lower_state;
                     @@CLAMP_CURRENTS@@
                 }
                 sim.y = trial;
                 sim.history_restore(trial_history);
                 if (upper_margin < 0.0 || scheduled <= end) {
-                    synchronize(end);
+                    synchronize(end, left);
                     sim.accept_history(end);
                 }
                 if (end == target) { @@PROJECT@@ t = target; return; }
                 stalled = end - begin <= tolerance(begin) ? stalled + 1 : 0;
                 if (stalled >= @@MAX_COMMUTATIONS@@)
-                    throw std::runtime_error("conduction events cannot advance time");
+                    fail("conduction events cannot advance time");
                 t = end;
             }
             @@PROJECT@@
@@ -685,7 +774,7 @@ def _fixed_point(name: str, iterations: Any, body: Sequence[str], checks: Sequen
             f"for (int {name}_sweep = 0; {name}_sweep < {iterations}; ++{name}_sweep) {{",
             *_indent(body),
             "    if (" + " && ".join(checks or ["true"]) + f") {{ {name}_converged = true; break; }}",
-            "}", f"if (!{name}_converged) throw std::runtime_error({message});", "}"]
+            "}", f"if (!{name}_converged) fail({message});", "}"]
 
 
 def _sum(terms: Iterable[str]) -> str:
@@ -754,6 +843,7 @@ def _explicit_step_check(
             Sequence[str],
             Sequence[int],
             Sequence[tuple[float, Sequence[tuple[int, float, float]]]],
+            str,
         ]
     ],
 ) -> str:
@@ -761,7 +851,7 @@ def _explicit_step_check(
     coefficients = ", ".join(_number(value) for value in _rk_stability_polynomial(method))
     half_disk = _STABILITY_HALF_DISK.get(method, 0.0)
     members, checks = [], []
-    for number, (size, lines, positions, regions) in enumerate(plans):
+    for number, (size, lines, positions, regions, guard) in enumerate(plans):
         key = ", ".join(f"selected[{int(index)}]" for index in positions)
         held = f"ExplicitStepMode<{len(positions)}>"
         members.append(f"""std::vector<{held}> explicit_step_modes_{number};
@@ -790,6 +880,8 @@ def _explicit_step_check(
                     + ")"
                 )
         certified = "(" + " || ".join(certified_modes) + ")" if certified_modes else "false"
+        if guard and certified_modes:
+            certified = f"({guard} && {certified})"
         checks.append(
             f"if (!{certified} && "
             f"!explicit_circuit_step_allowed(explicit_step_modes_{number}, "
@@ -1072,6 +1164,711 @@ def _explicit_step_check(
     }}"""
 
 
+def _phi_functions() -> str:
+    """Namespace-level phi-function evaluation for native exponential integration, with the
+    arithmetic of ``phi_action``, ``phi_matrices``, ``phi_costs`` and ``phi3_bound``. Work buffers
+    are sized once, so a step allocates nothing."""
+    theta = ", ".join(f"{{{degree}, {_number(value)}}}" for degree, value in _TAYLOR_THETA)
+    terms = _PHI_TERMS
+    half = _number(_PHI_SCALED_NORM)
+    return f"""struct SparseMatrix {{
+    std::size_t n = 0;
+    std::vector<std::size_t> start, column;
+    std::vector<double> value;
+    double norm = 0.0;  // largest column sum of magnitudes
+}};
+
+inline void sparse_assign(SparseMatrix& matrix, const std::vector<double>& dense, std::size_t n) {{
+    matrix.n = n;
+    matrix.start.assign(n + 1, 0);
+    matrix.column.clear();
+    matrix.value.clear();
+    std::vector<double> sums(n, 0.0);
+    for (std::size_t row = 0; row < n; ++row) {{
+        for (std::size_t column = 0; column < n; ++column) {{
+            const double value = dense[row * n + column];
+            if (value == 0.0) continue;
+            matrix.column.push_back(column);
+            matrix.value.push_back(value);
+            sums[column] += std::abs(value);
+        }}
+        matrix.start[row + 1] = matrix.column.size();
+    }}
+    matrix.norm = 0.0;
+    for (double sum : sums) matrix.norm = std::max(matrix.norm, sum);
+}}
+
+inline std::pair<int, double> taylor_plan(double norm) {{
+    static constexpr std::pair<int, double> theta[] = {{{theta}}};
+    constexpr std::size_t count = sizeof theta / sizeof theta[0];
+    if (!std::isfinite(norm)) fail("the linearized step has a non-finite matrix norm");
+    if (norm <= 0.0) return {{0, 1.0}};
+    const double steps = std::max(1.0, std::ceil(norm / theta[count - 1].second));
+    const double part = norm / steps;
+    std::size_t low = 0, high = count - 1;
+    while (low < high) {{  // the first bound at least part
+        const std::size_t middle = (low + high) / 2;
+        if (theta[middle].second >= part) high = middle;
+        else low = middle + 1;
+    }}
+    return {{theta[low].first, steps}};
+}}
+
+// 2^-k with 2^k the smallest power of two not below value > 1.
+inline double power_of_two_at_least(double value) {{
+    int exponent = 0;
+    const double mantissa = std::frexp(value, &exponent);
+    return std::ldexp(1.0, -(mantissa > 0.5 ? exponent : exponent - 1));
+}}
+
+// A bound on ||phi_3(A)|| whenever ||A|| <= x: phi_3(x) <= e^x / 6 (positive Taylor coefficients).
+inline double phi3_bound(double x) {{
+    return x < 700.0 ? std::exp(x) / 6.0 : std::numeric_limits<double>::infinity();
+}}
+
+template <std::size_t N> struct PhiWork {{
+    std::array<std::array<double, N>, 4> columns{{}};
+    std::array<double, N> total{{}}, term{{}}, product{{}};
+    std::vector<double> scaled, powers;
+    std::array<std::vector<double>, 4> phis, next;
+}};
+
+inline void dense_multiply(const double* a, const double* b, double* c, std::size_t n) {{
+    std::fill(c, c + n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t k = 0; k < n; ++k) {{
+            const double left = a[i * n + k];
+            if (left == 0.0) continue;
+            for (std::size_t j = 0; j < n; ++j) c[i * n + j] += left * b[k * n + j];
+        }}
+}}
+
+// sum_k h^k phi_k(hJ) u[k] for k = 0..order (phi_0 = exp; a null pointer is a zero vector) by the
+// truncated Taylor series of [[hJ, eta V], [0, S]] in s sub-steps (Al-Mohy and Higham 2011).
+template <std::size_t N>
+void phi_action(PhiWork<N>& work, const SparseMatrix& J, double h, const double* const* u,
+                int order, double* out) {{
+    auto& total = work.total;
+    auto& term = work.term;
+    auto& product = work.product;
+    double coupling = 0.0;
+    for (int k = 1; k <= order; ++k) {{
+        auto& column = work.columns[k - 1];
+        double sum = 0.0, power = 1.0;
+        for (int i = 0; i < k; ++i) power *= h;
+        for (std::size_t i = 0; i < N; ++i) {{
+            column[i] = u[k] ? power * u[k][i] : 0.0;
+            sum += std::abs(column[i]);
+        }}
+        coupling = std::max(coupling, sum);
+    }}
+    const double scaled_norm = h * J.norm;
+    const double reference = std::max(scaled_norm, 1.0);
+    const double eta = coupling > reference ? power_of_two_at_least(coupling / reference) : 1.0;
+    double norm = scaled_norm;
+    for (int c = 0; c < order; ++c) {{
+        double sum = 0.0;
+        for (double value : work.columns[order - 1 - c]) sum += std::abs(value);
+        norm = std::max(norm, eta * sum + (c > 0 ? 1.0 : 0.0));
+    }}
+    const auto [degree, steps] = taylor_plan(norm);
+    std::array<double, 4> shift{{}}, coefficients{{}};
+    for (std::size_t i = 0; i < N; ++i) total[i] = u[0] ? u[0][i] : 0.0;
+    if (order) shift[order - 1] = 1.0 / eta;
+    const auto largest = [](const std::array<double, N>& values) {{
+        double value = 0.0;
+        for (double entry : values) value = std::max(value, std::abs(entry));
+        return value;
+    }};
+    bool coupled = order > 0;
+    for (double step = 0.0; step < steps; step += 1.0) {{
+        term = total;
+        coefficients = shift;
+        coupled = order > 0;
+        double previous = largest(term);
+        for (int j = 1; j <= degree; ++j) {{
+            const double reciprocal = 1.0 / (steps * j);
+            if (coupled) {{
+                // The first products still carry the input columns: form them separately.
+                for (std::size_t row = 0; row < N; ++row) {{
+                    double sum = 0.0;
+                    for (std::size_t k = J.start[row]; k < J.start[row + 1]; ++k)
+                        sum += J.value[k] * term[J.column[k]];
+                    product[row] = h * sum;
+                }}
+                for (int c = 0; c < order; ++c)
+                    if (coefficients[c] != 0.0)
+                        for (std::size_t i = 0; i < N; ++i)
+                            product[i] += (eta * coefficients[c]) * work.columns[order - 1 - c][i];
+                for (int c = 0; c + 1 < order; ++c) coefficients[c] = coefficients[c + 1];
+                coefficients[order - 1] = 0.0;
+                coupled = false;
+                for (int c = 0; c < order; ++c) {{
+                    coefficients[c] *= reciprocal;
+                    shift[c] += coefficients[c];
+                    coupled = coupled || coefficients[c] != 0.0;
+                }}
+            }} else {{
+                // One pass: product, scaled term and running sum.
+                double current = 0.0, size = 0.0;
+                for (std::size_t row = 0; row < N; ++row) {{
+                    double sum = 0.0;
+                    for (std::size_t k = J.start[row]; k < J.start[row + 1]; ++k)
+                        sum += J.value[k] * term[J.column[k]];
+                    const double value = (h * sum) * reciprocal;
+                    product[row] = value;
+                    const double accumulated = total[row] + value;
+                    total[row] = accumulated;
+                    current = std::max(current, std::abs(value));
+                    size = std::max(size, std::abs(accumulated));
+                }}
+                term = product;
+                if (previous + current <= {_number(_UNIT_ROUNDOFF)} * size) break;
+                previous = current;
+                continue;
+            }}
+            double current = 0.0, size = 0.0;
+            for (std::size_t i = 0; i < N; ++i) {{
+                term[i] = product[i] * reciprocal;
+                total[i] += term[i];
+                current = std::max(current, std::abs(term[i]));
+                size = std::max(size, std::abs(total[i]));
+            }}
+            if (!coupled && previous + current <= {_number(_UNIT_ROUNDOFF)} * size) break;
+            previous = current;
+        }}
+    }}
+    for (std::size_t i = 0; i < N; ++i) out[i] = total[i];
+}}
+
+// phi_0(hJ) .. phi_order(hJ) into out by Taylor at hJ / 2^q and the modified squaring
+// phi_k(2A) = 2^-k [phi_0(A) phi_k(A) + sum_{{j=1..k}} phi_j(A) / (k-j)!] (Skaflestad and Wright 2009).
+template <std::size_t N>
+void phi_matrices(PhiWork<N>& work, const std::vector<double>& J, double h, int order,
+                  std::array<std::vector<double>, 4>& out) {{
+    constexpr std::size_t size = N * N;
+    work.scaled.resize(size);
+    work.powers.resize({terms} * size);
+    std::array<double, N> sums{{}};
+    for (std::size_t i = 0; i < size; ++i) {{
+        work.scaled[i] = h * J[i];
+        sums[i % N] += std::abs(work.scaled[i]);
+    }}
+    double norm = 0.0;
+    for (double sum : sums) norm = std::max(norm, sum);
+    if (!std::isfinite(norm)) fail("the linearized step has a non-finite matrix norm");
+    const int squarings = norm > {half} ? static_cast<int>(std::ceil(std::log2(norm / {half}))) : 0;
+    const double factor = std::pow(2.0, -squarings);
+    for (double& value : work.scaled) value *= factor;
+    std::fill(work.powers.begin(), work.powers.begin() + size, 0.0);
+    for (std::size_t i = 0; i < N; ++i) work.powers[i * N + i] = 1.0;
+    for (int i = 1; i < {terms}; ++i)
+        dense_multiply(work.powers.data() + (i - 1) * size, work.scaled.data(),
+                       work.powers.data() + i * size, N);
+    std::array<double, {terms} + 4> factorial{{1.0}};
+    for (std::size_t i = 1; i < factorial.size(); ++i) factorial[i] = factorial[i - 1] * i;
+    for (int k = 0; k <= order; ++k) {{
+        work.phis[k].assign(size, 0.0);
+        work.next[k].resize(size);
+        for (int i = 0; i < {terms}; ++i)
+            for (std::size_t entry = 0; entry < size; ++entry)
+                work.phis[k][entry] += work.powers[i * size + entry] / factorial[i + k];
+    }}
+    for (int q = 0; q < squarings; ++q) {{
+        for (int k = 0; k <= order; ++k) {{
+            dense_multiply(work.phis[0].data(), work.phis[k].data(), work.next[k].data(), N);
+            for (int j = 1; j <= k; ++j)
+                for (std::size_t entry = 0; entry < size; ++entry)
+                    work.next[k][entry] += work.phis[j][entry] / factorial[k - j];
+            const double scale = std::pow(2.0, -k);
+            for (double& value : work.next[k]) value *= scale;
+        }}
+        std::swap(work.phis, work.next);
+    }}
+    for (int k = 0; k <= order; ++k) out[k] = work.phis[k];
+}}
+
+// Estimated multiply-adds of one Taylor action and of the dense phi matrices (phi_costs).
+inline std::pair<double, double> phi_costs(const SparseMatrix& J, double h, int order) {{
+    const double norm = h * J.norm;
+    const auto [degree, steps] = taylor_plan(std::max(norm, 1.0) + 1.0);
+    const double size = static_cast<double>(J.n);
+    const double action = degree * steps * (static_cast<double>(J.value.size()) + size * (order + 1));
+    const double squarings = norm > {half} ? std::ceil(std::log2(norm / {half})) : 0.0;
+    return {{action, ({terms - 1} + squarings * (order + 1)) * size * size * size
+                     + {terms} * (order + 1) * size * size}};
+}}"""
+
+
+def _exponential_solver(name: str, arguments: str, max_step: str, atol: str, rtol: str,
+                        safety: str, projection: str, *, mode_size: int, accepted: str = "",
+                        stop: str = "") -> str:
+    """Lower ``ExponentialSolver`` (adaptive exprb32) over the ordinary generated RHS; ``stop``
+    is an expression evaluated after each accepted step which, when true, ends the call there."""
+    order = _EXPONENTIAL_ORDER
+    # Switching patterns of many phases have more modes than the Python cache keeps: as many
+    # as 64 MiB of Jacobians hold, and no fewer than that cache.
+    capacity = (f"std::clamp<std::size_t>((std::size_t{{64}} << 20) / (8 * state_count * state_count + 1), "
+                f"{_MODE_CACHE}, 1024)")
+    return f"""{_mode_jacobian(mode_size, "", affine_columns=True, sparse=True, capacity=capacity)}
+
+    struct ExponentialDense {{ double h = 0.0; std::vector<double> jacobian; std::array<std::vector<double>, 4> phi; }};
+    PhiWork<state_count> exponential_work;
+    std::array<ExponentialDense, {_EXPONENTIAL_CACHE}> exponential_dense{{}};
+    bool exponential_steady = false;  // the last interior time probe saw no change
+    bool exponential_exact = true;  // the last step needed no correction
+    double exponential_scaled_norm = 0.0;  // h ||J||_1 of the last step
+    std::size_t exponential_dense_used = 0, exponential_dense_next = 0;
+
+    // sum_k h^k phi_k(hJ) u[k], k = 0..order, by the cheaper exact evaluation (ExponentialSolver._phi).
+    void exponential_phi(double h, const double* const* u, int order, State& out) {{
+        const ExponentialDense* dense = nullptr;
+        for (std::size_t k = 0; k < exponential_dense_used; ++k) {{
+            const auto& entry = exponential_dense[k];
+            if (entry.h == h && entry.jacobian == implicit_jacobian) {{ dense = &entry; break; }}
+        }}
+        if (dense == nullptr) {{
+            // Dense matrices can only pay off once the step spans the matrix norm.
+            const bool spans = h * implicit_sparse.norm > 1.0;
+            const auto [action, matrices] = spans ? phi_costs(implicit_sparse, h, {order})
+                                                  : std::pair<double, double>{{0.0, 1.0}};
+            if (matrices >= action) {{
+                phi_action(exponential_work, implicit_sparse, h, u, order, out.data());
+                return;
+            }}
+            auto& entry = exponential_dense[exponential_dense_next];
+            exponential_dense_next = (exponential_dense_next + 1) % exponential_dense.size();
+            exponential_dense_used = std::min(exponential_dense_used + 1, exponential_dense.size());
+            entry.h = h;
+            entry.jacobian = implicit_jacobian;
+            phi_matrices(exponential_work, implicit_jacobian, h, {order}, entry.phi);
+            dense = &entry;
+        }}
+        out.fill(0.0);
+        double power = 1.0;
+        for (int k = 0; k <= order; ++k) {{
+            if (k) power *= h;
+            if (!u[k]) continue;
+            const auto& matrix = dense->phi[k];
+            for (std::size_t i = 0; i < state_count; ++i) {{
+                double sum = 0.0;
+                for (std::size_t j = 0; j < state_count; ++j) sum += matrix[i * state_count + j] * u[k][j];
+                out[i] += power * sum;
+            }}
+        }}
+    }}
+
+    // Differentiate the same quadratic at fixed y as ExponentialSolver._drift.
+    bool exponential_drift(double t, double h, const State& f0, State& drift) {{
+        constexpr double c = {_number(_DRIFT_NODE)};
+        rhs(t + c * h, y, drift);
+        exponential_steady = drift == f0;
+        if (exponential_steady) return false;
+        State end{{}};
+        rhs(t + h, y, end);
+        for (std::size_t i = 0; i < state_count; ++i)
+            drift[i] = ((drift[i] - f0[i]) / c - c * (end[i] - f0[i])) / ((1.0 - c) * h);
+        return true;
+    }}
+
+    void {name}(double& t, double target{arguments}) {{
+        const double span = target - t;
+        if (span <= 0.0) return;
+        double h = std::min(std::isfinite(adaptive_h) ? adaptive_h : span, {max_step});
+        State f0{{}}, drift{{}}, first{{}}, stage{{}}, nonlinear{{}}, correction{{}};
+        rhs(t, y, f0);
+        if (!implicit_mode_valid) exponential_steady = false;
+        implicit_select(t, y, f0);
+        double refreshed_at = std::numeric_limits<double>::quiet_NaN();
+        const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));
+        bool current = true;  // f0 belongs to (t, y)
+        bool opening = true;  // the first step, where a held coefficient may have changed a column
+        while (t < target - end_epsilon) {{
+            if (!current) {{ rhs(t, y, f0); current = true; }}
+            // States entering nonlinearly get their Jacobian columns here; affine ones are exact.
+            implicit_refresh_nonaffine(t, y, f0);
+            const double proposed = h;
+            if (t + h > target) h = target - t;
+            // Without a time derivative last time, try the step without one (ExponentialSolver._step).
+            bool drift_known = !exponential_steady;
+            bool varying = drift_known && exponential_drift(t, h, f0, drift);
+            bool columns_known = !opening;
+            opening = false;
+            double error;
+            for (;;) {{
+                const double* linear_terms[] = {{nullptr, f0.data(), varying ? drift.data() : nullptr}};
+                exponential_phi(h, linear_terms, varying ? 2 : 1, first);
+                for (std::size_t i = 0; i < state_count; ++i) stage[i] = y[i] + first[i];
+                rhs(t + h, stage, nonlinear);
+                double magnitude = 0.0, floor = std::numeric_limits<double>::infinity();
+                for (std::size_t i = 0; i < state_count; ++i) {{
+                    double linear = 0.0;
+                    for (std::size_t k = implicit_sparse.start[i]; k < implicit_sparse.start[i + 1]; ++k)
+                        linear += implicit_sparse.value[k] * first[implicit_sparse.column[k]];
+                    nonlinear[i] = nonlinear[i] - f0[i] - linear;
+                    if (varying) nonlinear[i] -= h * drift[i];
+                    magnitude += std::abs(nonlinear[i]);
+                    floor = std::min(floor, {atol} + {rtol} * std::abs(stage[i]));
+                }}
+                // ||2h phi_3(hJ) D|| <= 2h phi_3(h||J||_1) ||D||_1: skip a correction that cannot matter.
+                const double bound = 2.0 * h * magnitude * phi3_bound(h * implicit_sparse.norm);
+                exponential_scaled_norm = h * implicit_sparse.norm;
+                if (bound <= {_number(_NEGLIGIBLE_CORRECTION)} * floor) {{
+                    exponential_exact = true;
+                    correction.fill(0.0);
+                    error = bound / floor;
+                    break;
+                }}
+                // The bound says nothing for a stiff step: form the correction, which is also the
+                // error estimate, and take a negligible one as exact.
+                for (double& value : nonlinear) value *= 2.0 / (h * h);
+                const double* correction_terms[] = {{nullptr, nullptr, nullptr, nonlinear.data()}};
+                exponential_phi(h, correction_terms, {order}, correction);
+                error = 0.0;
+                for (std::size_t i = 0; i < state_count; ++i) {{
+                    const double next = stage[i] + correction[i];
+                    const double ratio = std::abs(correction[i])
+                        / ({atol} + {rtol} * std::max(std::abs(y[i]), std::abs(next)));
+                    if (!(ratio <= error)) error = ratio;  // the largest, or one that is no number
+                }}
+                exponential_exact = error <= {_number(_NEGLIGIBLE_CORRECTION)};
+                if (exponential_exact) break;
+                // D matters: only now find out which part of the linear model it reflects.
+                if (!drift_known) {{
+                    drift_known = true;
+                    varying = exponential_drift(t, h, f0, drift);
+                    if (varying) continue;
+                }}
+                if (!columns_known) {{
+                    columns_known = true;
+                    if (implicit_verify_affine(t, y, f0)) continue;
+                }}
+                break;
+            }}
+            const bool smallest = h <= 1e-15 * std::max(1.0, std::abs(t));
+            if (!std::isfinite(error)) {{
+                if (smallest) fail("the exponential step is not finite");
+                error = std::numeric_limits<double>::infinity();
+            }}
+            if (error <= 1.0 || smallest) {{
+                t += h;
+                for (std::size_t i = 0; i < state_count; ++i) y[i] = stage[i] + correction[i];
+                current = false;
+                {accepted}
+                const double factor = error == 0.0 ? 5.0
+                    : std::clamp({safety} * std::pow(error, -1.0 / 3.0), 0.2, 5.0);
+                // A step cut short at the interval's end does not shorten the ones after it.
+                h = std::min(proposed > h ? std::max(proposed, h * factor) : h * factor, {max_step});
+                {"if (" + stop + ") { adaptive_h = h; return; }" if stop else ""}
+            }} else {{
+                ++n_rejected;
+                if (!(refreshed_at == t)) {{
+                    refreshed_at = t;
+                    implicit_linearize(t, y, f0);
+                }}
+                h *= std::isfinite(error) ? std::max(0.1, {safety} * std::pow(error, -1.0 / 3.0)) : 0.1;
+            }}
+        }}
+        adaptive_h = h;
+        {projection}
+        t = target;
+    }}"""
+
+
+def _dp45_solver(name: str, arguments: str, max_step: str, atol: str, rtol: str, safety: str,
+                 projection: str, solver: Any, *, accepted: str = "", stop: str = "") -> str:
+    """Lower ``DormandPrince45`` with the tableau of ``solver`` over the ordinary generated RHS;
+    ``stop`` as for ``_exponential_solver``, with the accepted step ``h`` and its last stage
+    point ``x``."""
+    c, a, b, e = solver._c, solver._a, solver._b, solver._e
+    names = tuple(f"k{index + 1}[i]" for index in range(len(c)))
+    stages = []
+    for index in range(1, len(c) - 1):
+        stages += ["            for (std::size_t i = 0; i < state_count; ++i) "
+                   f"x[i] = y[i] + h * ({_weighted_sum(a[index], names)});",
+                   f"            rhs(t + h * {_number(c[index])}, x, k{index + 1});"]
+    return f'''    double adaptive_error = {_number(solver._err_prev)};
+
+    void {name}(double& t, double target{arguments}) {{
+        const double span = target - t;
+        if (span <= 0.0) return;
+        double h = std::isfinite(adaptive_h) ? adaptive_h : span;
+        h = std::min(h, std::min(span, {max_step}));
+        State k1{{}}, k2{{}}, k3{{}}, k4{{}}, k5{{}}, k6{{}}, k7{{}}, x{{}}, y1{{}};
+        rhs(t, y, k1);
+        const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));
+        while (t < target - end_epsilon) {{
+            if (t + h > target) h = target - t;
+{chr(10).join(stages)}
+            for (std::size_t i = 0; i < state_count; ++i) y1[i] = y[i] + h * ({_weighted_sum(b, names)});
+            rhs(t + h, y1, k7);
+            double error = 0.0;
+            for (std::size_t i = 0; i < state_count; ++i) {{
+                const double estimate = std::abs(h * ({_weighted_sum(e, names)}));
+                error = std::max(error, estimate / ({atol} + {rtol} * std::max(std::abs(y[i]), std::abs(y1[i]))));
+            }}
+            if (error <= 1.0 || h <= 1e-15) {{
+                t += h;
+                y = y1;
+                k1 = k7;
+                {accepted}
+                double factor = error == 0.0 ? 5.0 : {safety} * std::pow(error, -0.14) * std::pow(adaptive_error, 0.08);
+                factor = std::clamp(factor, 0.2, 5.0);
+                adaptive_error = std::max(error, 1e-4);
+                {"const bool stop = " + stop + ";" if stop else ""}
+                h = std::min(h * factor, {max_step});
+                {"if (stop) { adaptive_h = h; return; }" if stop else ""}
+            }} else {{
+                ++n_rejected;
+                h *= std::max(0.1, {safety} * std::pow(error, -0.25));
+            }}
+        }}
+        adaptive_h = h;
+        {projection}
+        t = target;
+    }}'''
+
+
+def _auto_solver(name: str, arguments: str, forward: str, projection: str, solver: Any) -> str:
+    """Use the accepted-step tests of AutoSolver for both native methods."""
+    return f"""
+    bool auto_exponential = {_literal(solver.exponential)};
+    std::size_t auto_backoff = {solver._backoff};
+    std::size_t auto_stiff_steps = {solver._stiff_steps}, auto_nonstiff_steps = {solver._nonstiff_steps};
+    std::size_t auto_accuracy_steps = {solver._accuracy_steps};
+
+    bool auto_use(bool exponential) {{
+        adaptive_error = 1.0;
+        auto_exponential = exponential;
+        auto_stiff_steps = auto_nonstiff_steps = auto_accuracy_steps = 0;
+        return true;
+    }}
+
+    bool auto_exponential_step() {{
+        if (exponential_exact || exponential_scaled_norm > {_number(_AUTO_STIFFNESS)}) {{
+            auto_accuracy_steps = 0;
+            return false;
+        }}
+        if (++auto_accuracy_steps < {_AUTO_ACCURACY_STEPS} * auto_backoff) return false;
+        auto_backoff = std::min<std::size_t>(2 * auto_backoff, {_AUTO_BACKOFF_LIMIT});
+        return auto_use(false);
+    }}
+
+    // After an accepted DP45 step: Hairer's stiffness estimate from its last two stages.
+    bool auto_dp_step(double h, const State& y6, const State& y1, const State& k6, const State& k7) {{
+        double denominator = 0.0, numerator = 0.0;
+        for (std::size_t i = 0; i < state_count; ++i) denominator += (y1[i] - y6[i]) * (y1[i] - y6[i]);
+        bool stiff = false;
+        if (denominator > 0.0) {{
+            for (std::size_t i = 0; i < state_count; ++i) numerator += (k7[i] - k6[i]) * (k7[i] - k6[i]);
+            stiff = h * h * numerator / denominator > {_number(_AUTO_STIFFNESS ** 2)};
+        }}
+        if (stiff) {{
+            auto_nonstiff_steps = 0;
+            if (++auto_stiff_steps >= {_AUTO_STIFF_STEPS} * auto_backoff) return auto_use(true);
+        }} else if (++auto_nonstiff_steps >= {_AUTO_ACCURACY_STEPS}) {{
+            auto_stiff_steps = 0;
+        }}
+        return false;
+    }}
+
+    void {name}(double& t, double target{arguments}) {{
+        if (!(target > t)) return;
+        const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));
+        while (t < target - end_epsilon) {{
+            if (auto_exponential) integrate_exponential(t, target{forward});
+            else integrate_dp45(t, target{forward});
+        }}
+        {projection}
+        t = target;
+    }}"""
+
+
+def _mode_jacobian(mode_size: int, on_change: str, *, affine_columns: bool = False,
+                   sparse: bool = False, capacity: str = str(_MODE_CACHE)) -> str:
+    """The finite-difference Jacobian kept per structural mode, shared by native implicit and
+    exponential integration; ``on_change`` drops whatever the caller derived from it.
+
+    With ``affine_columns`` a column is the secant over a unit-scale increment where it agrees with
+    the tangent, which is exact for a state entering affinely, and the other columns are listed in
+    ``implicit_nonaffine`` for ``implicit_refresh_nonaffine`` (``LinearSystem.affine_columns``);
+    with ``sparse`` each mode also keeps its matrix in compressed rows (``implicit_sparse``).
+    Modes live in a ring of ``capacity`` entries found through a map; the oldest is replaced.
+    """
+    tangent = f"{_number(_JACOBIAN_STEP)} * std::max(std::abs(state[j]), 1.0)"
+    if affine_columns:
+        column = f"""    // Column j at (t, state); whether the state enters affinely (LinearSystem._columns).
+    bool implicit_column(double t, const State& state, const State& f0, std::size_t j) {{
+        State probe = state, value{{}}, secant{{}};
+        const double increment = {tangent};
+        probe[j] = state[j] + increment;
+        rhs(t, probe, value);
+        const double wide = std::max(std::abs(state[j]), 1.0);
+        probe[j] = state[j] + wide;
+        rhs(t, probe, secant);
+        bool affine = true;
+        for (std::size_t i = 0; i < state_count; ++i) {{
+            const double slope = (value[i] - f0[i]) / increment;
+            const double chord = (secant[i] - f0[i]) / wide;
+            const double rounding = {_number(4.0 * _UNIT_ROUNDOFF)} * (std::abs(f0[i]) + std::abs(value[i])) / increment;
+            affine = affine && std::abs(chord - slope)
+                <= {_number(_AFFINE_COLUMN_RTOL)} * (std::abs(chord) + std::abs(slope)) + rounding;
+            implicit_jacobian[i * state_count + j] = slope;
+        }}
+        if (affine)
+            for (std::size_t i = 0; i < state_count; ++i)
+                implicit_jacobian[i * state_count + j] = (secant[i] - f0[i]) / wide;
+        return affine;
+    }}
+
+    // Compare the affine columns with one wide secant along a fixed direction; form the Jacobian
+    // again if a held coefficient outside the mode identity changed it (verify_affine).
+    bool implicit_verify_affine(double t, const State& state, const State& f0) {{
+        if (implicit_jacobian.empty()) return false;
+        std::vector<bool> affine(state_count, true);
+        for (std::size_t j : implicit_nonaffine) affine[j] = false;
+        State direction{{}}, probe = state, value{{}};
+        double wide = 1.0;
+        bool any = false;
+        for (std::size_t j = 0; j < state_count; ++j) {{
+            if (!affine[j]) continue;
+            direction[j] = 0.5 + std::fmod({_number(0.6180339887498949)} * static_cast<double>(j + 1), 1.0);
+            wide = std::max(wide, std::abs(state[j]));
+            any = true;
+        }}
+        if (!any) return false;
+        for (std::size_t j = 0; j < state_count; ++j) probe[j] = state[j] + wide * direction[j];
+        rhs(t, probe, value);
+        double difference = 0.0, size = 0.0;
+        for (std::size_t i = 0; i < state_count; ++i) {{
+            double predicted = 0.0;
+{"            for (std::size_t k = implicit_sparse.start[i]; k < implicit_sparse.start[i + 1]; ++k)" + chr(10) + "                predicted += implicit_sparse.value[k] * direction[implicit_sparse.column[k]];" if sparse else "            for (std::size_t j = 0; j < state_count; ++j)" + chr(10) + "                predicted += implicit_jacobian[i * state_count + j] * direction[j];"}
+            const double measured = (value[i] - f0[i]) / wide;
+            difference = std::max(difference, std::abs(measured - predicted));
+            size = std::max({{size, std::abs(measured), std::abs(predicted)}});
+        }}
+        if (difference <= {_number(_PROBE_RTOL)} * size + 1e-300) return false;
+        implicit_linearize(t, state, f0);
+        return true;
+    }}
+
+    // Form again at (t, state) the tangent columns of states which did not enter affinely.
+    bool implicit_refresh_nonaffine(double t, const State& state, const State& f0) {{
+        if (implicit_nonaffine.empty()) return false;
+        State probe = state, value{{}};
+        for (std::size_t j : implicit_nonaffine) {{
+            const double increment = {tangent};
+            probe[j] = state[j] + increment;
+            rhs(t, probe, value);
+            probe[j] = state[j];
+            for (std::size_t i = 0; i < state_count; ++i)
+                implicit_jacobian[i * state_count + j] = (value[i] - f0[i]) / increment;
+        }}
+        {on_change}{"" if not sparse else chr(10) + "        sparse_assign(implicit_sparse, implicit_jacobian, state_count);"}
+        return true;
+    }}
+"""
+        columns = """        implicit_nonaffine.clear();
+        for (std::size_t j = 0; j < state_count; ++j)
+            if (!implicit_column(t, state, f0, j)) implicit_nonaffine.push_back(j);"""
+    else:
+        column = ""
+        columns = f"""        State probe{{}}, value{{}};
+        for (std::size_t j = 0; j < state_count; ++j) {{
+            const double increment = {tangent};
+            probe = state;
+            probe[j] = state[j] + increment;
+            rhs(t, probe, value);
+            for (std::size_t i = 0; i < state_count; ++i)
+                implicit_jacobian[i * state_count + j] = (value[i] - f0[i]) / increment;
+        }}"""
+    extra_member = ""
+    extra_field = ""
+    stored = ""
+    update = ""
+    restore = ""
+    if sparse:
+        extra_member += "\n    SparseMatrix implicit_sparse;"
+        extra_field += " SparseMatrix sparse;"
+        stored += ", implicit_sparse"
+        update += " found->sparse = implicit_sparse;"
+        restore += "\n            implicit_sparse = found->sparse;"
+    if affine_columns:
+        extra_member += "\n    std::vector<std::size_t> implicit_nonaffine;"
+        extra_field += " std::vector<std::size_t> nonaffine;"
+        stored += ", implicit_nonaffine"
+        update += " found->nonaffine = implicit_nonaffine;"
+        restore += "\n            implicit_nonaffine = found->nonaffine;"
+    sparse_build = "\n        sparse_assign(implicit_sparse, implicit_jacobian, state_count);" if sparse else ""
+    return f"""    using StructuralMode = std::array<double, {mode_size}>;
+    std::vector<double> implicit_jacobian;{extra_member}
+    struct ImplicitMode {{ StructuralMode key; std::vector<double> jacobian;{extra_field} }};
+    std::vector<ImplicitMode> implicit_modes;
+    std::map<StructuralMode, std::size_t> implicit_slots;  // mode -> ring position
+    std::size_t implicit_next = 0;
+    StructuralMode implicit_mode{{}};
+    bool implicit_mode_valid = false;
+    std::size_t implicit_epoch = 0;
+
+    ImplicitMode* implicit_find(const StructuralMode& mode) {{
+        const auto slot = implicit_slots.find(mode);
+        return slot == implicit_slots.end() ? nullptr : &implicit_modes[slot->second];
+    }}
+
+    void implicit_store(ImplicitMode&& entry) {{
+        const std::size_t capacity = {capacity};
+        if (implicit_modes.size() < capacity) {{
+            implicit_slots[entry.key] = implicit_modes.size();
+            implicit_modes.push_back(std::move(entry));
+            return;
+        }}
+        ImplicitMode& oldest = implicit_modes[implicit_next];
+        implicit_slots.erase(oldest.key);
+        implicit_slots[entry.key] = implicit_next;
+        oldest = std::move(entry);
+        implicit_next = (implicit_next + 1) % capacity;
+    }}
+
+    void implicit_invalidate() {{
+        implicit_jacobian.clear();
+        {on_change}
+        implicit_modes.clear();
+        implicit_slots.clear();
+        implicit_next = 0;
+        implicit_mode_valid = false;
+        ++implicit_epoch;
+    }}
+{column}
+    void implicit_linearize(double t, const State& state, const State& f0) {{
+        implicit_jacobian.assign(state_count * state_count, 0.0);
+        {on_change}
+        const StructuralMode selected_mode = structural_mode();
+{columns}{sparse_build}
+        implicit_mode = selected_mode;
+        implicit_mode_valid = true;
+        ImplicitMode* found = implicit_find(implicit_mode);
+        if (found == nullptr) {{
+            implicit_store({{implicit_mode, implicit_jacobian{stored}}});
+        }} else {{
+            found->jacobian = implicit_jacobian;{update}
+        }}
+    }}
+
+    void implicit_select(double t, const State& state, const State& f0) {{
+        const StructuralMode selected = structural_mode();
+        if (!implicit_jacobian.empty() && implicit_mode_valid && selected == implicit_mode) return;
+        const ImplicitMode* found = implicit_find(selected);
+        {on_change}
+        if (found == nullptr) {{
+            implicit_linearize(t, state, f0);
+        }} else {{
+            implicit_mode = selected;
+            implicit_mode_valid = true;
+            implicit_jacobian = found->jacobian;{restore}
+        }}
+    }}"""
+
+
 def _implicit_solver(method: str, name: str, arguments: str,
                      dt: str, atol: str, rtol: str, projection: str, *,
                      n_states: int,
@@ -1095,18 +1892,6 @@ def _implicit_solver(method: str, name: str, arguments: str,
 
     group_values = ", ".join("{" + expanded(group) + "}" for group in state_groups)
     interface_values = expanded(interface)
-    select_body = '''const StructuralMode selected = structural_mode();
-        if (!implicit_jacobian.empty() && implicit_mode_valid && selected == implicit_mode) return;
-        auto found = std::find_if(implicit_modes.begin(), implicit_modes.end(),
-            [&](const auto& item) {{ return item.key == selected; }});
-        implicit_factors.clear();
-        if (found == implicit_modes.end()) {{
-            implicit_linearize(t, state, f0);
-        }} else {{
-            implicit_mode = selected;
-            implicit_mode_valid = true;
-            implicit_jacobian = found->jacobian;
-        }}'''
     return f'''
     static constexpr std::size_t implicit_stages = {stages};
     static constexpr std::size_t implicit_size = implicit_stages * state_count;
@@ -1114,7 +1899,6 @@ def _implicit_solver(method: str, name: str, arguments: str,
     static constexpr double implicit_c[implicit_stages] = {{{nodes}}};
     static constexpr double implicit_e0[implicit_stages] = {{{initial}}};
     using ImplicitVector = std::array<double, implicit_size>;
-    using StructuralMode = std::array<double, {mode_size}>;
 
     struct ImplicitGroupFactor {{
         std::vector<std::size_t> index;
@@ -1128,50 +1912,8 @@ def _implicit_solver(method: str, name: str, arguments: str,
         std::vector<std::size_t> interface;
         DenseFactor schur;
     }};
-    std::vector<double> implicit_jacobian;
     std::vector<ImplicitFactor> implicit_factors;
-    struct ImplicitMode {{ StructuralMode key; std::vector<double> jacobian; }};
-    std::vector<ImplicitMode> implicit_modes;
-    StructuralMode implicit_mode{{}};
-    bool implicit_mode_valid = false;
-    std::size_t implicit_epoch = 0;
-
-    void implicit_invalidate() {{
-        implicit_jacobian.clear();
-        implicit_factors.clear();
-        implicit_modes.clear();
-        implicit_mode_valid = false;
-        ++implicit_epoch;
-    }}
-
-    void implicit_linearize(double t, const State& state, const State& f0) {{
-        implicit_jacobian.assign(state_count * state_count, 0.0);
-        implicit_factors.clear();
-        const StructuralMode selected_mode = structural_mode();
-        State probe{{}}, value{{}};
-        for (std::size_t j = 0; j < state_count; ++j) {{
-            const double increment = {_number(_JACOBIAN_STEP)} * std::max(std::abs(state[j]), 1.0);
-            probe = state;
-            probe[j] = state[j] + increment;
-            rhs(t, probe, value);
-            for (std::size_t i = 0; i < state_count; ++i)
-                implicit_jacobian[i * state_count + j] = (value[i] - f0[i]) / increment;
-        }}
-        implicit_mode = selected_mode;
-        implicit_mode_valid = true;
-        auto found = std::find_if(implicit_modes.begin(), implicit_modes.end(),
-            [&](const auto& item) {{ return item.key == implicit_mode; }});
-        if (found == implicit_modes.end()) {{
-            if (implicit_modes.size() >= 64) implicit_modes.erase(implicit_modes.begin());
-            implicit_modes.push_back({{implicit_mode, implicit_jacobian}});
-        }} else {{
-            found->jacobian = implicit_jacobian;
-        }}
-    }}
-
-    void implicit_select(double t, const State& state, const State& f0) {{
-        {select_body}
-    }}
+{_mode_jacobian(mode_size, "implicit_factors.clear();")}
 
     const ImplicitFactor& implicit_factor(double h) {{
         for (const auto& factor : implicit_factors)
@@ -1312,7 +2054,7 @@ def _implicit_solver(method: str, name: str, arguments: str,
         if (depth >= {_MAX_SPLITS}) {{
             std::ostringstream message;
             message << std::setprecision(12) << "{method}: the Newton iteration does not converge at t = " << t << " s";
-            throw std::runtime_error(message.str());
+            fail(message.str());
         }}
         implicit_step(t, state, 0.5 * h, f0, depth + 1);
         implicit_step(t + 0.5 * h, state, 0.5 * h, f0, depth + 1);
@@ -1343,6 +2085,7 @@ class _Expression:
     """
 
     __array_priority__ = 1000
+    _calls = re.compile(r"([A-Za-z_]\w*(?:::\w+)*)\s*\(")
     _total_functions = frozenset({
         "std::real", "std::imag", "std::conj", "std::abs", "std::min", "std::max",
         "std::exp", "std::sin", "std::cos",
@@ -1350,14 +2093,20 @@ class _Expression:
     _pure_functions = _total_functions | frozenset({
         "std::sqrt", "std::log", "std::pow", "std::norm", "std::tan", "std::sinh",
         "std::cosh", "std::tanh", "std::atan2", "std::copysign", "std::floor", "std::ceil",
-        "std::trunc", "std::nearbyint", "std::isfinite", "std::isnan", "std::runtime_error",
+        "std::trunc", "std::nearbyint", "std::isfinite", "std::isnan",
     })
 
     def __init__(self, code: str, kind: str, *, pure: bool | None = None) -> None:
         if kind == "real" and re.fullmatch(r"-?\d+", code):
             code += ".0"
         pool = _SCALAR_TERMS.get()
-        calls = set(re.findall(r"([A-Za-z_]\w*(?:::\w+)*)\s*\(", code))
+        # A trace often reconstructs the same expressions. Keep their analysis local to it.
+        results = pool[3] if pool is not None else None
+        calls = results.get(code) if results is not None else None
+        if calls is None:
+            calls = frozenset(self._calls.findall(code)) if "(" in code else frozenset()
+            if results is not None:
+                results[code] = calls
         prefix = pool[0] if pool is not None else None
         self.pure = pure if pure is not None else all(
             name in self._pure_functions or prefix is not None
@@ -1657,15 +2406,14 @@ def _normalized_symbolic_inputs(
     return tuple(normalized), tuple(shape), leaves
 
 
-# The generated network interpreter's opcodes, by ``_runtime_program`` operation, and the value
-# each computes from its operand slots ``a``, ``b`` and ``c``. Constants and inputs are table reads.
+# Bound the number of expanded assignments across the entire translation unit.
+_NETWORK_INLINE_BUDGET = 2048
 _NETWORK_OPERATIONS = {
-    "constant": None, "input": None, "neg": "-values[a]", "abs": "std::abs(values[a])",
-    **{operation: f"values[a] {operation} values[b]" for operation in "+-*/"},
-    "max": "std::max(values[a], values[b])", "min": "std::min(values[a], values[b])",
-    **{operation: f"values[a] {operation} values[b]" for operation in ("<", "<=", ">", ">=", "==", "!=")},
-    "and": "values[a] != 0.0 && values[b] != 0.0", "or": "values[a] != 0.0 || values[b] != 0.0",
-    "select": "values[a] != 0.0 ? values[b] : values[c]",
+    "constant": None, "input": None, "neg": "-{0}", "abs": "std::abs({0})",
+    **{op: f"{{0}} {op} {{1}}" for op in ("+", "-", "*", "/", "<", "<=", ">", ">=", "==", "!=")},
+    "max": "std::max({0}, {1})", "min": "std::min({0}, {1})",
+    "and": "{0} != 0.0 && {1} != 0.0", "or": "{0} != 0.0 || {1} != 0.0",
+    "select": "{0} != 0.0 ? {1} : {2}",
 }
 
 
@@ -1675,13 +2423,9 @@ def _bit_key(codes: Iterable[str]) -> str:
                       for index, code in enumerate(codes)) or "0"
 
 
-def _varying_ratios(net: Any) -> bool:
-    return any(transformer.constant is None for transformer in net._transformers)
-
-
 def _externally_switched(net: Any) -> bool:
     """Whether commands or run-time ratios, not only diodes, can select a network mode."""
-    return bool(net._switches or net._gates or _varying_ratios(net))
+    return bool(net._switches or net._gates or net._dynamic_ratios)
 
 
 def _while_gated(gates: Mapping[int, Any], values: Sequence[Any], gated: Any) -> tuple:
@@ -1909,6 +2653,10 @@ class _RuntimeParameter:
         """Whether the executable records an explicit value, for defaults or unit commands."""
         return self.derived or isinstance(self.default, bool)
 
+    def declaration(self, value) -> str:
+        scalar = "long long" if isinstance(self.default, int) else "double"
+        return f"{scalar} {self.member} = {_number(value)};"
+
 
 class _RuntimeParameters:
     """Scalar parameters and unit commands selected through the shared export interface."""
@@ -1923,6 +2671,14 @@ class _RuntimeParameters:
             available.update((path, _RuntimeParameter.named(path, value))
                              for path, value in connection_defaults(p))
 
+        # A table's initial sample is not a settable parameter. A later event can replace it.
+        bound = {}
+        if getattr(p, "signals", None):
+            for name, unit in _unit_items(p.units):
+                for key in getattr(unit.ctrl, "_reference_bindings", ()):
+                    path = f"units.{name}.ctrl.references.{key}"
+                    if path in available:
+                        bound[path] = available.pop(path)
         selected = list(available) if "all" in requested else []
         selected += [path for prefix in requested if prefix != "all" for path in available
                      if path == prefix or path.startswith(prefix + ".")]
@@ -1937,6 +2693,7 @@ class _RuntimeParameters:
                 + (f"; available: {known}" if known else "")
             )
         self.selected = tuple(available[path] for path in selected if path not in exclude)
+        available.update(bound)
         for path in internal:
             value = self.at(p, path)
             if path not in available and isinstance(value, bool):
@@ -2091,7 +2848,7 @@ class _RuntimeParameters:
 
     def validation(self):
         return "\n        ".join(
-            f"if ({condition}) throw std::runtime_error("
+            f"if ({condition}) fail("
             f"{_cpp_string('invalid parameter combination or changed structural specialization: ' + code)});"
             for code, condition in self.validation_conditions())
 
@@ -2295,14 +3052,11 @@ class _RuntimeParameters:
 
     def declarations(self) -> str:
         members = "\n    ".join(
-            f"{'long long' if isinstance(item.default, int) else 'double'} "
-            f"{item.member} = "
-            + _number(
+            item.declaration(
                 self.at(self.initial_p, item.path)
                 if isinstance(item.default, bool) and item.path in self.internal
                 else item.default
             )
-            + ";"
             + (f"\n    bool given_{item.member} = false;" if item.given else "")
             for item in self.tracked
         )
@@ -2313,7 +3067,7 @@ class _RuntimeParameters:
         for item in self.selected:
             condition = self.invalid_value(item, "value")
             validation = (
-                f" if ({condition}) throw std::runtime_error(\"invalid value for {item.path}\");"
+                f" if ({condition}) fail(\"invalid value for {item.path}\");"
                 if condition else ""
             )
             cases.append(
@@ -2439,6 +3193,7 @@ class _ModelGenerator:
         self._dynamic_netlist_programs = {}
         self.event_parameter_bindings: dict[str, tuple[bool, str | None]] = {}
         self._runtime_networks = {}
+        self._waveforms: dict[tuple[str, str], str] = {}
         self.equation_bindings = {}
         self.equation_members = {}
         self.equation_references = {}
@@ -2448,9 +3203,14 @@ class _ModelGenerator:
             for component, callback in circuit._hooks:
                 owner = self.component_subsystem.get(id(component), component)
                 self._equation_method_roots.setdefault(id(owner), set()).add(callback.__name__)
+        fixed = getattr(self.system, "fixed_connections", ())
+
         def state_bindings(owner):
             read = getattr(owner, "equation_state_bindings", None)
-            return {} if read is None else read()
+            if read is None:
+                return {}
+            return {name: binding for name, binding in read().items()
+                    if (id(binding[0]), binding[1]) not in fixed}
 
         for sub in self.model.subsystems:
             bindings = state_bindings(sub)
@@ -2650,7 +3410,7 @@ class _ModelGenerator:
             if isinstance(value, tuple):
                 return tuple(failure_like(item, failure) for item in value)
             kind = _Expression.of(value).kind
-            return _Expression(f"([]() -> {_CPP_TYPES[kind]} {{ throw std::runtime_error("
+            return _Expression(f"([]() -> {_CPP_TYPES[kind]} {{ fail("
                                f"{_cpp_string(str(failure.error))}); }}())", kind, pure=True)
         if isinstance(when_false, _TraceFailure):
             when_false = failure_like(when_true, when_false)
@@ -2970,7 +3730,7 @@ class _ModelGenerator:
         for line in lines:
             # Statement scopes may guard later lines. Only the leading straight-line
             # region is guaranteed to execute when this declaration scope is entered.
-            if re.search(r"[{}]|\b(?:if|for|while|switch|else|try|catch)\b", line):
+            if re.search(r"^\s*[{}]|\b(?:if|for|while|switch|else|try|catch)\b", line):
                 leading = False
             certain = leading and not guarded.search(line)
             for name in references.findall(line):
@@ -3009,6 +3769,10 @@ class _ModelGenerator:
                 eager.add(name)
                 inside = owner
             else:
+                # A deferred expression shared by different guards needs one
+                # definition. Inlining its body recursively expands the entire DAG.
+                if len(found) > 1:
+                    closures = True
                 depth[name] = depth[owner] + 1
                 inside = name
                 if len(found) == 1 and found[0][2] and found[0][0] == owner:
@@ -3028,35 +3792,43 @@ class _ModelGenerator:
                 return f"std::array<double, {kind.partition(':')[2]}>"
             return _CPP_TYPES[kind]
 
+        members: dict[str | None, list[str]] = {}
+        for name in reversed(retained):
+            members.setdefault(scope[name], []).append(name)
+
         if not closures:
+            # Keep each guard's unconditional dependencies in its own scope.
+            # Expanding those assignments at every reference duplicates whole
+            # subgraphs, even though the generated values are cached at runtime.
+            inline.difference_update(members)
             ordered = tuple(reversed(retained))
-            eager_root = {name for name in eager if scope[name] is None}
-            cached = set(retained).difference(eager_root, inline)
 
             def written(match):
                 name = match[1]
-                if name in eager_root:
+                if name in eager:
                     return name
-                code, _kind = retained[name]
-                code = bind(code)
+                code = bind(retained[name][0])
+                assignments = [f"{item} = {bind(retained[item][0])}"
+                               for item in members.get(name, ()) if item in eager]
+                if assignments:
+                    code = "(" + ", ".join([*assignments, code]) + ")"
                 if name in inline:
                     return f"({code})"
                 return (f"({name}_ready ? {name}_value : "
                         f"({name}_value = {code}, {name}_ready = true, {name}_value))")
 
-            declarations = [
-                f"bool {name}_ready = false; {result(retained[name][1])} {name}_value{{}};"
-                for name in ordered if name in cached
-            ]
-            declarations.extend(
-                f"const auto {name} = {bind(retained[name][0])};"
-                for name in ordered if name in eager_root
-            )
+            declarations = []
+            for name in ordered:
+                code, kind = retained[name]
+                if name in eager:
+                    if scope[name] is None:
+                        declarations.append(f"const auto {name} = {bind(code)};")
+                    else:
+                        declarations.append(f"{result(kind)} {name}{{}};")
+                elif name not in inline:
+                    declarations.append(
+                        f"bool {name}_ready = false; {result(kind)} {name}_value{{}};")
             return [*declarations, *(bind(line) for line in lines)]
-
-        members: dict[str | None, list[str]] = {}
-        for name in reversed(retained):
-            members.setdefault(scope[name], []).append(name)
 
         def written(match):
             name = match[1]
@@ -3377,47 +4149,37 @@ class _ModelGenerator:
             return self.value(source, source_field)
         return _sum(f"({_number(gain)} * {self.value(out, name)})" for out, name, gain in fanin)
 
-    def _source_values(self, source: ACVoltageSource) -> tuple[str, str]:
-        entry = next(((name, item) for name, item in self.system.sources.items()
-                      if item is source), None)
-        wrapper = entry[1] if entry is not None else None
-        if wrapper is None:
-            return _number(source.voltage), "0.0"
-        source_name = entry[0]
-        self.event_parameter_bindings.update(
-            (f"sources.{source_name}.{field}", (False, None))
-            for field in ("v", "f", "angle")
-        )
-        scenario = _source_scenario(self.p, f"sources.{source_name}",
-                                    lambda q: q.sources[source_name])
-
-        def piecewise(starts, expressions):
-            result = expressions[0]
-            for start, expression in zip(starts[1:], expressions[1:]):
-                result = f"(event_time >= {_number(start)} ? {expression} : {result})"
-            return result
-
-        magnitudes = [_number(value) for value in scenario._v]
-        magnitude = piecewise(scenario._v_from, magnitudes)
-        phases = []
-        for start, (frequency, angle, phase) in zip(scenario._angle_from, scenario._angle):
-            frequency, angle = _number(frequency), _number(angle)
-            phases.append(f"({_number(phase)} + {angle} + 2.0 * pi * ({frequency} - "
-                          f"{_number(scenario.f0)}) * (t - {_number(max(start, 0.0))}))")
-        return magnitude, piecewise(scenario._angle_from, phases)
-
-    def _source_equations(self, source, time="t"):
-        """The native source adapter shared by execution and initial-state presets."""
-        magnitude, phi = self._source_values(source)
-        phi = re.sub(r"\bt\b", f"({time})", phi)
-        magnitude = re.sub(r"\bt\b", f"({time})", magnitude)
-        theta = f"({_number(self.runtime.object(source).w0)} * ({time}) + ({phi}))"
-        voltage = (f"({magnitude}) * std::cos({theta})" if source.phases == 1 else
-                   f"({magnitude}) * Complex{{std::cos({theta}), std::sin({theta})}}")
+    def _source_equations(self, source, time="t", *, cached=False):
+        """Share a waveform across stages and sources with the same phase expression."""
+        actual = self.runtime.object(source)
+        name = getattr(source, "name", None)
+        t = _Expression(time, "real")
+        if self.system.sources.get(name) is source:
+            self.event_parameter_bindings.update(
+                (f"sources.{name}.{field}", (False, None)) for field in ("v", "f", "angle")
+            )
+            scenario = _source_scenario(self.p, f"sources.{name}", lambda q: q.sources[name])
+            peak, phase = scenario.pieces[0]
+            magnitude, phi = _number(peak), _number(phase(t))
+            for start, (peak, phase) in zip(scenario.starts[1:], scenario.pieces[1:]):
+                guard = f"event_time >= {_number(start)}"
+                magnitude = f"({guard} ? {_number(peak)} : {magnitude})"
+                phi = f"({guard} ? {_number(phase(t))} : {phi})"
+        else:
+            magnitude = _number(getattr(actual, source.quantity))
+            phi = _number(actual.phase(t)) if actual.phase is not None else "0.0"
+        theta = f"({_number(actual.w0)} * ({time}) + ({phi}))"
+        real = source.phases == 1
+        expression = "std::cos(angle)" if real else "Complex{std::cos(angle), std::sin(angle)}"
+        if cached:
+            key = ("double" if real else "Complex", theta)
+            slot = self._waveforms.setdefault(key, f"waveform_{len(self._waveforms)}")
+            wave = f"{slot}.evaluate({theta}, [](double angle) {{ return {expression}; }})"
+        else:
+            wave = expression.replace("angle", theta)
         return {"phi": _Expression(phi, "real"), "theta": _Expression(theta, "real"),
-                "voltage": _Expression(
-                    voltage, "real" if source.phases == 1 else "complex"
-                )}
+                source.quantity: _Expression(f"({magnitude}) * {wave}",
+                                             "real" if source.phases == 1 else "complex")}
 
     def _output(self, method: Any) -> list[str]:
         owner = method.__self__
@@ -3467,12 +4229,15 @@ class _ModelGenerator:
             )
         return attributes
 
-    def source_output_lines(self, source: ACVoltageSource) -> list[str]:
+    def source_output_lines(self, source: Any) -> list[str]:
         """Render one source's configured native waveform."""
         return [
             f"{self.value(source.output, field)} = {value.code};"
-            for field, value in self._source_equations(source).items()
+            for field, value in self._source_equations(source, cached=True).items()
         ]
+
+    def waveform_members(self) -> list[str]:
+        return [f"LastValue<{kind}> {name}{{}};" for (kind, _), name in self._waveforms.items()]
 
     def ramped_equation_value(self, owner: Any, value: Any) -> Any:
         """Bind a source-like equation value to its optional native ramp function."""
@@ -3987,7 +4752,7 @@ class _ModelGenerator:
                     lambda value=value: source_value(value, t), dimension, budget
                 )
             rates: list[Any] = [0.0] * net.n_u
-            for number, (source, offset) in enumerate(net._sources):
+            for number, (source, offset) in net._rate_sources.items():
                 if needed is not None and not needed[number]:
                     continue
                 dimension = net._branch(source).dim
@@ -4189,7 +4954,7 @@ class _ModelGenerator:
     ):
         """Select Python-compiled affine maps for the current exact network mode."""
         net = circuit.netlist
-        if not net._diodes or circuit._cpp_coefficients or _varying_ratios(net):
+        if not net._diodes or circuit._cpp_coefficients or net._dynamic_ratios:
             return None
         selected = self._runtime_mode_decomposition(circuit)
         if selected is not None:
@@ -4209,7 +4974,9 @@ class _ModelGenerator:
             _Expression.of(value)
             for value in (*closed, *conducting, *(gates[index] for index in gate_indices))
         )
-        if all(value.code in ("true", "false") for value in mode_values):
+        variable = [i for i, value in enumerate(mode_values) if value.code not in ("true", "false")]
+        mode_values = tuple(mode_values[i] for i in variable)
+        if not mode_values:
             return None
         if len(mode_values) >= 8 * np.dtype(np.uintp).itemsize:
             raise TypeError("C++ export: a circuit has too many binary structural states")
@@ -4217,7 +4984,7 @@ class _ModelGenerator:
         gate_callbacks = dict(net._gates)
 
         def current_mode():
-            selected_closed = tuple(bool(switch.closed()) for switch in net._switches)
+            selected_closed = net.switch_positions()
             selected_gated = tuple(
                 bool(gate_callbacks[index]()) if index in gate_callbacks else False
                 for index in range(len(net._diodes))
@@ -4244,7 +5011,7 @@ class _ModelGenerator:
                 *mode_closed, *mode_conducting,
                 *(mode_gated[index] for index in gate_indices),
             )
-            encoded = sum(int(value) << index for index, value in enumerate(selected))
+            encoded = sum(int(selected[i]) << bit for bit, i in enumerate(variable))
             if encoded in descriptor["modes"]:
                 continue
             mode = Mode(mode_closed, mode_conducting, samples,
@@ -4430,7 +5197,7 @@ class _ModelGenerator:
             conducting.append(False)
 
         decomposition = _mode_decomposition(
-            circuit, variables, Mode(closed, conducting, ()),
+            circuit, variables, Mode(closed, conducting, ()), _TRACE_WORK_BUDGET,
         )
         return None if decomposition is None else (decomposition, tuple(flags))
 
@@ -4781,19 +5548,12 @@ class _ModelGenerator:
 
     def trace_netlist_outputs(self, owner: Any, circuit: Any,
                               fields: tuple[str, ...]) -> list[str]:
-        """Trace one dependency stage generated from a component's local netlist."""
-        def run():
-            with self._netlist_symbols(circuit):
-                self._trace_circuit_solve(circuit, _TIME)
-                for field in fields:
-                    setattr(
-                        owner.output,
-                        field,
-                        getattr(circuit.output, circuit.published[id(owner.component), field]),
-                    )
-                return tuple(getattr(owner.output, field) for field in fields)
-
-        return self._output_assignments(run, owner.output, fields)
+        """The dependency plan already scheduled the circuit producers before this view."""
+        return [
+            f"{self.value(owner.output, field)} = "
+            f"{self.value(circuit.output, circuit.published[id(owner.component), field])};"
+            for field in fields
+        ]
 
     def trace_netlist_rhs(self, circuit: Any, entries: tuple[tuple[int, bool], ...]) -> list[str]:
         """Trace state derivatives generated from the same component or circuit netlist."""
@@ -4801,8 +5561,23 @@ class _ModelGenerator:
         return [(values[index] + 1j * values[index + 1] if complex_state else values[index]).code
                 for index, complex_state in entries]
 
+    def coefficient_guard(self, circuit) -> str:
+        """A spectral bound applies only while its netlist coefficients retain their values."""
+        checks = dict.fromkeys(
+            f"({_number(value)} == {_number(original)})"
+            for element, name, values in self._circuit_coefficients(circuit)
+            if isinstance(element, NetlistElement)
+            for value, original in zip(np.asarray(values, dtype=object).flat,
+                                       np.asarray(getattr(element, name)).flat)
+            if isinstance(value, _Expression)
+        )
+        if not checks:
+            return ""
+        condition = _Expression(" && ".join(checks), "bool")
+        return self.runtime.cached(_InitializationExpression.make(condition, True, self.runtime)).code
+
     def structural_mode_values(
-        self,
+        self, *, ratios: bool = True,
     ) -> tuple[
         tuple[
             Any,
@@ -4811,7 +5586,9 @@ class _ModelGenerator:
         ],
         ...,
     ]:
-        """Return structural values and the solver-check regions that cover them."""
+        """Return structural values and the solver-check regions that cover them; without
+        ``ratios`` only the discrete ones, leaving out continuously varying transformer ratios
+        (``circuit_mode_key``)."""
         modes = []
         for circuit in self.system.circuits:
             with self._netlist_symbols(circuit):
@@ -4843,7 +5620,7 @@ class _ModelGenerator:
                     if value.code in ("true", "false")
                 )
                 coefficient = 0
-                for transformer in circuit.netlist._transformers:
+                for transformer in circuit.netlist._transformers if ratios else ():
                     if transformer.constant is None:
                         ratio = tuple(
                             _Expression.of(value)
@@ -4940,13 +5717,19 @@ class _ModelGenerator:
 
         return self.solver_expression(self._scalar_code(run))
 
-    def trace_circuit_commutation(self, circuit: Any, *, audit: str = "true") -> list[str]:
+    def trace_circuit_commutation(self, circuit: Any, *, audit: str = "true",
+                                  located: bool = False) -> list[str]:
         """Emit one topology-independent diode-pattern transition from netlist equations."""
         net = circuit.netlist
         diodes = circuit.commutating_diodes
         indices = tuple(net._diodes.index(diode) for diode in diodes)
         tag = self.prefix[id(circuit)]
         previous = [f"commutation_{tag}_conducting_{index}" for index in range(len(net._diodes))]
+        positions = {
+            index + part: self.state_index[id(component.state), name][0] + part
+            for component, name, complex_value, index in circuit.layout
+            for part in range(1 + complex_value)
+        }
 
         def run():
             with self._netlist_symbols(circuit):
@@ -4985,6 +5768,11 @@ class _ModelGenerator:
                     margins, tolerances, scales = net.scalar_margins(_TIME, projected)
                     _gates, effective = self._gated_conduction(net)
                 conducting = tuple(diode.conducting for diode in net._diodes)
+                if located and indices:
+                    prior = circuit._transform_expressions({i: f"left[{k}]" for i, k in positions.items()})
+                    left = [_Expression(prior[i], "real") for i in range(len(prior))]
+                    outside = net.outside_bracket(left, states, projected)
+                    impulses = tuple(flag & outside for flag in impulses)
                 if circuit._transforms:
                     component = np.asarray(projected, dtype=object)
                     for index, _transform, inverse in reversed(circuit._transforms):
@@ -5003,11 +5791,7 @@ class _ModelGenerator:
                      for diode, name in zip(net._diodes, previous)]
         settlements = [f"{member(diode, 'conducting')} = {value.code};"
                        for diode, value in zip(net._diodes, conducting)]
-        state_assignments = []
-        for component, name, complex_value, index in circuit.layout:
-            target = self.state_index[id(component.state), name][0]
-            state_assignments += [(f"y[{target + part}]", projected[index + part])
-                                  for part in range(1 + complex_value)]
+        state_assignments = [(f"y[{k}]", projected[i]) for i, k in positions.items()]
         state_assignments = [(target, value) for target, value in state_assignments
                              if target != value.code]
         projected_lines = _assign_values(f"commutation_{tag}_state", state_assignments)
@@ -5016,14 +5800,14 @@ class _ModelGenerator:
                       for kind, value in (("dissipated", jump_loss), ("supplied", jump_supply))]
         bad = [f"commutation_{tag}_bad_{index}" for index in range(len(diodes))]
         any_impulse = " || ".join(impulses[index].code for index in indices) or "false"
-        declarations = [
-            f"const bool {name} = (commutation_attempt == 0) ? "
-            f"(({impulses[index].code}) || (!({any_impulse}) && "
-            f"({margins[index].code}) - ({member(diode, 'residual')}) < 0.0)) : "
-            f"(({impulses[index].code}) || (!({any_impulse}) && "
-            f"({margins[index].code}) < -({tolerances[index].code})));"
+        declarations = [f"const bool reverse_impulse = {any_impulse};"] if indices else []
+        declarations.extend(
+            f"const bool {name} = reverse_impulse ? ({impulses[index].code}) : "
+            f"((commutation_attempt == 0) ? "
+            f"({margins[index].code}) - ({member(diode, 'residual')}) < 0.0 : "
+            f"({margins[index].code}) < -({tolerances[index].code}));"
             for name, diode, index in zip(bad, diodes, indices)
-        ]
+        )
         invalid = " || ".join(bad) or "false"
         residuals = [f"{member(diode, 'residual')} = std::min({margins[index].code}, 0.0) - "
                      f"{_number(_FLOAT_RTOL)} * ({scales[index].code});"
@@ -5059,7 +5843,7 @@ class _ModelGenerator:
             *snapshots,
             *inner,
             "}",
-            f"throw std::runtime_error({_cpp_string('netlist diode conduction did not settle')});",
+            f"fail({_cpp_string('netlist diode conduction did not settle')});",
             "}()",
         ]]
 
@@ -5261,17 +6045,17 @@ class _ModelGenerator:
             return self.trace_rhs(sub, method, self._equation_attributes(sub))
 
     def body(self, derivatives: bool = True, *,
-             direct_guards: dict[int, str] | None = None, all_outputs: bool = False,
-             after_rhs: Callable[[], list[str]] | None = None) -> list[str]:
+             direct_guards: dict[int, str] | None = None,
+             audit: Callable[[], list[str]] | None = None) -> list[str]:
         """Emit shared equations, optionally collecting prerequisites for direct-only paths."""
         lines = []
         for operation, rhs_required in zip(self.model._plan, self.model._plan_rhs):
-            if derivatives and not rhs_required and not all_outputs:
+            if derivatives and not rhs_required:
                 continue
             lines.extend(self._operation(operation, direct_guards=direct_guards))
         assignments = []
         with self._shared_terms() as (prefix, terms):
-            for sub, entries in (self.model._rhs_layout if derivatives else ()):
+            for sub, entries in (self.model._rhs_layout if derivatives or audit else ()):
                 expressions = self._rhs(sub)
                 if len(expressions) != len(entries):
                     raise RuntimeError(
@@ -5286,9 +6070,12 @@ class _ModelGenerator:
                                         f"dy[{index + 1}] = std::imag({temp});"]
                     else:
                         assignments.append(f"dy[{index}] = {expression};")
-            if after_rhs is not None:
-                assignments.extend(after_rhs())
-        lines.extend(self._term_declarations(prefix, terms, assignments, closures=False))
+            if audit:
+                assignments.extend(audit())
+        tail = self._term_declarations(prefix, terms, assignments, closures=False)
+        if audit:
+            tail = _block("if (energy_row)", ["State dy{};", *tail, "return;"])
+        lines.extend(tail)
         persistent_fields = None
         if direct_guards is not None:
             # A proven DAG needs no warm-start memory. Keep seeds only for actual feedback.
@@ -5299,7 +6086,7 @@ class _ModelGenerator:
         return self.declarations(persistent_fields) + lines
 
     def runtime_network_methods(self) -> list[str]:
-        """Render one data-driven evaluator shared by every compiled structural mode."""
+        """Lower each network program to scalar assignments or bounded-size table code."""
         def table(kind: str, name: str, values: Sequence[Any], render=str, width: int = 16) -> list[str]:
             rendered = [render(value) for value in values]
             rows = (", ".join(rendered[start:start + width]) for start in range(0, len(rendered), width))
@@ -5307,6 +6094,15 @@ class _ModelGenerator:
                     "        " + ",\n        ".join(rows), "    }};"]
 
         operations = {operation: code for code, operation in enumerate(_NETWORK_OPERATIONS)}
+        budget = _NETWORK_INLINE_BUDGET
+
+        def reserve(cost: int) -> bool:
+            nonlocal budget
+            if cost > budget:
+                return False
+            budget -= cost
+            return True
+
         methods = []
         for descriptor in self._runtime_networks.values():
             name, physical_count = descriptor["name"], descriptor["physical_count"]
@@ -5350,8 +6146,24 @@ class _ModelGenerator:
             post_count = descriptor["count"] - physical_count
             moved = descriptor.get("moved")
             internal_count = post_count if moved is None else post_count - 1 + moved
+            programs = [entry for entry in descriptor["modes"].values() if isinstance(entry, tuple)]
+            inline = reserve(sum(len(ops) + len(roots) + 1 for _, ops, roots in programs))
+            inline_map = reserve(sum(np.count_nonzero(matrix) + 1 for matrix, _, _ in programs))
+            if inline:
+                operands_by_index = [*argument_names,
+                                     *(f"physical[{i}]" for i in range(physical_count)),
+                                     "scales[0]", "scales[1]", "scales[2]"]
+
+            def assignment(operation, *args):
+                if operation == "constant":
+                    return _number(args[0])
+                if operation == "input":
+                    return operands_by_index[args[0]]
+                return _NETWORK_OPERATIONS[operation].format(*(f"v{i}" for i in args))
+
+            cases, map_cases = [], []
             maximum_program = 0
-            for mode in mode_keys:
+            for number, mode in enumerate(mode_keys):
                 compiled = descriptor["modes"][mode]
                 usable = isinstance(compiled, tuple)
                 errors.append(
@@ -5360,37 +6172,47 @@ class _ModelGenerator:
                 if usable:
                     matrix, program, mode_roots = compiled
                     row, column = np.nonzero(matrix)
-                    positions.extend(int(r) * count + int(c) for r, c in zip(row, column))
-                    physical_values.extend(coefficient(matrix[r, c]) for r, c in zip(row, column))
-                    for instruction in program:
-                        operation, *operands = instruction
-                        opcodes.append(operations[operation])
-                        if operation == "constant":
-                            operands = [coefficient(operands[0])]
-                        operands = [*map(int, operands), 0, 0, 0]
-                        first.append(operands[0])
-                        second.append(operands[1])
-                        third.append(operands[2])
-                    roots.extend(None if root is None else int(root) for root in mode_roots)
-                    maximum_program = max(maximum_program, len(program))
+                    if inline_map:
+                        products = [f"result[{r}] += {_number(matrix[r, c])} * {argument_names[c]};"
+                                    for r, c in zip(row, column)]
+                        map_cases.extend(_block(f"case {number}:", [*products, "break;"]))
+                    else:
+                        positions.extend(int(r) * count + int(c) for r, c in zip(row, column))
+                        physical_values.extend(coefficient(matrix[r, c]) for r, c in zip(row, column))
+                    if inline:
+                        body = [f"const double v{i} = {assignment(*instruction)};"
+                                for i, instruction in enumerate(program)]
+                        body.extend(f"post[{i}] = v{root};" for i, root in enumerate(mode_roots)
+                                    if root is not None)
+                        cases.extend(_block(f"case {number}:", [*body, "break;"]))
+                    else:
+                        for operation, *operands in program:
+                            opcodes.append(operations[operation])
+                            if operation == "constant":
+                                operands = [coefficient(operands[0])]
+                            for column, value in zip((first, second, third), (*operands, 0, 0, 0)):
+                                column.append(int(value))
+                        roots.extend(mode_roots)
+                        maximum_program = max(maximum_program, len(program))
                 else:
                     roots.extend([None] * internal_count)
                 physical_offsets.append(len(positions))
                 program_offsets.append(len(opcodes))
             unused = max(1, maximum_program)
             roots = [unused if root is None else root for root in roots]
-            methods.append("\n".join([
-                f"double {name}_coefficient(std::size_t index) {{",
-                *table("double", "values", coefficient_values, _number, 8),
-                "    return values[index];",
-                "}",
-            ]))
+            if not (inline and inline_map):
+                methods.append("\n".join([
+                    f"double {name}_coefficient(std::size_t index) {{",
+                    *table("double", "values", coefficient_values, _number, 8),
+                    "    return values[index];",
+                    "}",
+                ]))
             methods.append("\n".join([
                 f"std::size_t {name}_slot(std::size_t mode) {{",
                 *table("std::size_t", "modes", mode_keys),
                 "    const auto found = std::lower_bound(modes.begin(), modes.end(), mode);",
                 "    if (found == modes.end() || *found != mode)",
-                "        throw std::runtime_error(\"unregistered netlist structural mode\");",
+                "        fail(\"unregistered netlist structural mode\");",
                 "    return static_cast<std::size_t>(found - modes.begin());",
                 "}",
             ]))
@@ -5415,24 +6237,27 @@ class _ModelGenerator:
                 "    cached_inputs = inputs;",
                 "    cached_result = result;",
             ] if cached else [])
-            methods.append("\n".join([
-                f"std::array<double, {physical_count}> {name}_physical({signature}) {{",
+            map_tables = [] if inline_map else [
                 *table("std::size_t", "physical_offsets", physical_offsets),
                 *table("std::size_t", "positions", positions),
                 *table("std::size_t", "coefficients", physical_values),
-                inputs,
+            ]
+            accumulate = _block("switch (slot)", map_cases) if inline_map else [
+                "for (std::size_t index = physical_offsets[slot]; "
+                "index < physical_offsets[slot + 1]; ++index) {",
+                f"    const std::size_t row = positions[index] / {column_count};",
+                f"    const std::size_t column = positions[index] % {column_count};",
+                f"    result[row] += {name}_coefficient(coefficients[index]) * inputs[column];",
+                "}",
+            ]
+            methods.append("\n".join([
+                f"std::array<double, {physical_count}> {name}_physical({signature}) {{",
+                *map_tables,
+                *([inputs] if cached or not inline_map else []),
                 *cache_lines,
                 slot,
                 f"    std::array<double, {physical_count}> result{{}};",
-                *per_slot([
-                    "for (std::size_t index = physical_offsets[slot]; "
-                    "index < physical_offsets[slot + 1]; ++index) {",
-                    f"    const std::size_t row = positions[index] / {column_count};",
-                    f"    const std::size_t column = positions[index] % {column_count};",
-                    f"    result[row] += {name}_coefficient(coefficients[index])",
-                    "        * inputs[column];",
-                    "}",
-                ]),
+                *per_slot(accumulate),
                 *cache_store,
                 "    return result;",
                 "}",
@@ -5461,7 +6286,7 @@ class _ModelGenerator:
                     "    const std::array<double, 3> scales{{voltage_scale, current_scale, potential_scale}};",
                 ]
 
-            interpret = [
+            interpret = _block("switch (slot)", cases) if inline else [
                 "const std::size_t begin = program_offsets[slot];",
                 "for (std::size_t absolute = begin; absolute < program_offsets[slot + 1]; ++absolute) {",
                 "    const std::size_t index = absolute - begin;",
@@ -5469,32 +6294,34 @@ class _ModelGenerator:
                 "    switch (operations[absolute]) {",
                 f"    case 0: values[index] = {name}_coefficient(a); break;",
                 *read_input,
-                *(f"    case {code}: values[index] = {expression}; break;"
+                *(f"    case {code}: values[index] = "
+                  f"{expression.format('values[a]', 'values[b]', 'values[c]')}; break;"
                   for code, expression in enumerate(_NETWORK_OPERATIONS.values()) if expression),
-                "    default: throw std::runtime_error(\"invalid netlist instruction\");",
+                "    default: fail(\"invalid netlist instruction\");",
                 "    }",
                 "}",
             ]
-            kept = post_count if moved is None else post_count - 1
-            source = "post[index]" if grouped else f"values[roots[slot * {internal_count} + index]]"
-            evaluation = [
-                slot,
-                *(["    for (const std::size_t slot : slots)",
-                   "        if (*errors[slot]) throw std::runtime_error(errors[slot]);"]
-                  if grouped else
-                  ["    if (*errors[slot]) throw std::runtime_error(errors[slot]);"]),
-                inputs,
-                f"    const auto physical = {name}_physical("
-                + "".join(["mode", *(", " + argument for argument in argument_names)]) + ");",
-                *scale_lines,
-                f"    std::array<double, {unused}> values{{}};",
-                *([f"    std::array<double, {max(1, internal_count)}> post{{}};"] if grouped else []),
-                *per_slot(interpret + ([
+            if grouped and not inline:
+                interpret += [
                     f"for (std::size_t index = 0; index < {internal_count}; ++index) {{",
                     f"    const std::size_t root = roots[slot * {internal_count} + index];",
                     f"    if (root < {unused}) post[index] = values[root];",
                     "}",
-                ] if grouped else [])),
+                ]
+            kept = post_count if moved is None else post_count - 1
+            source = "post[index]" if grouped or inline else f"values[roots[slot * {internal_count} + index]]"
+            evaluation = [
+                slot,
+                *(["    for (const std::size_t slot : slots)",
+                   "        if (*errors[slot]) fail(errors[slot]);"]
+                  if grouped else
+                  ["    if (*errors[slot]) fail(errors[slot]);"]),
+                *([] if inline else [inputs, f"    std::array<double, {unused}> values{{}};"]),
+                f"    const auto physical = {name}_physical("
+                + "".join(["mode", *(", " + argument for argument in argument_names)]) + ");",
+                *scale_lines,
+                *([f"    std::array<double, {max(1, internal_count)}> post{{}};"] if grouped or inline else []),
+                *per_slot(interpret),
                 f"    std::array<double, {descriptor['count']}> result{{}};",
                 "    std::copy(physical.begin(), physical.end(), result.begin());",
                 f"    for (std::size_t index = 0; index < {kept}; ++index)",
@@ -5507,14 +6334,17 @@ class _ModelGenerator:
                     f"        changed = changed || {source} != 0.0;",
                     f"    result[{descriptor['count'] - 1}] = changed ? 1.0 : 0.0;",
                 ])
-            methods.append("\n".join([
-                f"std::array<double, {descriptor['count']}> {name}({signature}) {{",
+            tables = [] if inline else [
                 *table("std::size_t", "program_offsets", program_offsets),
                 *table("unsigned char", "operations", opcodes),
                 *table("std::size_t", "first", first),
                 *table("std::size_t", "second", second),
                 *table("std::size_t", "third", third),
                 *table("std::size_t", "roots", roots),
+            ]
+            methods.append("\n".join([
+                f"std::array<double, {descriptor['count']}> {name}({signature}) {{",
+                *tables,
                 *table("const char*", "errors", errors, _cpp_string, 1),
                 *evaluation,
                 "    return result;",
@@ -5681,7 +6511,7 @@ struct PhaseShiftModulator {
     static const Edges& pulses(int mode) {
         switch (mode) {
 @@PULSE_CASES@@
-        default: throw std::runtime_error("invalid phase-shift mode");
+        default: fail("invalid phase-shift mode");
         }
     }
     static int level(const PhaseShiftPattern& pattern, double y) {
@@ -5729,7 +6559,7 @@ struct PhaseShiftModulator {
     Edges load(double t, double span, double width, double phase, double frequency, double mode) const {
         if (!(std::isfinite(width) && std::isfinite(phase) && std::isfinite(frequency)
                 && frequency > 0.0 && std::isfinite(mode) && mode == std::trunc(mode)))
-            throw std::runtime_error("invalid phase-shift registers");
+            fail("invalid phase-shift registers");
         pulses(static_cast<int>(mode));
         double angle = std::fmod(2.0 * pi * frequency * t, 2.0 * pi);
         if (angle < 0.0) angle += 2.0 * pi;
@@ -6119,7 +6949,7 @@ class _CarrierModulatorGenerator:
 '''
         result = f'''void {method}_{generator.tag}(double t, double span, double frequency,
         double phase, {q_kind}& held{extra}) {{
-    if (!(frequency > 0.0)) throw std::runtime_error("PWM frequency is not positive");
+    if (!(frequency > 0.0)) fail("PWM frequency is not positive");
     {switches}.clear();
     {index_reset}
     std::array<double, {generator.bridge.modulation_width}> modulation{{}};
@@ -6326,10 +7156,6 @@ def _native_loop_generator(node: Any) -> Any | None:
 def _validate_native_control_graph(ctrl: Any, target: str = "C++ export") -> None:
     """Reject graph loops which deliberately have no native equation generator."""
     graph = getattr(ctrl, "graph", None)
-    if graph is not None and graph.reference_bindings:
-        raise TypeError(
-            f"{target}: time-varying controller reference signals have no native generator"
-        )
     unsupported = (() if graph is None else tuple(
         name for name, node in graph.nodes.items()
         if not node.cpp_export and _native_loop_generator(node) is None
@@ -6372,11 +7198,12 @@ class _ControlGenerator:
                 register=lambda name: _Expression(
                     f"{self.m('active')}[{unit.bridge.register_names.index(name)}]", "real"))
         reference_prefix = f"units.{name}.ctrl.references."
-        self._changing_references = {
-            path[len(reference_prefix):]
-            for change in self.p.changes for path in change.paths
-            if path.startswith(reference_prefix)
-        }
+        self._bindings = self.graph.reference_bindings if self.graph is not None else {}
+        self._changing_references = {}
+        for change in self.p.changes:
+            for path in change.paths:
+                if path.startswith(reference_prefix):
+                    self._changing_references.setdefault(path[len(reference_prefix):], change.t)
 
     def _adc_state_expression(self, local: str) -> str | None:
         """Map the common ADC state contract to this unit's generated members."""
@@ -6452,7 +7279,7 @@ class _ControlGenerator:
                 f"t - {self.m('startup_start')} >= {self.m('startup_ramp')} - time_eps)")
 
     def _reference(self, name: str, default: Any = _UNSET) -> str:
-        if name in self._changing_references:
+        if name in self._changing_references or name in self._bindings:
             return self.m("reference_" + name)
         if not hasattr(self.cfg.ctrl.references, name):
             if default is _UNSET:
@@ -6469,20 +7296,44 @@ class _ControlGenerator:
             for name in self._changing_references
         }
 
-    def reference_members(self) -> list[str]:
-        """Only event-modified references need storage, updated at the actual event boundary.
-
-        Time expressions would change an RK endpoint before the event is applied and can miss a
-        coincident sampled interrupt through rounding. Unchanged references remain constants.
-        """
+    def reference_members(self, tables: dict[str, str]) -> list[str]:
+        """Store varying references and stop playback at the first committed override."""
         if self.graph is None:
             return []
-        return [
+        lines = [
             f"double {self.m('reference_' + name)} = "
             f"{self.model.runtime.value(f'units.{self.name}.ctrl.references.{name}', value)};"
             for name, value in self.graph.references.items()
-            if name in self._changing_references
+            if name in self._changing_references or name in self._bindings
         ]
+        if not self._bindings:
+            return lines
+        lines.append(f"void {self.m('update_references')}(double t) {{")
+        for name, binding in self._bindings.items():
+            table = tables.setdefault(binding.name, f"reference_table_{len(tables)}")
+            value = f"{_number(binding.scale)} * {table}(t)"
+            if binding.integer:
+                value = f"std::nearbyint({value})"
+            target = self._reference(name)
+            stop = self._changing_references.get(name)
+            guard = "" if stop is None else f"if (event_time < {_number(stop)}) "
+            lines.append(f"    {guard}{target} = {value};")
+            lines.append(f'    if (!std::isfinite({target})) fail("non-finite controller reference");')
+        validator = self.graph._reference_validator
+        if validator is not None:
+            refs = _ReferenceValues((name, _Expression(self._reference(name), "real"))
+                                    for name in self.graph.references)
+
+            def validate():
+                validator(refs, "controller references")
+                return 0.0
+
+            check = _Expression.of(self.model._trace(validate))
+            lines.append(f"    (void)({check.code});")
+        return [*lines, "}"]
+
+    def _reference_update(self) -> list[str]:
+        return [f"{self.m('update_references')}(t);"] if self._bindings else []
 
     def log_observation_lines(self) -> list[str]:
         """Optional log refresh after every model output has been synchronized."""
@@ -6511,6 +7362,7 @@ class _ControlGenerator:
     def _sampled_loop_lines(self) -> list[str]:
         """The sampled startup and graph update, independent of the execution target."""
         lines = [
+            *self._reference_update(),
             f"if ({self.m('startup_run')} && !{self.m('startup_complete')}) {{",
             f"    const double progress = {self.m('startup_ramp')} <= 0.0 ? 1.0 : "
             f"std::min(1.0, {self.m('startup_steps')} * {_number(self.cfg.ctrl.period)} / "
@@ -6736,7 +7588,7 @@ class _ControlGenerator:
 
     def _flow_lines(self) -> list[str]:
         """Lower the same controller SCC plan for every continuous control boundary."""
-        lines = []
+        lines = self._reference_update()
         graph = self.graph
         for group in graph._continuous_plan:
             emitted = [line for name in group
@@ -6854,8 +7706,8 @@ class _ControlGenerator:
                       *[f"{target} = {self.source(source)};" for target, source in outputs], "}"]
         lines += [f"if ({self.m('startup_run')}) {{", *self._reset_integrators(), "}"]
         locals_ = self._flow_values(members=False, values=values) if self.continuous else []
-        return (f"void track_{self.tag}() {{\n"
-                + "\n".join(_indent([*locals_, *lines])) + "\n}")
+        return (f"void track_{self.tag}(double t) {{\n"
+                + "\n".join(_indent([*self._reference_update(), *locals_, *lines])) + "\n}")
 
     def _tracked_outputs(self):
         return []
@@ -6969,8 +7821,10 @@ class _ControlGenerator:
         if adc.clocked:
             clone.start(t0, held=not restored)
         else:
-            index = bridge.control_clock.index_after(t0)
-            clone.start(t0, bridge.interrupt(index - 1), bridge.interrupt(index), held=not restored)
+            # Oversampling counts from the last tick, but a fresh window can end at t0 itself.
+            last = bridge.control_clock.index_after(t0) - 1
+            first, _ = self._pwm_start_indices()
+            clone.start(t0, bridge.interrupt(last), bridge.interrupt(first), held=not restored)
         lines = ([f"{self.m('adc_held_' + channel)} = {_literal(value)};"
                   for channel, value in clone.values.items()] if adc.independent else [])
         if adc.accumulating or not adc.independent:
@@ -7859,7 +8713,7 @@ class _ContinuousUnitGenerator(_ACControlGenerator):
         return "\n".join([f"bool sense_{self.tag}(double t) {{", *_indent([
             "bool changed = false;",
             *_block(f"if ({self.m('track_due')})",
-                    [f"track_{self.tag}();", "changed = true;", f"{self.m('track_due')} = false;"]),
+                    [f"track_{self.tag}(t);", "changed = true;", f"{self.m('track_due')} = false;"]),
             *self._clock_lines(
                 *self._rms_sample_lines(),
                 f"sampled_protect_{self.tag}(t, std::abs({observed}) / {_number(self.cfg.base.v_phase_peak)},",
@@ -8154,7 +9008,7 @@ class _CppGenerator:
             label: getattr(targets[0][0], targets[0][1])
             for label, targets in self.model._zoh_targets.items()
         }
-        self.name = name
+        self.output_declaration = f"std::filesystem::path out = {_cpp_string('output/' + name)};"
         self.runtime = _RuntimeParameters(
             self.p, variables, internal=_event_parameters(self.p), exclude=exclude)
         if self.runtime.tracked:
@@ -8198,7 +9052,7 @@ class _CppGenerator:
             name: _view(unit, cfg=self.runtime.copy(unit.cfg)) for name, unit in self.system.units.items()})
         t0 = self.p.simulation.initial.t
         for name, source in self.system.sources.items():
-            if ACVoltageSource.uses_standard_outputs(source.set_outputs):
+            if getattr(source, "uses_standard_outputs", lambda _: False)(source.set_outputs):
                 expression = model._source_equations(source, _number(t0))["voltage"]
             else:
                 def read():
@@ -8368,7 +9222,7 @@ class _CppGenerator:
     @staticmethod
     def _csv_stream(stream: str, file: str) -> list[str]:
         return [f"CsvStream {stream}(out / {_cpp_string(file)});",
-                f"if (!{stream}) throw std::runtime_error(\"cannot open {file}\");",
+                f"if (!{stream}) fail(\"cannot open {file}\");",
                 f"{stream}.precision(csv_precision);"]
 
     @staticmethod
@@ -8377,20 +9231,6 @@ class _CppGenerator:
         lines += [f"{indent}{stream} << ',' << ({expression});" for expression in expressions]
         lines.append(f"{indent}{stream} << '\\n';")
         return "\n".join(lines)
-
-    def _energy_method(self, model: _ModelGenerator) -> tuple[str, list[str]]:
-        """Lower the model's compiled energy audit to one fixed-size C++ sample."""
-        if self.p.simulation.energy_check == "off":
-            return "", []
-        columns = []
-
-        def audit():
-            lines, names = self._energy_lines(model)
-            columns.extend(names)
-            return lines
-
-        body = model.body(all_outputs=True, after_rhs=audit)
-        return "\n".join(["auto energy_sample(double t) {", *_indent(["State dy{};", *body]), "}"]), columns
 
     def _circuit_boundaries(self, model):
         """Lower the same command-boundary reconciliation as System.reconcile_circuits."""
@@ -8439,14 +9279,14 @@ class _CppGenerator:
             "if (projected) sync(t);", "}",
         ])
 
-    def _energy_lines(self, model: _ModelGenerator) -> tuple[list[str], list[str]]:
+    def _energy_lines(self, model: _ModelGenerator, columns: list[str]) -> list[str]:
         from ..solver.energy import compile_balance
 
         plan = compile_balance(self.model)
         lines = ["    double total_energy = 0.0, total_supplied = 0.0, total_dissipated = 0.0;",
                  "    double tellegen = 0.0, max_residual = 0.0, scale = 1e-300;"]
-        columns = ["energy_J", "power_supplied_W", "power_dissipated_W",
-                   "tellegen_W", "balance_residual_W"]
+        columns.extend(["energy_J", "power_supplied_W", "power_dissipated_W",
+                        "tellegen_W", "balance_residual_W"])
         values: list[str] = []
 
         def product(record_a: Any, field_a: str, record_b: Any, field_b: str) -> str:
@@ -8565,8 +9405,8 @@ class _CppGenerator:
             add_impulsive_columns(check)
         all_values = ["total_energy", "total_supplied", "total_dissipated", "tellegen",
                       "max_residual", *values, "std::abs(tellegen) / scale", "max_residual / scale"]
-        lines.append(f"    return std::array<double, {len(all_values)}>{{{{{', '.join(all_values)}}}}};")
-        return lines, columns
+        lines.append(f"    *energy_row = {{{{{', '.join(all_values)}}}}};")
+        return lines
 
     def source(
         self,
@@ -8692,8 +9532,12 @@ class _CppGenerator:
             history_types.append(f"DelayHistory<{scalar}>::Snapshot")
         for generator in (*sampled.values(), *(item for item in continuous.values() if item.ctrl is None)):
             member_lines.extend(generator.members())
+        tables = {}
         for generator in generators.values():
-            member_lines.extend(generator.reference_members())
+            member_lines.extend(generator.reference_members(tables))
+        reference_code = "\n".join([_REFERENCE_TABLE, *(
+            _reference_table(symbol, self.p.signals[name]) for name, symbol in tables.items()
+        )]) if tables else ""
         direct_guards = {}
         rhs = "\n        ".join(model.body(direct_guards=direct_guards))
         fallback_method = ""
@@ -8706,8 +9550,15 @@ class _CppGenerator:
                                + fallback_rhs + "\n    }\n")
             guard = " && ".join(dict.fromkeys(direct_guards.values()))
             rhs = f"if (!({guard})) {{ evaluate_feedback(t, y, dy); return; }}\n        " + rhs
-        sync_body = "\n        ".join(model.body(derivatives=False))
+        energy_on = self.p.simulation.energy_check != "off"
+        energy_columns = []
+        audit = partial(self._energy_lines, model, energy_columns) if energy_on else None
+        sync_body = "\n        ".join(model.body(derivatives=False, audit=audit))
+        row_type = f"std::array<double, {len(energy_columns) + 2}>"
+        sync_parameter = f", {row_type}* energy_row = nullptr" if energy_on else ""
         native_implicit = isinstance(self.simulation.solver, ImplicitSolver)
+        native_exponential = isinstance(self.simulation.solver, ExponentialSolver)
+        native_auto = isinstance(self.simulation.solver, AutoSolver)
         structure = self.model.linear_structure()
         # A custom model without an assembled partition factors its Newton matrix whole.
         groups, interface = ((), ()) if structure is None else (structure.groups, structure.interface)
@@ -8715,7 +9566,8 @@ class _CppGenerator:
             circuit._structure_plan for circuit in self.system.circuits
             if circuit._structure_plan is not None and circuit._structure_plan.local_to_model.size)
         stiff_fallback = isinstance(self.simulation.solver, FixedStepSolver) and bool(solver_check_plans)
-        uses_implicit_linearization = native_implicit or stiff_fallback
+        uses_implicit_linearization = (native_implicit or stiff_fallback or native_exponential
+                                       or native_auto)
         mode_size = 0
         mode_lines: list[str] = []
         step_check_layout: dict[int, list[int]] = {}
@@ -8736,7 +9588,10 @@ class _CppGenerator:
                     entries.append(f"static_cast<double>({code})")
                 return tuple(range(start, len(entries)))
 
-            for circuit, mode_values, regions in model.structural_mode_values():
+            # An exponential step finds a held ratio that changed by its residual, as the
+            # Python solver does: its modes are the discrete ones.
+            for circuit, mode_values, regions in model.structural_mode_values(
+                    ratios=not (native_exponential or native_auto)):
                 positions = step_check_layout[id(circuit.netlist)] = []
                 region_positions = [[] for _region in regions]
                 for index, value in enumerate(mode_values):
@@ -8771,7 +9626,8 @@ class _CppGenerator:
         tracking = {generator.name: generator.tracking_method()
                     for generator in generators.values()}
         initial_tracking = [f"if ({generator.initial_connection()}) {{ "
-                            f"sync({_number(self.p.simulation.initial.t)}); track_{generator.tag}(); }}"
+                            f"sync({_number(self.p.simulation.initial.t)}); "
+                            f"track_{generator.tag}({_number(self.p.simulation.initial.t)}); }}"
                             for generator in generators.values()
                             if tracking[generator.name] and generator.name not in self.simulation._continued]
         checkpoint_type = f"std::tuple<{', '.join(history_types)}>" if history_types else "std::tuple<>"
@@ -8803,10 +9659,8 @@ class _CppGenerator:
         methods += event_methods
         if mode_lines:
             methods.append("\n".join(mode_lines))
-        energy_method, energy_columns = self._energy_method(model)
-        if energy_method:
-            methods.append(energy_method)
         methods.extend(model.runtime_network_methods())
+        methods.extend(model.waveform_members())
         methods_text = "\n\n    ".join(method.replace("\n", "\n    ") for method in methods if method)
         circuit_times = [
             f"next_{tag}()"
@@ -8818,10 +9672,21 @@ class _CppGenerator:
         clocks = {name: [generator._clock_time(), *(
             generator._adc_next_values() if generator.adc is not None and generator.adc.clocked
             else [])] for name, generator in continuous.items()}
-        owner_tags = (*(generators[name].tag for name in unit_names), *event_tags)
-        sense = [f"if (sense_{tag}(t)) sync(t);" for tag in owner_tags]
-        actuate = [f"trip_now = actuate_{tag}(t) || trip_now;" for tag in owner_tags]
-        protect = [f"trip_now = protect_{generators[name].tag}(t) || trip_now;" for name in unit_names]
+        due_units = [
+            f"const bool due_{g.tag} = actions_applied || next_{g.tag}() <= t + time_eps;"
+            for g in (generators[name] for name in sampled)
+        ]
+
+        def dispatch(name: str, statement: str) -> str:
+            return f"if (due_{generators[name].tag}) {statement}" if name in sampled else statement
+
+        sense = [*(dispatch(name, f"if (sense_{generators[name].tag}(t)) sync(t);") for name in unit_names),
+                 *(f"if (sense_{tag}(t)) sync(t);" for tag in event_tags)]
+        actuate = [*(dispatch(name, f"trip_now = actuate_{generators[name].tag}(t) || trip_now;")
+                     for name in unit_names),
+                   *(f"trip_now = actuate_{tag}(t) || trip_now;" for tag in event_tags)]
+        protect = [dispatch(name, f"trip_now = protect_{generators[name].tag}(t) || trip_now;")
+                   for name in unit_names]
         adc_calls = {name: call for name, generator in generators.items()
                      if (call := generator.adc_accumulate_call("t"))}
         adc_accumulate = list(adc_calls.values())
@@ -8892,7 +9757,6 @@ class _CppGenerator:
         continuous_limit_text = "\n            ".join(
             line for generator in continuous.values() for line in generator.limit_observation()
         )
-        energy_on = bool(energy_method)
         energy_declarations, energy_header, energy_row = [], "", ""
         if energy_on and output.energy:
             energy_declarations = self._csv_stream("energy", "energy.csv")
@@ -8905,7 +9769,8 @@ class _CppGenerator:
         if energy_on:
             energy_snapshot = "\n".join([
                 f"if (snapshot_index % {self.p.simulation.solver.phs_check_step} == 0 || final) {{",
-                "    const auto energy_values = energy_sample(t);",
+                f"    {row_type} energy_values;",
+                "    sync(t, &energy_values);",
                 *([energy_row] if energy_row else []),
                 f"    energy_tellegen_max_rel = std::max(energy_tellegen_max_rel, energy_values[{len(energy_columns)}]);",
                 f"    energy_balance_max_rel = std::max(energy_balance_max_rel, energy_values[{len(energy_columns) + 1}]);",
@@ -8963,6 +9828,24 @@ class _CppGenerator:
             mode_size=mode_size, groups=groups, interface=interface, accepted=accepted_implicit)
         if implicit:
             solver_code = implicit_solver(solver.method, integration_name)
+        elif native_exponential:
+            solver_code = _exponential_solver(
+                integration_name, integration_args, adaptive_max_step, adaptive_atol, adaptive_rtol,
+                adaptive_safety, raw_projection_call, mode_size=mode_size, accepted=accepted_step)
+        elif native_auto:
+            forward = ", maximum_step" if local_limit else ""
+            solver_code = "\n".join((
+                _exponential_solver(
+                    "integrate_exponential", integration_args, adaptive_max_step, adaptive_atol,
+                    adaptive_rtol, adaptive_safety, "", mode_size=mode_size,
+                    accepted=accepted_step, stop="auto_exponential_step()"),
+                _dp45_solver(
+                    "integrate_dp45", integration_args, adaptive_max_step, adaptive_atol,
+                    adaptive_rtol, adaptive_safety, "", self.simulation.solver._dp,
+                    accepted=accepted_step, stop="auto_dp_step(h, x, y, k6, k7)"),
+                _auto_solver(integration_name, integration_args, forward, raw_projection_call,
+                             self.simulation.solver),
+            ))
         elif fixed:
             step_code = _fixed_step(solver.method, accepted_step)
             if stiff_fallback:
@@ -8970,7 +9853,8 @@ class _CppGenerator:
                 step_check_code = _explicit_step_check(solver.method, [
                     (plan.circuit.n_states, step_check_equations[id(plan)],
                      step_check_layout[id(plan.circuit.netlist)],
-                     step_check_regions[id(plan.circuit.netlist)])
+                     step_check_regions[id(plan.circuit.netlist)],
+                     model.coefficient_guard(plan.circuit) if step_check_regions[id(plan.circuit.netlist)] else "")
                     for plan in solver_check_plans])
                 stiff_call = f"integrate_stiff(t, target{', maximum_step' if local_limit else ''});"
                 stiffness = f'''{implicit_code}
@@ -8994,50 +9878,9 @@ class _CppGenerator:
         t = target;
     }}'''
         else:
-            actual = self.simulation.solver
-            c, a, b, e = actual._c, actual._a, actual._b, actual._e
-            names = tuple(f"k{index + 1}[i]" for index in range(len(c)))
-            stages = []
-            for index in range(1, len(c) - 1):
-                stages += ["            for (std::size_t i = 0; i < state_count; ++i) "
-                           f"x[i] = y[i] + h * ({_weighted_sum(a[index], names)});",
-                           f"            rhs(t + h * {_number(c[index])}, x, k{index + 1});"]
-            solver_code = f'''    void {integration_name}(double& t, double target{integration_args}) {{
-        const double span = target - t;
-        if (span <= 0.0) return;
-        double h = std::isfinite(adaptive_h) ? adaptive_h : span;
-        h = std::min(h, std::min(span, {adaptive_max_step}));
-        State k1{{}}, k2{{}}, k3{{}}, k4{{}}, k5{{}}, k6{{}}, k7{{}}, x{{}}, y1{{}};
-        rhs(t, y, k1);
-        const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));
-        while (t < target - end_epsilon) {{
-            if (t + h > target) h = target - t;
-{chr(10).join(stages)}
-            for (std::size_t i = 0; i < state_count; ++i) y1[i] = y[i] + h * ({_weighted_sum(b, names)});
-            rhs(t + h, y1, k7);
-            double error = 0.0;
-            for (std::size_t i = 0; i < state_count; ++i) {{
-                const double estimate = std::abs(h * ({_weighted_sum(e, names)}));
-                error = std::max(error, estimate / ({adaptive_atol} + {adaptive_rtol} * std::max(std::abs(y[i]), std::abs(y1[i]))));
-            }}
-            if (error <= 1.0 || h <= 1e-15) {{
-                t += h;
-                y = y1;
-                k1 = k7;
-                {accepted_step}
-                double factor = error == 0.0 ? 5.0 : {adaptive_safety} * std::pow(error, -0.14) * std::pow(adaptive_error, 0.08);
-                factor = std::clamp(factor, 0.2, 5.0);
-                adaptive_error = std::max(error, 1e-4);
-                h = std::min(h * factor, {adaptive_max_step});
-            }} else {{
-                ++n_rejected;
-                h *= std::max(0.1, {adaptive_safety} * std::pow(error, -0.25));
-            }}
-        }}
-        adaptive_h = h;
-        {raw_projection_call}
-        t = target;
-    }}'''
+            solver_code = _dp45_solver(
+                integration_name, integration_args, adaptive_max_step, adaptive_atol, adaptive_rtol,
+                adaptive_safety, raw_projection_call, self.simulation.solver, accepted=accepted_step)
         if local_limit:
             solver_code += "\n" + "\n".join([
                 *(f"double solver_maximum_step_{k}() {{ return {value}; }}"
@@ -9046,7 +9889,7 @@ class _CppGenerator:
                 "    double value = std::numeric_limits<double>::infinity();",
                 *(f"    value = std::min(value, solver_maximum_step_{k}());"
                   for k in range(len(solver_step_limits))),
-                "    if (!(value > 0.0)) throw std::runtime_error("
+                "    if (!(value > 0.0)) fail("
                 '        "a component integration step is below time resolution");',
                 "    return value;",
                 "}",
@@ -9072,7 +9915,7 @@ class _CppGenerator:
                                   (f"return {expression};" for expression in commutation_margins), infinite)
             callbacks += dispatch("double commutation_next(std::size_t index)",
                                   (f"return {expression};" for expression in commutation_times), infinite)
-            callbacks += dispatch("void commutate(std::size_t index, double t)",
+            callbacks += dispatch("void commutate(std::size_t index, double t, const State& left)",
                                   (f"{{ {' '.join(lines)}; break; }}" for lines in commutation_transitions),
                                   "break;")
             raw = "sim.integrate_solver(at, end);"
@@ -9110,8 +9953,7 @@ class _CppGenerator:
             if commutation_margins:
                 conduction_sync = "diode_conduction.synchronize(t);"
         adaptive_members = (f'''std::size_t n_rejected = 0;
-    double adaptive_h = {_number(math.nan if self.simulation.solver._h is None else self.simulation.solver._h)};
-    double adaptive_error = {_number(self.simulation.solver._err_prev)};''' if not fixed else "")
+    double adaptive_h = {_number(math.nan if self.simulation.solver._h is None else self.simulation.solver._h)};''' if not fixed else "")
         # The execution backend is deliberately emitted as one TU: whole-program optimisation can
         # inline the configured RHS and remove unused output paths without crossing a library ABI.
         action_times, action_cases = self._actions(model, generators)
@@ -9130,11 +9972,13 @@ class _CppGenerator:
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
@@ -9143,10 +9987,12 @@ class _CppGenerator:
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sstream>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -9169,16 +10015,22 @@ using State = std::array<double, state_count>;
 constexpr double pi = 3.141592653589793238462643383279502884;
 constexpr double time_eps = {_number(TIME_EPS)};
 
+{_RUNTIME_SUPPORT}
+{_LAST_VALUE}
+
+{reference_code}
+
 {_DELAY_HISTORY if history_members else ""}
 
-{_ALGEBRAIC_SOLVER if any(len(loop.tears) == 1 for loop in self.model.algebraic_loops)
- else _INLINE_ATTRIBUTES}
+{_ALGEBRAIC_SOLVER if any(len(loop.tears) == 1 for loop in self.model.algebraic_loops) else ""}
 
 {_MOVING_WINDOW}
 
 {_CSV_STREAM}
 
 {_DENSE_SOLVER}
+
+{_phi_functions() if native_exponential or native_auto else ''}
 
 template <std::size_t N> struct RMSWindow {{
     MovingWindow<N> window;
@@ -9221,12 +10073,12 @@ inline double parse_number(std::string_view text) {{
     if (text == ".inf" || text == "+.inf") return std::numeric_limits<double>::infinity();
     if (text == "-.inf") return -std::numeric_limits<double>::infinity();
     if (text == ".nan") return std::numeric_limits<double>::quiet_NaN();
-    std::string value(text);
-    std::size_t used = 0;
-    double result = 0.0;
-    try {{ result = std::stod(value, &used); }}
-    catch (const std::exception&) {{ throw std::runtime_error("invalid numeric value '" + value + "'"); }}
-    if (used != value.size()) throw std::runtime_error("invalid numeric value '" + value + "'");
+    const std::string value(text);
+    char* end = nullptr;
+    errno = 0;
+    const double result = std::strtod(value.c_str(), &end);
+    if (errno == ERANGE || value.empty() || end != value.c_str() + value.size())
+        fail("invalid numeric value '" + value + "'");
     return result;
 }}
 
@@ -9241,10 +10093,10 @@ inline bool try_set_parameter(RuntimeParameters& parameters, std::string_view pa
 inline void set_parameter(RuntimeParameters& parameters, std::string_view assignment) {{
     const auto equal = assignment.find('=');
     if (equal == std::string_view::npos || equal == 0 || equal + 1 == assignment.size())
-        throw std::runtime_error("--set expects PATH=VALUE");
+        fail("--set expects PATH=VALUE");
     const auto path = assignment.substr(0, equal);
     if (!try_set_parameter(parameters, path, assignment.substr(equal + 1)))
-        throw std::runtime_error("parameter '" + std::string(trim(path)) + "' is not variable");
+        fail("parameter '" + std::string(trim(path)) + "' is not variable");
 }}
 
 inline std::string yaml_key(std::string_view value) {{
@@ -9257,7 +10109,7 @@ inline std::string yaml_key(std::string_view value) {{
 
 inline void load_config(RuntimeParameters& parameters, const std::filesystem::path& file) {{
     std::ifstream input(file);
-    if (!input) throw std::runtime_error("cannot open config '" + file.string() + "'");
+    if (!input) fail("cannot open config '" + file.string() + "'");
     std::vector<std::pair<std::size_t, std::string>> levels;
     std::size_t ignored = 0;
     bool in_view = false;
@@ -9291,6 +10143,7 @@ inline void load_config(RuntimeParameters& parameters, const std::filesystem::pa
         if (value.empty()) {{ levels.emplace_back(indent, key); continue; }}
         const auto comment = value.find(" #");
         if (comment != std::string_view::npos) value = trim(value.substr(0, comment));
+        if (value == "null" || value == "~" || value == "Null" || value == "NULL") continue;
         if (!try_set_parameter(parameters, path, value)) ++ignored;
     }}
     if (ignored)
@@ -9385,7 +10238,7 @@ public:
 
 {projection_method}
     {sync_template}
-    {sync_qualifier} void sync(double t) {{
+    {sync_qualifier} void sync(double t{sync_parameter}) {{
         {sync_body}
         {sync_update}
     }}
@@ -9406,14 +10259,16 @@ public:
 
     int run(const std::filesystem::path& out) {{
         const auto wall_start = std::chrono::steady_clock::now();
-        std::filesystem::create_directories(out);
+        std::error_code ec;
+        std::filesystem::create_directories(out, ec);
+        if (ec) fail("cannot create output directory '" + out.string() + "': " + ec.message());
         const int csv_precision = static_cast<int>({output_precision});
         if (csv_precision < 1 || csv_precision > 17)
-            throw std::runtime_error("simulation.output.precision must be between 1 and 17");
+            fail("simulation.output.precision must be between 1 and 17");
         CsvStream states;
         if constexpr ({'true' if output.states else 'false'}) {{
             states.open(out / "states.csv");
-            if (!states) throw std::runtime_error("cannot open states.csv");
+            if (!states) fail("cannot open states.csv");
             states << "t";
             for (const auto name : state_names) states << ',' << name;
             states << '\\n';
@@ -9477,6 +10332,7 @@ public:
                 }}
                 if (actions_applied) {{ {boundary_call} sync(t); {'implicit_invalidate();' if uses_implicit_linearization else ''} }}
                 {conduction_sync}
+                {' '.join(due_units)}
                 bool trip_now = false;
                 {' '.join(protect)}
                 {'if (trip_now) { ' + boundary_call + ' }' if boundary_call else ''}
@@ -9533,9 +10389,12 @@ int run(const std::filesystem::path& out, RuntimeParameters parameters = {{}}) {
 }}  // namespace peslite_generated
 
 int main(int argc, char** argv) {{
+    using peslite_generated::fail;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {{
+#endif
         peslite_generated::RuntimeParameters parameters;
-        std::filesystem::path out = {_cpp_string('output/' + self.name)};
+        {self.output_declaration}
         std::filesystem::path config;
         bool out_given = false;
         bool config_given = false;
@@ -9544,41 +10403,50 @@ int main(int argc, char** argv) {{
         for (int index = 1; index < argc; ++index) {{
             const std::string_view argument(argv[index]);
             if (argument == "--set") {{
-                if (++index >= argc) throw std::runtime_error("--set expects PATH=VALUE");
+                if (++index >= argc) fail("--set expects PATH=VALUE");
                 assignments.emplace_back(argv[index]);
             }} else if (argument.substr(0, 6) == "--set=") {{
                 assignments.emplace_back(argument.substr(6));
             }} else if (argument == "--config") {{
-                if (++index >= argc) throw std::runtime_error("--config expects PESFILE");
+                if (++index >= argc) fail("--config expects PESFILE");
                 config = argv[index]; config_given = true;
             }} else if (argument.substr(0, 9) == "--config=") {{
                 config = std::string(argument.substr(9)); config_given = true;
             }} else if (argument == "--out") {{
-                if (++index >= argc) throw std::runtime_error("--out expects DIRECTORY");
+                if (++index >= argc) fail("--out expects DIRECTORY");
                 out = argv[index]; out_given = true;
             }} else if (argument.substr(0, 6) == "--out=") {{
                 out = std::string(argument.substr(6)); out_given = true;
             }} else if (argument == "--list-params") {{
                 list_params = true;
             }} else if (argument == "--help" || argument == "-h") {{
-                std::cout << "usage: peslite [--config PESFILE] [--set PATH=VALUE]... "
+                std::cout << "usage: peslite [--config PESFILE] [--set PATH=VALUE|-]... "
                              "[--out DIRECTORY] [--list-params]\\n";
                 return 0;
             }} else if (!argument.empty() && argument.front() != '-' && !out_given) {{
                 out = std::string(argument); out_given = true;
             }} else {{
-                throw std::runtime_error("unknown argument '" + std::string(argument) + "'");
+                fail("unknown argument '" + std::string(argument) + "'");
             }}
         }}
         if (config_given) peslite_generated::load_config(parameters, config);
-        for (const auto& assignment : assignments)
-            peslite_generated::set_parameter(parameters, assignment);
+        for (const auto& assignment : assignments) {{
+            if (assignment != "-") {{
+                peslite_generated::set_parameter(parameters, assignment);
+                continue;
+            }}
+            std::string line;
+            while (std::getline(std::cin, line))
+                peslite_generated::set_parameter(parameters, line);
+            if (!std::cin.eof()) fail("cannot read --set from standard input");
+        }}
         if (list_params) {{ peslite_generated::list_parameters(parameters); return 0; }}
         return peslite_generated::run(out, std::move(parameters));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     }} catch (const std::exception& error) {{
-        std::cerr << "peslite: " << error.what() << '\\n';
-        return 1;
+        return peslite_generated::report_error(error.what());
     }}
+#endif
 }}
 '''
         return source
@@ -9614,7 +10482,7 @@ def _prepare_export(simulation, variables, reusable, *, params=None):
 
 def _parameter_generator(prepared, name, variables, initializations, *, constants=None):
     """Combine target constants and common specialization in one shared parameter rebuild."""
-    prepared.system.plan_export()
+    prepared.system.plan_export(mode_budget=_TRACE_WORK_BUDGET)
     common = "common" in variables
     variables = tuple("all" if path == "common" else path for path in variables)
     generator = _CppGenerator(prepared, name, variables, initializations)
@@ -9637,6 +10505,42 @@ def _parameter_generator(prepared, name, variables, initializations, *, constant
     return generator, model, diagnostics
 
 
+@dataclass(frozen=True)
+class _CppExport(ExportResult):
+    variables: tuple[_RuntimeParameter, ...] = ()
+    output_declaration: str = ""
+    compiled: _CppBuild | None = None
+
+    def build(self) -> _CppBuild:
+        return self.compiled or compile_source(self)
+
+    def build_inputs(self) -> tuple[bytes, bytes]:
+        """Ignore only defaults supplied explicitly by the runner."""
+        source = self.files[0].read_bytes()
+        if self.output_declaration:
+            source = source.replace(self.output_declaration.encode(), b"", 1)
+        defaults = {
+            item.declaration(item.default).encode(): item for item in self.variables
+            if not item.given and math.isfinite(item.default)
+            and (item.default == 0 or abs(item.default) >= sys.float_info.min)
+        }
+        if not defaults:
+            return source, b""
+        # Keep every other occurrence (including bounds, schedules and layout) in the key.
+        lines = source.splitlines(keepends=True)
+        assignments = []
+        for i, line in enumerate(lines):
+            item = defaults.get(line.strip())
+            if item is not None:
+                lines[i] = line.partition(b" = ")[0] + b";\n"
+                assignments.append(f"{item.path}={_number(item.default)}\n")
+        return b"".join(lines), "".join(assignments).encode()
+
+
+# Adaptive methods with a native lowering, by ``simulation.solver.method``.
+_NATIVE_ADAPTIVE = {"DP45": DormandPrince45, "exponential": ExponentialSolver, "auto": AutoSolver}
+
+
 @_exporter("cpp")
 def _export_cpp(simulation: Any, out_dir: Path, name: str,
                 variables: tuple[str, ...], reusable: bool) -> ExportResult:
@@ -9649,8 +10553,8 @@ def _export_cpp(simulation: Any, out_dir: Path, name: str,
                  and settings.type == "fixed"
                  and actual.method == settings.method and actual.dt == settings.dt
                  and (not implicit or (actual.rtol, actual.atol) == (settings.rtol, settings.atol)))
-    supported = supported or (_uses_implementation(actual, DormandPrince45)
-                              and settings.type == "adaptive" and settings.method == "DP45"
+    supported = supported or (settings.type == "adaptive"
+                              and _uses_implementation(actual, _NATIVE_ADAPTIVE.get(settings.method, ()))
                               and (actual.rtol, actual.atol, actual.max_step)
                               == (settings.rtol, settings.atol, settings.max_step))
     if not supported:
@@ -9677,26 +10581,49 @@ def _export_cpp(simulation: Any, out_dir: Path, name: str,
     out_dir.mkdir(parents=True, exist_ok=True)
     source = out_dir / "peslite.cpp"
     source.write_text(code, encoding="utf-8")
-    return ExportResult("cpp", out_dir, (source,), tuple(diagnostics + generator.diagnostics))
+    return _CppExport("cpp", out_dir, (source,), tuple(diagnostics + generator.diagnostics),
+                      generator.runtime.selected, generator.output_declaration)
 
 
 _COMPILE_FLAGS = ("-O3", "-DNDEBUG", "-std=c++17")
+_EXECUTABLE_SUFFIX = ".exe" if os.name == "nt" else ""
+_BUILD_CACHE_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
 class _CppBuild:
     executable: Path
     cache_hit: bool
+    assignments: bytes = b""
+    runner: tuple[str, ...] = ()
+    _resources: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
+
+    def run(self, out: Path) -> subprocess.CompletedProcess:
+        command = [*self.runner, self.executable, out]
+        if self.assignments:
+            command.extend(["--set", "-"])
+        with self._resources:
+            return subprocess.run(command, input=self.assignments or None, check=False)
 
 
-def _compiler(command: str | None = None) -> tuple[str, ...]:
-    words = tuple(shlex.split(command or os.environ.get("CXX", "c++")))
+def _compiler(command: str | Sequence[str] | None = None) -> tuple[str, ...]:
+    if command is None:
+        command = os.environ.get("CXX", "c++")
+    if not isinstance(command, str):
+        words = list(command)
+    elif os.path.isfile(command):
+        words = [command]
+    elif os.name == "nt":
+        words = [word.strip('"') for word in shlex.split(command, posix=False)]
+    else:
+        words = shlex.split(command)
     if not words:
         raise ValueError("CXX must name a C++ compiler")
     resolved = shutil.which(words[0])
     if resolved is None:
         raise OSError(f"C++ compiler {words[0]!r} was not found")
-    return (str(Path(resolved).resolve()), *words[1:])
+    # Compiler drivers such as clang++ select the link language from argv[0].
+    return (str(Path(resolved).absolute()), *words[1:])
 
 
 def _compiler_identity(command: tuple[str, ...]) -> bytes:
@@ -9723,43 +10650,128 @@ def _build_lock(path: Path, timeout: float = 120.0):
     try:
         yield
     finally:
-        path.unlink(missing_ok=True)
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def _trim_build_cache(current: Path) -> None:
+    """Keep recent executables, ignoring unrelated files and builds in progress."""
+    entries = []
+    for path in current.parent.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{64}(?:\.exe|\.wasm)?", path.name):
+            continue
+        with suppress(OSError):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and (path.suffix == ".wasm" or os.access(path, os.X_OK)):
+                entries.append((info.st_mtime_ns, path, info.st_size))
+    excess = sum(size for _, _, size in entries) - _BUILD_CACHE_BYTES
+    if excess <= 0:
+        return
+    for _, path, size in sorted(entries):
+        with suppress(OSError):
+            if path == current or path.with_suffix(".lock").exists():
+                continue
+            path.unlink()
+            excess -= size
+            if excess <= 0:
+                break
 
 
 def compile_source(
-    source: str | Path,
+    source: str | Path | _CppExport,
     *,
     cache_dir: str | Path | None = None,
-    compiler: str | None = None,
+    compiler: str | Sequence[str] | None = None,
+    extra_flags: Sequence[str] = (),
+    suffix: str | None = None,
 ) -> _CppBuild:
     """Compile exported C++ through a cache keyed by source and toolchain identity."""
-    source = Path(source)
+    if isinstance(source, _CppExport):
+        identity, assignments = source.build_inputs()
+        source = source.files[0]
+    else:
+        source = Path(source)
+        identity, assignments = source.read_bytes(), b""
     command = _compiler(compiler)
-    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    root = Path(cache_dir) if cache_dir is not None else base / "peslite" / "cpp"
-    root.mkdir(parents=True, exist_ok=True)
+    flags = (*_COMPILE_FLAGS, *extra_flags)
+    if suffix is None:
+        suffix = _EXECUTABLE_SUFFIX
+    if cache_dir is None:
+        base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        cache_dir = Path(base) / "peslite" / "cpp"
+    root = Path(cache_dir)
     digest = hashlib.sha256(b"".join((
-        source.read_bytes(), b"\0compiler\0", _compiler_identity(command),
-        b"\0flags\0", b"\0".join(map(os.fsencode, _COMPILE_FLAGS)),
+        identity, b"\0compiler\0", _compiler_identity(command),
+        b"\0flags\0", b"\0".join(map(os.fsencode, flags)),
         b"\0platform\0", f"{platform.system()}-{platform.machine()}".encode())))
-    executable = root / digest.hexdigest()
-    if executable.is_file():
-        return _CppBuild(executable, True)
-    with _build_lock(root / f"{executable.name}.lock"):
-        if executable.is_file():
-            return _CppBuild(executable, True)
-        with tempfile.TemporaryDirectory(prefix=f".{executable.name}-", dir=root) as directory:
-            candidate = Path(directory) / "peslite"
-            result = subprocess.run(
-                [*command, *_COMPILE_FLAGS, str(source), "-o", str(candidate)],
-                capture_output=True,
-                text=True,
+    executable = root / (digest.hexdigest() + suffix)
+    with ExitStack() as lock, ExitStack() as staging:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            if not executable.is_file():
+                lock.enter_context(_build_lock(executable.with_suffix(".lock")))
+            if executable.is_file():
+                with suppress(OSError):
+                    os.utime(executable, None, follow_symlinks=os.utime not in os.supports_follow_symlinks)
+                return _CppBuild(executable, True, assignments)
+            directory = staging.enter_context(tempfile.TemporaryDirectory(dir=root))
+        except TimeoutError:
+            raise
+        except OSError:
+            executable = None
+            directory = staging.enter_context(tempfile.TemporaryDirectory())
+
+        candidate = Path(directory) / ("peslite" + suffix)
+        result = subprocess.run(
+            [*command, *flags, str(source), "-o", str(candidate)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(
+                f"C++ compilation failed with exit code {result.returncode}: {detail}"
             )
-            if result.returncode:
-                detail = result.stderr.strip() or result.stdout.strip()
-                raise RuntimeError(
-                    f"C++ compilation failed with exit code {result.returncode}: {detail}"
-                )
-            candidate.chmod(0o755)
-            os.replace(candidate, executable)
-    return _CppBuild(executable, False)
+        candidate.chmod(0o755)
+        if executable is not None and candidate.stat().st_size <= _BUILD_CACHE_BYTES:
+            try:
+                os.replace(candidate, executable)
+            except OSError:
+                pass
+            else:
+                with suppress(OSError):
+                    _trim_build_cache(executable)
+                return _CppBuild(executable, False)
+        return _CppBuild(candidate, False, _resources=staging.pop_all())
+
+
+_WASI_RUNNER = """const fs = require('node:fs');
+const { WASI } = require('node:wasi');
+const [file, out, ...args] = process.argv.slice(1);
+fs.mkdirSync(out, { recursive: true });
+const wasi = new WASI({ version: 'preview1', args: [file, '.', ...args], preopens: { '.': out } });
+const wasm = new WebAssembly.Module(fs.readFileSync(file));
+process.exitCode = wasi.start(new WebAssembly.Instance(wasm, wasi.getImportObject()));
+"""
+
+
+@_exporter("wasm")
+def _export_wasm(simulation: Any, out_dir: Path, name: str,
+                 variables: tuple[str, ...], reusable: bool) -> _CppExport:
+    sdk = os.environ.get("WASI_SDK_PATH")
+    target = "wasm32-wasip1"
+    driver = f"{target}-clang++"
+    compiler = str(Path(sdk) / "bin" / "clang++") if sdk else shutil.which(driver)
+    if not compiler:
+        raise FileNotFoundError("WebAssembly export requires the WASI SDK. Set WASI_SDK_PATH "
+                                f"or put {driver} on PATH.")
+    project = _export_cpp(simulation, out_dir, name, variables, reusable)
+    # A standalone module must retain its own defaults even without the PESLite runner.
+    build = compile_source(project.files[0], compiler=[compiler], suffix=".wasm", extra_flags=(
+        f"--target={target}", "-fno-exceptions", "-Wl,--threads=1,--strip-all,-z,stack-size=8388608",
+    ))
+    module = out_dir / "peslite.wasm"
+    with build._resources:
+        shutil.copyfile(build.executable, module)
+    compiled = _CppBuild(module, build.cache_hit, runner=("node", "--no-warnings", "-e", _WASI_RUNNER))
+    return replace(project, format="wasm", files=(*project.files, module), compiled=compiled)

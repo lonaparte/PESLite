@@ -2,11 +2,13 @@
 
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
 import tomllib
 import yaml
+from packages import distributions
 from packages.distributions import selections
 
 pytestmark = pytest.mark.static
@@ -89,6 +91,29 @@ def test_code_distributions_own_disjoint_source_files():
     assert Path("src/peslite/gui/ui/package-lock.json") in owned["peslite-gui"]
     assert Path("src/peslite/gui/vscode/src/extension.ts") in owned["peslite-gui"]
     assert Path("src/peslite/gui/vscode/package-lock.json") in owned["peslite-gui"]
+
+
+def test_staged_files_leave_installed_npm_packages_to_the_staged_build(tmp_path, monkeypatch):
+    (tmp_path / "ui/node_modules/react").mkdir(parents=True)
+    (tmp_path / "ui/node_modules/react/index.js").write_text("", encoding="utf-8")
+    (tmp_path / "ui/main.ts").write_text("", encoding="utf-8")
+    monkeypatch.setattr(distributions, "ROOT", tmp_path)
+    assert distributions._matching_files("ui/**/*") == {Path("ui/main.ts")}
+
+
+def test_one_builder_makes_every_distribution_or_the_wheels_of_those_named(tmp_path, monkeypatch):
+    commands = []
+    monkeypatch.setattr(distributions.subprocess, "run",
+                        lambda command, **_options: commands.append(command))
+    distributions.build(tmp_path / "wheels", names=["peslite-core", "peslite"], sdist=False)
+    assert [command[:-1] for command in commands] == [
+        [sys.executable, "-m", "build", "--outdir", str(tmp_path / "wheels" / name), "--wheel"]
+        for name in ("peslite-core", "peslite")]
+    commands.clear()
+    distributions.build(tmp_path / "all")
+    builds = [command for command in commands if command[0] == sys.executable]
+    assert [Path(command[4]).name for command in builds] == list(PROJECTS)
+    assert not any("--wheel" in command for command in builds)
 
 
 def test_gui_preview_uses_the_declarative_distribution_build():

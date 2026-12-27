@@ -71,45 +71,7 @@ jobs:
 
 
   reference-test:
-    name: Compare with external simulators
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Install reference dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes ngspice
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[test]"
-          python -m pip install "motulator==0.21.0"
-
-      - name: Checkout pinned OpenPELS sources
-        uses: actions/checkout@v6
-        with:
-          repository: IEEE-PELS/OpenPELS
-          ref: afc618f1d803c57baf1b9f75876a5267743692ab
-          path: external/OpenPELS
-          persist-credentials: false
-
-      - name: Run reference comparisons
-        run: >-
-          python -m pytest -x --run-long
-          tests/reference/test_motulator.py
-          tests/reference/test_motulator_dead_time.py
-          tests/reference/test_openpels.py
-        env:
-          OPENPELS_ROOT: ${{ github.workspace }}/external/OpenPELS
-
+    uses: ./.github/workflows/verification.yml
 
   onnx-test:
     name: Test ONNX black-box models
@@ -275,20 +237,6 @@ jobs:
           print("ONNX Runtime:", onnxruntime.__version__)
           PY
 
-      - name: Verify packaged example configuration
-        run: |
-          python - <<'PY'
-          from peslite.solver.simulation import _config_path
-
-          path = _config_path("gfl-example")
-          print("gfl-example.pes:", path)
-
-          if not path.is_file():
-              raise SystemExit("gfl-example.pes is missing from the installed wheel")
-
-          print("Packaged config OK")
-          PY
-
       - name: Test installed CLI
         run: |
           peslite --help
@@ -397,13 +345,13 @@ jobs:
           import peslite
           import onnx
           import onnxruntime
-          from peslite.addons.components.cable import CableModel
+          from peslite.components.cable import CableModel
           import peslite.gui
 
           print("Installed from:", peslite.__file__)
           print("Version:", peslite.__version__)
           print("Simulation:", peslite.Simulation)
-          print("Built-in addon:", CableModel)
+          print("Cable model:", CableModel)
           print("ONNX:", onnx.__version__)
           print("ONNX Runtime:", onnxruntime.__version__)
           assert find_spec("peslite.gui") is not None

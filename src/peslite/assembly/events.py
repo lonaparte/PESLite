@@ -12,6 +12,7 @@ from bisect import bisect_right
 from dataclasses import field
 from typing import Any, Callable, ClassVar, Iterable, Mapping, Optional
 
+from ..components.source import PhaseLaw
 from ..solver.model import _parameter_type
 
 __all__ = [
@@ -175,36 +176,22 @@ class SourceScenario:
     """A source's magnitude, frequency and angle between successive parameter changes."""
 
     def __init__(self, cfg: Any, f0: float, steps: Iterable[tuple[float, Any]] = ()) -> None:
-        self.f0 = f0
-        frequency = lambda value: value.f if value.f is not None else f0  # noqa: E731
-        self._v_from, self._v = [-math.inf], [cfg.v]
-        changes = [(-math.inf, frequency(cfg), cfg.angle)]
-        for event_t, value in sorted(steps, key=lambda step: step[0]):
-            # A currently redundant assignment can become meaningful after an initial override.
-            self._v_from.append(event_t)
-            self._v.append(value.v)
-            changes.append((event_t, frequency(value), value.angle))
-
-        self._angle_from: list[float] = []
-        self._angle: list[tuple[float, float, float]] = []
+        changes = [(-math.inf, cfg), *sorted(steps, key=lambda step: step[0])]
+        self.starts = [start for start, _ in changes]
+        self.pieces = []
         phase = 0.0
-        for index, (event_t, freq, angle) in enumerate(changes):
-            if index:
-                previous = changes[index - 1]
-                phase += 2.0 * math.pi * (previous[1] - f0) * (event_t - max(previous[0], 0.0))
-            self._angle_from.append(event_t)
-            self._angle.append((freq, angle, phase))
+        for start, value in changes:
+            if self.pieces:
+                previous = self.pieces[-1][1]
+                phase += previous.slope * (start - previous.start)
+            frequency = f0 if value.f is None else value.f
+            law = PhaseLaw(phase, 2.0 * math.pi * (frequency - f0), max(start, 0.0), value.angle)
+            self.pieces.append((value.v, law))
 
-    def law(self, t: float) -> tuple[float, Optional[Callable[[float], float]]]:
-        """Return the magnitude and relative-angle law in force at ``t``."""
-        voltage = self._v[bisect_right(self._v_from, t) - 1]
-        index = bisect_right(self._angle_from, t) - 1
-        frequency, angle, phase = self._angle[index]
-        slope = 2.0 * math.pi * (frequency - self.f0)
-        start = max(self._angle_from[index], 0.0)
-        if slope == 0.0:
-            return voltage, None if phase + angle == 0.0 else (lambda _t: phase + angle)
-        return voltage, lambda at: phase + slope * (at - start) + angle
+    def law(self, t: float) -> tuple[float, Optional[PhaseLaw]]:
+        """Return the magnitude and relative-angle law in force at t."""
+        voltage, law = self.pieces[bisect_right(self.starts, t) - 1]
+        return voltage, None if law.slope == 0.0 and law.phase + law.angle == 0.0 else law
 
     def magnitude(self, t: float) -> float:
         """Return the magnitude in force at ``t`` for the current source component."""

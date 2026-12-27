@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent, type WheelEvent } from 'react';
+import { onThemeChange } from '../../preview/index.js';
 import type { CsvResponse } from './transport';
 
-const COLORS = ['#125e94', '#b15c29', '#1b8272', '#8b57ad', '#a65b73', '#687b27'];
 const numeric = (value: number | string | null): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
 
@@ -55,7 +55,10 @@ export function Waveform({ data, comparison }: {
       const ctx = element.getContext('2d');
       if (!ctx) return;
       ctx.scale(ratio, ratio);
-      ctx.fillStyle = '#fff';
+      // The palette's properties for the theme in use (see preview/palette.ts).
+      const style = getComputedStyle(element);
+      const color = (name: string) => style.getPropertyValue(`--pes-${name}`).trim();
+      ctx.fillStyle = color('surface-content');
       ctx.fillRect(0, 0, width, height);
       const box = { left: 62, top: 14, right: width - 16, bottom: height - 34 };
       let lower = Infinity;
@@ -73,8 +76,8 @@ export function Waveform({ data, comparison }: {
         (xRange[1] - xRange[0] || 1) * (box.right - box.left);
       const ty = (y: number) => box.bottom - (y - minY) /
         (maxY - minY) * (box.bottom - box.top);
-      ctx.fillStyle = '#698093';
-      ctx.strokeStyle = '#e3ebf2';
+      ctx.fillStyle = color('text-secondary');
+      ctx.strokeStyle = color('border');
       ctx.font = '11px system-ui';
       ctx.textAlign = 'right';
       for (let i = 0; i <= 4; i++) {
@@ -87,8 +90,10 @@ export function Waveform({ data, comparison }: {
         const x = box.left + i * (box.right - box.left) / 5;
         ctx.fillText((xRange[0] + i * (xRange[1] - xRange[0]) / 5).toPrecision(4), x, height - 13);
       }
-      visible.forEach((trace, color) => {
-        ctx.strokeStyle = COLORS[color % COLORS.length];
+      const colors = ['accent', 'info', 'success', 'warning', 'error', 'text-secondary'];
+      visible.forEach((trace, index) => {
+        ctx.strokeStyle = color(colors[index % colors.length]);
+        ctx.setLineDash(Math.floor(index / colors.length) % 2 ? [6, 3] : []);
         ctx.lineWidth = 1.65;
         ctx.beginPath();
         let started = false;
@@ -106,7 +111,7 @@ export function Waveform({ data, comparison }: {
         ctx.stroke();
       });
       if (cursor) {
-        ctx.strokeStyle = '#a3b7c8';
+        ctx.strokeStyle = color('text-secondary');
         ctx.setLineDash([4, 4]);
         ctx.beginPath(); ctx.moveTo(cursor.x, box.top);
         ctx.lineTo(cursor.x, box.bottom); ctx.stroke();
@@ -115,7 +120,8 @@ export function Waveform({ data, comparison }: {
     paint();
     const observer = new ResizeObserver(paint);
     observer.observe(element);
-    return () => observer.disconnect();
+    const stopWatching = onThemeChange(paint);
+    return () => { observer.disconnect(); stopWatching(); };
   }, [data, comparison, visible.map(trace => trace.id).join('|'), xRange[0], xRange[1], cursor?.x]);
 
   function onMove(event: PointerEvent<HTMLCanvasElement>) {

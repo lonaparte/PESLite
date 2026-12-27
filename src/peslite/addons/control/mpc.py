@@ -39,6 +39,14 @@ def _positive_integer(value, name):
     return int(value)
 
 
+def _horizons(prediction, control):
+    prediction = _positive_integer(prediction, "prediction_horizon")
+    control = prediction if control is None else _positive_integer(control, "control_horizon")
+    if control > prediction:
+        raise ValueError("control_horizon must not exceed prediction_horizon")
+    return prediction, control
+
+
 def _positive(value, name):
     value = float(value)
     if not np.isfinite(value) or value <= 0:
@@ -535,11 +543,7 @@ class CCSMPC:
         if not isinstance(model, LinearModel):
             raise TypeError("model must be a LinearModel")
         self.model = model
-        self.prediction_horizon = _positive_integer(prediction_horizon, "prediction_horizon")
-        self.control_horizon = (self.prediction_horizon if control_horizon is None
-                                else _positive_integer(control_horizon, "control_horizon"))
-        if self.control_horizon > self.prediction_horizon:
-            raise ValueError("control_horizon must not exceed prediction_horizon")
+        self.prediction_horizon, self.control_horizon = _horizons(prediction_horizon, control_horizon)
         self.nx, self.nu, self.ny = model.A.shape[0], model.B.shape[1], model.C.shape[0]
         self._cost = _QuadraticStageCost(
             self.ny, self.nu, tracking_weight, input_weight, rate_weight,
@@ -559,8 +563,8 @@ class CCSMPC:
 
         A model sequence supports known disturbances, time-varying coefficients
         and delay-augmented models without callbacks into the running plant.
-        ``initial_plan`` is only an initial guess, with shape ``(M, nu)``;
-        input-bound projection here does not modify the returned solution.
+        ``initial_plan`` is an initial guess with shape ``(M, nu)``. Input-bound
+        errors within tolerance are clipped before checking the predicted trajectory.
         """
         x0 = _vector(state, self.nx, "state")
         previous = np.zeros(self.nu) if previous_input is None else _vector(previous_input, self.nu, "previous_input")
@@ -640,12 +644,13 @@ class CCSMPC:
             return MPCResult(False, None, None, None, None, status,
                              result.iterations, result.evaluations, result.message)
         z = np.asarray(result.solution)
-        valid = (z.dtype.kind in "fiu" and z.shape == (size,) and np.all(np.isfinite(z)))
+        tolerance = self.feasibility_tolerance
+        valid = (z.dtype.kind in "fiu" and z.shape == (size,) and np.all(np.isfinite(z))
+                 and np.all(z >= lower_flat - tolerance) and np.all(z <= upper_flat + tolerance))
         if valid:
-            tolerance = self.feasibility_tolerance
+            z = np.clip(z, lower_flat, upper_flat)
             constraint = constraint_matrix @ z
-            valid = (np.all(z >= lower_flat - tolerance) and np.all(z <= upper_flat + tolerance)
-                     and np.all(constraint >= constraint_lower - tolerance)
+            valid = (np.all(constraint >= constraint_lower - tolerance)
                      and np.all(constraint <= constraint_upper + tolerance))
         if not valid:
             return MPCResult(False, None, None, None, None, "invalid_solution",
@@ -734,11 +739,7 @@ class FCSMPC:
         self.actions.setflags(write=False)
         action_scale = np.ptp(self.actions, axis=0)
         self._action_scale = np.where(action_scale > 0.0, action_scale, 1.0)
-        self.prediction_horizon = _positive_integer(prediction_horizon, "prediction_horizon")
-        self.control_horizon = (self.prediction_horizon if control_horizon is None
-                                else _positive_integer(control_horizon, "control_horizon"))
-        if self.control_horizon > self.prediction_horizon:
-            raise ValueError("control_horizon must not exceed prediction_horizon")
+        self.prediction_horizon, self.control_horizon = _horizons(prediction_horizon, control_horizon)
         if not callable(prediction) or not callable(objective) or (constraint is not None and not callable(constraint)):
             raise TypeError("prediction, objective and optional constraint must be callable")
         if not isinstance(vectorized, (bool, np.bool_)):
@@ -898,10 +899,10 @@ PredictiveModel<NC + NU, NU, NC> make_rl_prediction(
     for (std::size_t row = 0; row < NC; ++row) {
         double prior_state = before_decay;
         double prior_offset = -disturbance_before[row];
-        if (!previous_applied && delay > 0.0 && has_blocked_min
-                && prior_state * current[row] + prior_offset <= blocked_min[row]) {
+        if (!previous_applied && delay > 0.0 && (!has_blocked_min
+                || prior_state * current[row] + prior_offset <= blocked_min[row])) {
             prior_state = 0.0;
-            prior_offset = blocked_min[row];
+            prior_offset = has_blocked_min ? blocked_min[row] : 0.0;
         }
         model.a[row * NX + row] = after_decay * prior_state;
         model.offset[row] = after_decay * prior_offset - disturbance_after[row];
@@ -997,6 +998,7 @@ bool predictive_qp(
         identity_row[row] = 1.0;
         add_interval(identity_row.data(), lower[row], upper[row], feasibility_tolerance);
     }
+    const std::size_t first_linear = count;
     for (std::size_t row = 0; row < linear_rows; ++row) {
         double scale = 0.0;
         for (std::size_t column = 0; column < N; ++column)
@@ -1038,8 +1040,8 @@ bool predictive_qp(
         }
         if (violation_max <= 0.0) break;
     }
-    auto feasible = [&]() {
-        for (std::size_t constraint = 0; constraint < count; ++constraint) {
+    auto feasible = [&](std::size_t first) {
+        for (std::size_t constraint = first; constraint < count; ++constraint) {
             double value = -limits[constraint];
             for (std::size_t column = 0; column < N; ++column)
                 value += inequalities[constraint * N + column] * solution[column];
@@ -1047,7 +1049,7 @@ bool predictive_qp(
         }
         return true;
     };
-    if (!feasible()) return false;
+    if (!feasible(0)) return false;
     constexpr std::size_t KKT = 2 * N;
     std::array<bool, MAX_INEQUALITIES> active{};
     std::array<std::size_t, N> working{};
@@ -1092,7 +1094,15 @@ bool predictive_qp(
                     multiplier = right[N + index];
                     remove = index;
                 }
-            if (remove == working_size) return feasible();
+            if (remove == working_size) {
+                for (std::size_t column = 0; column < N; ++column) {
+                    double& value = solution[column];
+                    if (!(value >= lower[column] - feasibility_tolerance
+                          && value <= upper[column] + feasibility_tolerance)) return false;
+                    value = std::clamp(value, lower[column], upper[column]);
+                }
+                return feasible(first_linear);
+            }
             active[working[remove]] = false;
             for (std::size_t index = remove + 1; index < working_size; ++index)
                 working[index - 1] = working[index];
@@ -1236,8 +1246,7 @@ PredictiveResult<NU> solve_ccs_mpc(
     upper.fill(input_max);
     for (std::size_t move = 0; move < MOVES; ++move)
         for (std::size_t input = 0; input < NU; ++input)
-            solution[move * NU + input]
-                = std::clamp(previous[input], input_min, input_max);
+            solution[move * NU + input] = previous[input];
     std::size_t iterations = 0;
     result.success = predictive_qp<NZ, MAX_LINEAR>(
         hessian, linear, lower, upper, constraints, constraint_lower, constraint_upper,
@@ -1383,6 +1392,9 @@ class _PredictiveLoopGenerator:
 
     shared_code = _NATIVE_KERNEL
 
+    def __init__(self, prediction: Callable[..., list[str]]) -> None:
+        self._prediction = prediction
+
     def members(self, generator: Any, loop_name: str, node: Any) -> list[str]:
         lines = []
         for local, value in node.get_state().items():
@@ -1397,10 +1409,6 @@ class _PredictiveLoopGenerator:
     @staticmethod
     def reset(_generator: Any, _loop_name: str, _node: Any) -> list[str]:
         return []
-
-    def _prediction(self, generator: Any, loop_name: str, node: Any,
-                    names: Mapping[str, str]) -> list[str]:
-        raise NotImplementedError
 
     @staticmethod
     def _bound(value: Any, lower: bool) -> Any:
@@ -1442,7 +1450,8 @@ class _PredictiveLoopGenerator:
         ]
         return lines, names
 
-    def _dc_prediction(self, generator: Any, loop_name: str, node: Any,
+    @staticmethod
+    def _dc_prediction(generator: Any, loop_name: str, node: Any,
                        names: Mapping[str, str]) -> list[str]:
         current = generator.input(loop_name, "current")
         voltage = generator.input(loop_name, "voltage")
@@ -1471,7 +1480,8 @@ class _PredictiveLoopGenerator:
             )],
         ]
 
-    def _three_phase_prediction(self, generator: Any, loop_name: str, node: Any,
+    @staticmethod
+    def _three_phase_prediction(generator: Any, loop_name: str, node: Any,
                                 names: Mapping[str, str]) -> list[str]:
         prefix = names["prefix"]
         plant = node.plant
@@ -1635,24 +1645,10 @@ class _PredictiveLoopGenerator:
         return lines
 
 
-class _DCPredictiveLoopGenerator(_PredictiveLoopGenerator):
-    """Lower the scalar converter prediction owned by PredictiveCurrentControl."""
-
-    def _prediction(self, generator: Any, loop_name: str, node: Any,
-                    names: Mapping[str, str]) -> list[str]:
-        return self._dc_prediction(generator, loop_name, node, names)
-
-
-class _ThreePhasePredictiveLoopGenerator(_PredictiveLoopGenerator):
-    """Lower the vector prediction owned by ThreePhasePredictiveCurrentControl."""
-
-    def _prediction(self, generator: Any, loop_name: str, node: Any,
-                    names: Mapping[str, str]) -> list[str]:
-        return self._three_phase_prediction(generator, loop_name, node, names)
-
-
-_DC_NATIVE_GENERATOR = _DCPredictiveLoopGenerator()
-_THREE_PHASE_NATIVE_GENERATOR = _ThreePhasePredictiveLoopGenerator()
+_DC_NATIVE_GENERATOR = _PredictiveLoopGenerator(_PredictiveLoopGenerator._dc_prediction)
+_THREE_PHASE_NATIVE_GENERATOR = _PredictiveLoopGenerator(
+    _PredictiveLoopGenerator._three_phase_prediction
+)
 
 
 def _numerical_configuration(value):
@@ -1724,11 +1720,15 @@ class _RLCurrentPrediction:
         after_decay = math.exp(-self.R * after / self.L)
         prior_state = np.eye(n) * before_decay
         prior_offset = -np.asarray(disturbance_before)
-        if (not previous_applied and self.delay > 0.0
-                and self.blocked_min is not None):
-            blocked = prior_state @ current + prior_offset <= self.blocked_min
-            prior_state[blocked] = 0.0
-            prior_offset[blocked] = self.blocked_min[blocked]
+        if not previous_applied and self.delay > 0.0:
+            # Without a freewheeling path the filter is open until actuation.
+            if self.blocked_min is None:
+                prior_state.fill(0.0)
+                prior_offset.fill(0.0)
+            else:
+                blocked = prior_state @ current + prior_offset <= self.blocked_min
+                prior_state[blocked] = 0.0
+                prior_offset[blocked] = self.blocked_min[blocked]
         A[:n, :n] = after_decay * prior_state
         if previous_applied:
             A[:n, n:] = after_decay * self.integral(self.delay) * vdc * self.voltage_map
@@ -1919,6 +1919,7 @@ _PREDICTIVE_STRATEGIES = {
 class _PredictiveCurrentControl(Loop):
     """Shared prediction, optimization, fallback and named-state implementation."""
 
+    Params = _PredictiveCurrentParams
     n_current: ClassVar[int]
     n_input: ClassVar[int]
     outputs_from_state = True
@@ -2172,9 +2173,6 @@ class _PredictiveCurrentControl(Loop):
 class PredictiveCurrentControl(_PredictiveCurrentControl):
     """Scalar inductor-current MPC which directly supplies a converter duty ratio."""
 
-    class Params(_PredictiveCurrentParams):
-        pass
-
     type = "predictive_current_control"
     role = "current"
     native_generator = _DC_NATIVE_GENERATOR
@@ -2226,9 +2224,6 @@ class PredictiveCurrentControl(_PredictiveCurrentControl):
 @register_loop_type
 class ThreePhasePredictiveCurrentControl(_PredictiveCurrentControl):
     """Three-phase current MPC which directly supplies all bridge duty ratios."""
-
-    class Params(_PredictiveCurrentParams):
-        pass
 
     type = "three_phase_predictive_current_control"
     role = "modulation"

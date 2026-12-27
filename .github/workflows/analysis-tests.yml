@@ -7,11 +7,9 @@ on:
   pull_request:
     paths:
       - "src/peslite/addons/components/injection.py"
-      - "src/peslite/addons/control/virtual_injection.py"
       - "src/peslite/addons/functions/**"
       - "tests/test_port_injection.py"
       - "tests/test_port_measurement.py"
-      - "tests/test_virtual_injection.py"
       - "tests/test_identification.py"
       - "tests/test_dynamic_metrics.py"
       - "tests/test_operating_point.py"

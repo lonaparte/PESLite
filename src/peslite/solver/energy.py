@@ -197,17 +197,8 @@ class EnergySpec:
     has_source: bool = False
 
 
-def _power_law(sub: Any, name: str):
-    """Read the configured method, including equations bound to an individual component."""
-    method = getattr(sub, name)
-    implementation = getattr(method, "__func__", None)
-    if implementation is not None:
-        return implementation
-    return lambda owner: getattr(owner, name)()
-
-
-def _state_energy_law(sub: Any, name: str):
-    """Read a stored-energy method whose arguments follow the owning subsystem."""
+def _energy_law(sub: Any, name: str):
+    """Read an energy method, including equations bound to an individual component."""
     method = getattr(sub, name)
     implementation = getattr(method, "__func__", None)
     if implementation is not None:
@@ -239,12 +230,12 @@ def spec_of(sub: Any) -> EnergySpec:
             kind="declared",
             storage=tuple(getattr(sub, "storage", ())),
             ports=tuple(getattr(sub, "ports", ())),
-            dissipated=_power_law(sub, "dissipated_power"),
-            supplied=_power_law(sub, "supplied_power"),
+            dissipated=_energy_law(sub, "dissipated_power"),
+            supplied=_energy_law(sub, "supplied_power"),
             energy_states=energy_states,
-            stored_energy=(_state_energy_law(sub, "stored_energy")
+            stored_energy=(_energy_law(sub, "stored_energy")
                            if callable(stored) else None),
-            stored_energy_rate=(_state_energy_law(sub, "stored_energy_rate")
+            stored_energy_rate=(_energy_law(sub, "stored_energy_rate")
                                 if callable(rate) else None),
             has_source=bool(getattr(sub, "has_source", False)),
         )
@@ -382,11 +373,11 @@ class _BalancePlan:
     power_snapshots: tuple[Any, ...]
     n_defaults: int
 
-    def _into_default(self) -> list[float]:
+    def _into_default(self, t: float) -> list[float]:
         """Prepare each shared physical power evaluation once for this snapshot, then return the
         power transferred into each default-declared subsystem."""
         for prepare in self.power_snapshots:
-            prepare()
+            prepare(t)
         into_default = [0.0] * self.n_defaults
         for term in self.transfers:
             other = getattr(term.other_record, term.other_field)
@@ -397,7 +388,7 @@ class _BalancePlan:
     def powers(self, t: float, y: np.ndarray) -> tuple[float, float]:
         """Return total continuous supplied and dissipated power without evaluating derivatives."""
         self.model.sync(t, y)
-        into_default = self._into_default()
+        into_default = self._into_default(t)
         supplied = dissipated = 0.0
         for check in self.subsystems:
             spec = check.spec
@@ -414,7 +405,7 @@ class _BalancePlan:
         # supplied/dissipated-power methods may still read those outputs, so complete the
         # public-output synchronization promised by balance() before evaluating power.
         self.model.evaluate_outputs(t)
-        into_default = self._into_default()
+        into_default = self._into_default(t)
 
         report = EnergyReport(t)
         for check in self.subsystems:
@@ -773,6 +764,7 @@ def ph_report(model: Any, zoh: Optional[dict[str, Any]] = None,
         name for name, sub in zip(model.names, model.subsystems)
         if getattr(sub, "energy_audit_note", None)
     }
+    held = {label: getattr(*model._zoh_targets[label][0]) for label in zoh or ()}
     try:
         for label, value in (zoh or {}).items():
             model.set_zoh_input(label, value)
@@ -806,6 +798,8 @@ def ph_report(model: Any, zoh: Optional[dict[str, Any]] = None,
             if t_rel > rtol:
                 problems.append(f"Tellegen: connection-port powers sum to {rep.tellegen:.3e} W")
     finally:
+        for label, value in held.items():
+            model.set_zoh_input(label, value)
         model.set_states(saved)
     for st in statuses.values():
         if st.kind == "default":

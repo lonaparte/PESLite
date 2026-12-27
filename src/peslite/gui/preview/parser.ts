@@ -51,74 +51,42 @@ function startsParameters(text: string): boolean {
   return PARAMETER_DOMAINS.has(matched[1]) || (!!matched[2].trim() && !DEFINITION.test(content));
 }
 
-/** Strip only comments outside quotes and YAML flow collections. */
-function stripComment(input: string): string {
-  let quote = '', escaped = false;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-    if (quote) {
-      if (quote === '"' && ch === '\\' && !escaped) { escaped = true; continue; }
-      if (ch === quote && !escaped) {
-        if (quote === "'" && input[i + 1] === "'") { i++; continue; }
-        quote = '';
-      }
-      escaped = false;
-    } else if (ch === "'" || ch === '"') quote = ch;
-    else if (ch === '#' && (i === 0 || /\s/.test(input[i - 1]))) return input.slice(0, i);
-  }
-  return input;
-}
-
-/** Split a flow collection on commas not inside quotes or nested brackets. */
-function splitTopLevel(text: string, separator = ','): string[] {
-  const results: string[] = [];
-  let depth = 0, quote = '', escaped = false, start = 0;
-  for (let index = 0; index < text.length; index++) {
-    const ch = text[index];
-    if (quote) {
-      if (quote === '"' && ch === '\\' && !escaped) { escaped = true; continue; }
-      if (ch === quote && !escaped) {
-        if (quote === "'" && text[index + 1] === "'") { index++; continue; }
-        quote = '';
-      }
-      escaped = false;
-    } else if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '[' || ch === '{') depth++;
-    else if (ch === ']' || ch === '}') depth--;
-    else if (ch === separator && depth === 0) {
-      results.push(text.slice(start, index).trim()); start = index + 1;
-    }
-  }
-  if (quote || depth !== 0) throw new Error('unclosed quote or flow collection');
-  results.push(text.slice(start).trim());
-  return results;
-}
-
-function flowComplete(text: string): boolean {
-  try { splitTopLevel(text); return true; }
-  catch (error) {
-    if (String(error).includes('unclosed quote or flow collection')) return false;
-    throw error;
-  }
-}
-
-function colonOutsideFlow(text: string): number {
-  let quote = '', escaped = false, depth = 0;
-  for (let i = 0; i < text.length; i++) {
+/** Find a separator outside quotes. Commas and colons also respect nested collections. */
+function scan(text: string, separator?: ',' | ':' | '#', start = 0) {
+  let quote = '', depth = 0;
+  for (let i = start; i < text.length; i++) {
     const ch = text[i];
     if (quote) {
-      if (quote === '"' && ch === '\\' && !escaped) { escaped = true; continue; }
-      if (ch === quote && !escaped) {
-        if (quote === "'" && text[i + 1] === "'") { i++; continue; }
-        quote = '';
+      if (quote === '"' && ch === '\\') i++;
+      else if (ch === quote) {
+        if (quote === "'" && text[i + 1] === "'") i++;
+        else quote = '';
       }
-      escaped = false;
     } else if (ch === '"' || ch === "'") quote = ch;
     else if (ch === '[' || ch === '{') depth++;
     else if (ch === ']' || ch === '}') depth--;
-    else if (ch === ':' && depth === 0) return i;
+    else if (ch === separator && (ch === '#' ? i === 0 || /\s/.test(text[i - 1]) : depth === 0)) {
+      return { index: i, complete: depth === 0 };
+    }
   }
-  return -1;
+  return { index: -1, complete: !quote && depth === 0 };
+}
+
+function stripComment(text: string): string {
+  const index = text.includes('#') ? scan(text, '#').index : -1;
+  return index < 0 ? text : text.slice(0, index);
+}
+
+function splitTopLevel(text: string): string[] {
+  const results: string[] = [];
+  let start = 0;
+  while (true) {
+    const { index, complete } = scan(text, ',', start);
+    if (!complete) throw new Error('unclosed quote or flow collection');
+    results.push(text.slice(start, index < 0 ? undefined : index).trim());
+    if (index < 0) return results;
+    start = index + 1;
+  }
 }
 
 function yamlValue(raw: string): Value {
@@ -141,7 +109,7 @@ function yamlValue(raw: string): Value {
     const map: Mapping = {};
     if (text.slice(1, -1).trim()) {
       for (const pair of splitTopLevel(text.slice(1, -1))) {
-        const at = colonOutsideFlow(pair);
+        const at = scan(pair, ':').index;
         if (at < 1) throw new Error(`invalid inline mapping entry: ${pair}`);
         const key = String(yamlValue(pair.slice(0, at)));
         if (Object.prototype.hasOwnProperty.call(map, key)) throw new Error(`duplicate YAML key: ${key}`);
@@ -179,7 +147,7 @@ function parseYamlMapping(lines: SourceLine[], diagnostics: Diagnostic[]): Parse
 
   function consumeFlow(value: string): string {
     if (value.startsWith('{') || value.startsWith('[')) {
-      while (!flowComplete(value) && index < relevant.length) {
+      while (!scan(value).complete && index < relevant.length) {
         value += ` ${stripComment(relevant[index].text).trim()}`;
         index++;
       }
@@ -227,7 +195,7 @@ function parseYamlMapping(lines: SourceLine[], diagnostics: Diagnostic[]): Parse
         index++; continue;
       }
       const expression = stripComment(row.text.trimEnd()).trim();
-      const at = colonOutsideFlow(expression);
+      const at = scan(expression, ':').index;
       if (at < 1) {
         diagnostic(diagnostics, row.line, column + 1, 'expected a YAML key: value mapping');
         index++; continue;
@@ -264,7 +232,7 @@ function displayLines(source: string, inline = false): string[] {
   const rows = source.split(/\r\n|\n|\r/);
   if (inline && rows.length === 1) {
     const text = stripComment(rows[0]);
-    const at = colonOutsideFlow(text);
+    const at = scan(text, ':').index;
     const value = at < 0 ? '' : text.slice(at + 1).trim();
     return value && value !== '{}' ? [value] : [];
   }

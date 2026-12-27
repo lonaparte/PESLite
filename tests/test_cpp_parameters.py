@@ -48,6 +48,18 @@ def _compile(p, directory, variables=("all",)):
     return binary
 
 
+def test_native_config_replays_resolved_parameters(tmp_path):
+    params = peslite.load(EXAMPLES / "gfl-example.pes", **{"simulation.t_end": 2e-3})
+    binary = _compile(params, tmp_path / "model")
+    first, replay = tmp_path / "first", tmp_path / "replay"
+    subprocess.run([binary, "--out", first], check=True)
+    resolved = first / "simulation.pes"
+    assert ": null" in resolved.read_text(encoding="utf-8")
+    subprocess.run([binary, "--config", resolved, "--out", replay], check=True)
+    for name in ("simulation.pes", "states.csv"):
+        assert (first / name).read_bytes() == (replay / name).read_bytes()
+
+
 def _table(path):
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream)
@@ -88,6 +100,31 @@ def _compare_run(p, binary, changes, directory, *, rtol=3e-6, atol=3e-5, parts=N
             compared = [i for i in compared if i not in residuals]
         np.testing.assert_allclose(actual[:, compared], reference[:, compared], rtol=rtol, atol=atol)
     assert _written_out(peslite.load(native / "simulation.pes")) == _written_out(expected)
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("expanded", [True, False])
+def test_changed_network_coefficient_rechecks_explicit_step(scheduled, expanded, tmp_path, monkeypatch):
+    from peslite.assembly import cpp
+
+    if not expanded:
+        monkeypatch.setattr(cpp, "_NETWORK_INLINE_BUDGET", 0)
+    p = peslite.load(EXAMPLES / "gfl-example.pes", **{
+        "units.vsc.bridge.model": "switching",
+        "simulation.t_end": 2e-4,
+        "simulation.energy_check": "off",
+        "simulation.output.states": True,
+        "simulation.output.precision": 17,
+    })
+    # The original LC frequency is within the RK4 bound. The new one requires fallback.
+    changes = {"buses.pcc.c": p.buses["pcc"].c / 10000}
+    if scheduled:
+        p = p.replace(**{"events.retune": {"type": "set", "t": 1e-4, "set": changes}})
+        changes = {}
+    binary = _compile(p, tmp_path / "model", ("common",))
+    source = (binary.parent / "peslite.cpp").read_text(encoding="utf-8")
+    assert ("program_offsets" in source) == (not expanded)
+    _compare_run(p, binary, changes, tmp_path / "run", rtol=1e-8, atol=1e-9)
 
 
 def test_native_export_releases_its_compiler_graph(monkeypatch, tmp_path):
