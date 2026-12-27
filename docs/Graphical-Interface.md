@@ -32,6 +32,24 @@ through `peslite.pythonPath`, then use **PESLite: Preview File** from the Explor
 uses VS Code's text editor and keeps unsaved changes, undo and redo under VS Code's control; it
 does not contain Python or a numerical runtime.
 
+## Web edition
+
+The static site runs the bundled examples in your browser. Select a file and press **Run**.
+**Auto** tries to compile the exported C++ to WebAssembly and falls back to Python if export or
+compilation fails. Select **Python** to run directly in Pyodide or **C++ → WebAssembly** to
+require compilation for eligible simulations. Debug plans and projects with local addons use Python.
+
+The first run downloads the required tools. The browser stores results and compiled programs
+locally. Download results before clearing site data.
+
+To build the site from a checkout, install Node.js and the Python `build` package, then run
+
+```bash
+python packages/web_site.py site
+```
+
+Serve the resulting directory over HTTPS or on localhost.
+
 ## Workbench
 
 The workbench combines a workspace explorer, graphical preview, simulation controls and result

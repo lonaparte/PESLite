@@ -10,6 +10,7 @@ on:
       - "packages/distributions.json"
       - "packages/gui/**"
       - "packages/distributions.py"
+      - "packages/web_site.*"
       - "tests/test_gui_*.py"
       - ".github/workflows/gui.yml"
   push:
@@ -22,6 +23,7 @@ on:
       - "packages/distributions.json"
       - "packages/gui/**"
       - "packages/distributions.py"
+      - "packages/web_site.*"
       - "tests/test_gui_*.py"
       - ".github/workflows/gui.yml"
   workflow_dispatch:

@@ -926,8 +926,6 @@ class SolverParams:
         default="fixed", metadata={"choices": ("fixed", "adaptive"), "normalize": str.casefold},
     )
     method: str = field(default="RK4", metadata={"normalize": canonical_method})
-    # fixed: euler|heun|RK4|trapezoidal|radau
-    #                      adaptive: RK23|RK45|DOP853|radau|BDF|LSODA|DP45|auto
     dt: float = 1e-6  # s; fixed: maximum system step
     rtol: float = DEFAULT_SOLVER_RTOL  # adaptive error; fixed implicit Newton convergence
     atol: float = DEFAULT_SOLVER_ATOL  # adaptive error; fixed implicit Newton convergence

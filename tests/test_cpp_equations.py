@@ -48,8 +48,9 @@ def _run_model(model, readings, tmp_path, *, times=(0.0,), initial_state=None,
         '#include <algorithm>\n#include <array>\n#include <cmath>\n#include <complex>\n#include <cfenv>\n#include <cstdlib>\n'
         '#include <iomanip>\n#include <iostream>\n#include <limits>\n#include <stdexcept>\n'
         '#include <string_view>\n'
-        'using Complex = std::complex<double>;\n' + cpp._RUNTIME_SUPPORT + _ALGEBRAIC_SOLVER
-        + '\nstruct Probe {\n' + '\n'.join(generator.members())
+        'using Complex = std::complex<double>;\n' + cpp._RUNTIME_SUPPORT + cpp._LAST_VALUE
+        + _ALGEBRAIC_SOLVER
+        + '\nstruct Probe {\n' + '\n'.join(generator.members() + generator.waveform_members())
         + f'\nstd::array<double, {model.n_states}> y{{{{{initial}}}}};\n'
         + 'void run(double t) {\n' + '\n'.join(body)
         + '\nstd::cout << std::setprecision(17)'
@@ -307,7 +308,8 @@ def test_native_inherited_source_keeps_the_existing_adapter():
 
     source = AnnotatedSource(314.0, 325.0)
     generator = _generator(Model({'source': source}, {}))
-    assert any('std::cos' in line for line in generator._output(source.set_outputs))
+    assert any('waveform_0.evaluate(' in line
+               for line in generator._output(source.set_outputs))
 
 
 @pytest.mark.parametrize("phases", [1, 3])

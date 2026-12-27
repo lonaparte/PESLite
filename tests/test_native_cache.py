@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -79,6 +80,15 @@ def test_export_run_replays_adjustable_defaults(case, monkeypatch):
     fresh = _export_main(tuned)
     assert not fresh.payload["export"]["run"]["build_cache_hit"]
     assert [file.read_bytes() for file in files] == replayed
+
+
+def test_export_run_reports_the_run_as_the_run_command_does(case, capsys):
+    for build in ("compiled", "cached"):
+        assert _export_main([str(case), "simulation.t_end", "--run"]) == 0
+        wrote, completed = capsys.readouterr().out.splitlines()
+        assert wrote == f"wrote {Path('export/case/peslite.cpp')}"
+        assert completed.startswith("Completed: t = 0.0001 s, wall = ")
+        assert completed.endswith(f" s, {build} simulator, output = {cli._RESULTS / 'case'}")
 
 
 def require_wasm():

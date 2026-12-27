@@ -1,15 +1,24 @@
-/** The shared frontend knows about messages, never HTTP or VS Code file APIs. */
+/**
+ * The shared frontend knows about messages, never HTTP or VS Code file APIs. This module is the
+ * one place that knows which host serves the page; the frontend follows `features`, what the
+ * host offers, and never asks which host it is.
+ */
+import { browserRuntime, ENGINE_HINT, ENGINES } from './browser';
+import { channel, HostError } from './channel';
+import type { Engine, Progress } from './browser';
+export type { Engine, Progress } from './browser';
 export type Operation =
   | 'tree' | 'file.read' | 'preview' | 'csv.read' | 'summary.read' | 'json.read'
   | 'debug.inspect'
   | 'preview.layout.load' | 'preview.layout.save' | 'preview.layout.clear'
   | 'run.command' | 'run.start' | 'run.stop' | 'run.status'
-  | 'workspace.active' | 'editor.reveal';
+  | 'file.bytes' | 'file.zip'
+  | 'workspace.active' | 'workspace.remember' | 'editor.reveal';
 
 export type JsonObject = Record<string, unknown>;
 export type ChangeEvent = { type: 'file.changed'; path: string; text: string };
 export type TreeEntry = { path: string; name: string; directory: boolean };
-export type TextFile = { path: string; text: string };
+export type TextFile = { path: string; text: string; version?: string };
 export type PreviewResponse = {
   format: 'native' | 'legacy';
   model: import('../../preview/types.js').PESModel | null;
@@ -19,8 +28,14 @@ export type PreviewResponse = {
 export type CsvResponse = {
   columns: string[]; rows: (number | string | null)[][];
   nextOffset: number; nextByteOffset: number; eof: boolean;
+  /** Tells a later read from nextByteOffset whether the file is still the one read here. */
+  mark?: string;
 };
-export type RunStatus = { running: boolean; exitCode: number | null; path: string; log: string };
+export type RunStatus = {
+  running: boolean; exitCode: number | null; path: string; log: string;
+  /** The directory of a simulation file's results, for a run of one. */
+  results?: string | null;
+};
 export type DebugOperation = {
   kind: 'connect' | 'disconnect' | 'set'; source: string; target: string;
   path: string; value: unknown; scope?: string;
@@ -44,25 +59,39 @@ export type DebugReport = {
 interface VSCodeAPI { postMessage(message: unknown): void }
 declare const acquireVsCodeApi: undefined | (() => VSCodeAPI);
 const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
-export const inVSCode = vscode !== null;
-let nextId = 0;
-const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
+const extension = channel(message => vscode?.postMessage(message));
 const listeners = new Set<(event: ChangeEvent) => void>();
 const token = document.querySelector<HTMLMetaElement>('meta[name="peslite-token"]')?.content ?? '';
+// The static web edition runs PESLite in this page's workers.
+const runtime = !vscode &&
+  document.querySelector<HTMLMetaElement>('meta[name="peslite-host"]')?.content === 'browser'
+  ? browserRuntime() : null;
+
+/** What the host serving this page offers. */
+export const features: {
+  files: 'page' | 'host';
+  pageWorkspace: boolean;
+  /** Ways a run may go, passed to run.start as `engine`; none where a run has one way. */
+  engines: { id: Engine; label: string }[];
+  engineHint: string;
+  /** Downloads and compiles in progress; the listener gets null when there are none. */
+  onProgress(listener: (progress: Progress | null) => void): () => void;
+} = {
+  files: vscode ? 'host' : 'page',
+  pageWorkspace: !!runtime,
+  engines: runtime ? ENGINES : [],
+  engineHint: runtime ? ENGINE_HINT : '',
+  onProgress: listener => runtime ? runtime.onProgress(listener) : () => {},
+};
 
 window.addEventListener('message', (event: MessageEvent) => {
   if (!vscode || typeof event.data !== 'object' || event.data === null) return;
   const message = event.data;
   if (message.type === 'file.changed' && typeof message.path === 'string') {
     listeners.forEach(listener => listener(message as ChangeEvent));
-    return;
+  } else if (typeof message.id === 'number') {
+    extension.receive(message);
   }
-  if (typeof message.id !== 'number') return;
-  const item = pending.get(message.id);
-  if (!item) return;
-  pending.delete(message.id);
-  if (message.ok) item.resolve(message.result);
-  else item.reject(new Error(String(message.error ?? 'The host rejected the request')));
 });
 
 export function subscribe(listener: (event: ChangeEvent) => void): () => void {
@@ -71,13 +100,8 @@ export function subscribe(listener: (event: ChangeEvent) => void): () => void {
 }
 
 export function request<T>(method: Operation, params: JsonObject = {}): Promise<T> {
-  if (vscode) {
-    return new Promise<T>((resolve, reject) => {
-      const id = ++nextId;
-      pending.set(id, { resolve, reject });
-      vscode.postMessage({ id, method, params });
-    });
-  }
+  if (runtime) return runtime.request(method, params) as Promise<T>;
+  if (vscode) return extension.send<T>(method, params);
   return fetch('/api', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-PESLite-Token': token },
@@ -85,13 +109,13 @@ export function request<T>(method: Operation, params: JsonObject = {}): Promise<
     cache: 'no-store',
   }).then(async response => {
     const data: { ok: boolean; result?: T; error?: string } = await response.json();
-    if (!response.ok || !data.ok) throw new Error(data.error || 'Request failed');
+    if (!data.ok) throw new HostError(data.error || 'Request failed', response.status);
     return data.result as T;
   });
 }
 
 export function closePreviewSession(): void {
-  if (vscode) return;
+  if (vscode || runtime) return;
   void fetch('/api', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-PESLite-Token': token },

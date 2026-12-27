@@ -37,7 +37,7 @@ from peslite.defaults import (
     DEFAULT_STABILITY_PERIODIC_TOLERANCE,
 )
 from peslite.solver.energy import ph_report
-from peslite.solver.integrators import (AdaptiveSolver, AutoSolver, DormandPrince45,
+from peslite.solver.integrators import (AdaptiveSolver, AutoSolver, DormandPrince45, ExponentialSolver,
                                         FixedStepSolver, ImplicitSolver, integrator)
 from peslite.solver.linearization import linearize_loop, split_error_bound
 from peslite.solver.model import Model, _AlgebraicLoop
@@ -63,13 +63,13 @@ def test_shared_solver_defaults_are_selected_by_each_parameter_interface():
     assert configured["linearisations"] == DEFAULT_SPLIT_LINEARIZATION_ROWS
     assert configured["write_length"] == DEFAULT_OUTPUT_WRITE_LENGTH
     for interface in (integrator, FixedStepSolver, AdaptiveSolver, DormandPrince45,
-                      AutoSolver, ImplicitSolver, MultirateSolver):
+                      ExponentialSolver, AutoSolver, ImplicitSolver, MultirateSolver):
         defaults = _defaults(interface)
         assert defaults["rtol"] == DEFAULT_SOLVER_RTOL
         assert defaults["atol"] == DEFAULT_SOLVER_ATOL
-    for interface in (integrator, AdaptiveSolver, DormandPrince45, AutoSolver):
+    for interface in (integrator, AdaptiveSolver, DormandPrince45, ExponentialSolver, AutoSolver):
         assert _defaults(interface)["max_step"] == DEFAULT_SOLVER_MAX_STEP
-    for interface in (integrator, AdaptiveSolver, AutoSolver):
+    for interface in (integrator, AdaptiveSolver):
         assert _defaults(interface)["warm_start"] == DEFAULT_SOLVER_WARM_START
     assert _defaults(MultirateSolver)["sweeps"] == DEFAULT_MULTIRATE_SWEEPS
 
@@ -80,6 +80,8 @@ def test_shared_solver_defaults_are_selected_by_each_parameter_interface():
         FixedStepSolver(1.0),
         adaptive,
         dormand_prince,
+        ExponentialSolver(),
+        AutoSolver(),
         ImplicitSolver(1.0),
     )
     for solver in runtime:
@@ -87,12 +89,8 @@ def test_shared_solver_defaults_are_selected_by_each_parameter_interface():
         assert solver.atol == DEFAULT_SOLVER_ATOL
     assert adaptive.max_step == DEFAULT_SOLVER_MAX_STEP
     assert adaptive.warm_start == DEFAULT_SOLVER_WARM_START
-    assert dormand_prince.max_step == DEFAULT_SOLVER_MAX_STEP
-    automatic = AutoSolver()
-    assert automatic._dp.rtol == DEFAULT_SOLVER_RTOL
-    assert automatic._dp.atol == DEFAULT_SOLVER_ATOL
-    assert automatic._dp.max_step == DEFAULT_SOLVER_MAX_STEP
-    assert automatic._warm_start == DEFAULT_SOLVER_WARM_START
+    for solver in (dormand_prince, ExponentialSolver(), AutoSolver()):
+        assert solver.max_step == DEFAULT_SOLVER_MAX_STEP
 
 
 def test_shared_execution_defaults_are_selected_by_their_owners():

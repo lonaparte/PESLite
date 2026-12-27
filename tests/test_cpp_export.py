@@ -1595,3 +1595,44 @@ def test_output_stages_share_symbolic_network_elimination(monkeypatch, tmp_path)
     })
     peslite.export(params, "cpp", tmp_path)
     assert 0 < counts["factorizations"] < counts["traces"]
+
+
+def test_source_phasor_cache_returns_the_uncached_waveform(tmp_path, monkeypatch):
+    """Each AC source reuses its last exact angle; the run is bit-identical without the cache."""
+    from peslite.assembly import cpp
+
+    compiler = _compiler()
+    if compiler is None:
+        pytest.skip("a C++17 compiler is required")
+    params = peslite.load(EXAMPLES / "gfl-example.pes").replace(**{
+        "simulation.t_end": 0.004,
+        "units.vsc.bridge.model": "switching",
+        "events.connect_vsc.t": 0.0,
+        "events.connect_vsc.ramp": 0.0,
+    })
+
+    def run(name):
+        project = tmp_path / name
+        peslite.export(params, "cpp", project)
+        executable = project / "peslite"
+        subprocess.run([compiler, "-O2", "-DNDEBUG", "-std=c++17", str(project / "peslite.cpp"),
+                        "-o", str(executable)], check=True, timeout=120)
+        subprocess.run([str(executable), "--out", str(tmp_path / f"{name}-output")],
+                       check=True, timeout=60)
+        return (project / "peslite.cpp").read_text(encoding="utf-8")
+
+    cached = run("cached")
+    assert "LastValue<Complex> waveform_0" in cached
+    assert "waveform_0.evaluate(" in cached
+    monkeypatch.setattr(
+        cpp._ModelGenerator, "source_output_lines",
+        lambda self, source: [f"{self.value(source.output, field)} = {value.code};"
+                              for field, value in self._source_equations(source).items()],
+    )
+    assert "waveform_0.evaluate(" not in run("direct")
+    tables = sorted(path.name for path in (tmp_path / "cached-output").glob("*.csv"))
+    assert "states.csv" in tables
+    assert tables == sorted(path.name for path in (tmp_path / "direct-output").glob("*.csv"))
+    for name in tables:
+        assert ((tmp_path / "cached-output" / name).read_bytes()
+                == (tmp_path / "direct-output" / name).read_bytes())

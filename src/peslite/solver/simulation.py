@@ -610,6 +610,8 @@ class _CSVTable:
             np.savetxt(self._fh, np.asarray(self._pending), delimiter=",",
                        fmt=f"%.{self._pending_precision}g")
             self._pending.clear()
+            # Each batch reaches the file, so that a run can be followed while it goes on.
+            self._fh.flush()
 
     def close(self) -> None:
         self.flush()
@@ -687,6 +689,12 @@ class _RecordedOutput:
         return self._t.read() if self._t is not None else np.asarray([self.t_stop], dtype=float)
 
 
+def result_files(params: Params, name: str = "simulation") -> list[str]:
+    """The files of a run's output directory that a new run removes before it starts."""
+    return ["states.csv", "plant.csv", "energy.csv", "summary.json", "simulation.pes",
+            f"{name}_report.json", *(f"ctrl.{unit}.csv" for unit, _cfg in _unit_items(params.units))]
+
+
 class Recorder:
     """Stream configured result tables directly to their final CSV files."""
 
@@ -709,11 +717,8 @@ class Recorder:
         self._plant_rows: _PlantRows | None = None
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
-            names = ["states.csv", "plant.csv", "energy.csv", "summary.json", "simulation.pes",
-                     f"{name}_report.json",
-                     *(f"ctrl.{unit}.csv" for unit, _cfg in _unit_items(params.units))]
-            for name in names:
-                (out_dir / name).unlink(missing_ok=True)
+            for result in result_files(params, name):
+                (out_dir / result).unlink(missing_ok=True)
         self._plant = (_CSVTable(out_dir / "plant.csv", batch_rows, precision=self._precision)
                        if keep_signals and out_dir is not None else None)
         self._ctrl: dict[str, _CSVTable] = {}
@@ -1278,12 +1283,10 @@ class Simulation:
                                     if getattr(ctrl, "continuous", False))
         # Sampled units, clocked model subsystems and file events change the circuit for every
         # window; a continuous unit's own clock samples only that unit.
-        sampled_units = tuple(unit for unit in units if not unit.continuous)
-        clocked_units = tuple(unit for unit in units if unit.continuous)
         model_event_owners = tuple(owner for _name, owner in system.event_subsystems)
-        circuit_clocks = tuple(owner.next_time
-                               for owner in (*sampled_units, *model_event_owners))
-        event_owners = (*units, *model_event_owners)
+        model_clocks = tuple(owner.next_time for owner in model_event_owners)
+        # Each unit's own next time, read once per boundary for scheduling and dispatch.
+        unit_times = [math.inf] * len(units)
         ctrl_names = {unit_name: getattr(ctrl, "log_names", lambda: ())()
                       for unit_name, ctrl in controls}
         for unit_name, ctrl in controls:
@@ -1555,12 +1558,16 @@ class Simulation:
             nonlocal boundary
             if boundary is None:
                 circuit_stop = actions[0][0] if actions else math.inf
-                for next_time in circuit_clocks:
+                clocked_stop = math.inf
+                for index, unit in enumerate(units):
+                    unit_times[index] = next_time = unit.next_time()
+                    if unit.continuous:
+                        clocked_stop = min(clocked_stop, next_time)
+                    else:
+                        circuit_stop = min(circuit_stop, next_time)
+                for next_time in model_clocks:
                     circuit_stop = min(circuit_stop, next_time())
-                physical_stop = circuit_stop
-                for unit in clocked_units:
-                    physical_stop = min(physical_stop, unit.next_time())
-                boundary = circuit_stop, physical_stop
+                boundary = circuit_stop, min(circuit_stop, clocked_stop)
             return boundary
 
         if progress_bar is not None:
@@ -1625,25 +1632,31 @@ class Simulation:
                         parameters_changed()
                     plant.read_state()
                     plant.inputs_changed = True
-                # Every unit protects first, then every event owner samples before any owner
-                # actuates. Coincident updates are therefore independent of assembly order.
+                # Every due unit protects first, then every due event owner samples before any
+                # owner actuates. Coincident updates are therefore independent of assembly
+                # order. File events can change any unit.
+                due_units = units if event_due else [
+                    unit for unit, next_time in zip(units, unit_times)
+                    if next_time <= t_stop + TIME_EPS
+                ]
+                due_owners = (*due_units, *model_event_owners)
                 if (protection_outputs is not None
-                        and any(unit.protection_due(t_stop) for unit in units)):
+                        and any(unit.protection_due(t_stop) for unit in due_units)):
                     plant.selected_outputs(t_stop, protection_outputs)
-                for unit in units:
+                for unit in due_units:
                     if unit.protect(t_stop, plant):
                         protection_changed = True
                         stopped = stop_on_trip
                 if stopped:
                     break
-                for owner in event_owners:
+                for owner in due_owners:
                     done = owner.sense(t_stop, plant)
                     if done is not None:
                         k, out = done
                         if out.log is not None:
                             rec.ctrl_sample(owner.name, t_stop, out.log,
                                             record=k % record_every == 0)
-                for owner in event_owners:
+                for owner in due_owners:
                     if owner.actuate(t_stop, plant):
                         protection_changed = True
                         stopped = stop_on_trip

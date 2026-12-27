@@ -176,6 +176,35 @@ def test_expected_trip_is_a_successful_run_with_diagnostics(capsys, tmp_path):
     assert any(item["code"] == "unit_warning" for item in payload["diagnostics"])
 
 
+def test_a_finished_run_is_reported_from_its_summary(capsys, tmp_path):
+    from peslite import cli
+
+    summary = {"status": "stopped", "t_stop": 0.25, "tripped": 1, "stop_reason": None,
+               "vsc.trip_cause": "overcurrent", "vsc.alarms": ["undervoltage"],
+               "load.trip_cause": None, "load.alarms": [],
+               "initial_state_adjustments": [{"name": "vsc.i", "requested": 1.0, "actual": 0.0}]}
+    assert cli.report_run(summary, 1.26, "output/case", "RHS = 12") == 0
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == [
+        "warning: initial state 'vsc.i' requested 1.0 but started at 0.0",
+        "warning: vsc: tripped: overcurrent", "warning: vsc: undervoltage"]
+    assert captured.out == "Stopped: t = 0.25 s, wall = 1.3 s, RHS = 12, tripped, output = output/case\n"
+    assert cli.report_run({"status": "timed_out", "t_stop": 0.1}, 2.0, "out", "cached simulator") == 5
+    assert capsys.readouterr().out == "Timed Out: t = 0.1 s, wall = 2.0 s, cached simulator, output = out\n"
+
+    # The run command and a model selected for it report and name their results in this way.
+    out = tmp_path / "result"
+    assert peslite.main(["run", "gfl-example", "--pwm-averaging", "--out", str(out),
+                         "--set", "simulation.t_end=0.001",
+                         "--set", "simulation.solver.linearisations=0"]) == 0
+    line = capsys.readouterr().out.splitlines()[-1]
+    assert line.startswith("Completed: t = 0.001 s, wall = ") and ", RHS = " in line
+    assert line.endswith(f", output = {out}")
+    config = Path("examples/gfl-example.pes")
+    assert cli.case_name(config) == "gfl-example"
+    assert cli.case_name(config, "pwm_averaging") == "gfl-example-pwm-averaging"
+
+
 def test_adjusted_initial_state_uses_the_common_diagnostic_channel(capsys, tmp_path):
     code, payload = _command(
         capsys, "run", "boost-example", "--switching",
@@ -271,6 +300,23 @@ def test_export_uses_the_same_structured_command_interface(capsys, tmp_path):
     assert payload["export"]["format"] == "cpp"
     assert payload["output"]["directory"] == str(out.resolve())
     assert (out / "peslite.cpp").is_file()
+
+
+def test_export_reports_what_it_wrote_and_why_it_could_not(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert peslite.main(["export", "buck-example", "common"]) == 0
+    captured = capsys.readouterr()
+    assert "warning: common keeps detected structure-sensitive parameters" in captured.err
+    assert captured.out == f"wrote {Path('export/buck-example/peslite.cpp')}\n"
+    for arguments, problem in ((["missing-example"], "configuration not found: missing-example"),
+                               (["buck-example", "no.such.parameter"], "no.such.parameter")):
+        with pytest.raises(SystemExit, match="2"):
+            peslite.main(["export", *arguments])
+        captured = capsys.readouterr()
+        assert captured.err.startswith("usage: peslite export")
+        assert "peslite export: error: " in captured.err and problem in captured.err
+    assert peslite.main(["export", "buck-example", "--set", "simulation.t_end=invalid"]) == 2
+    assert capsys.readouterr().err.startswith("peslite export: error: ")
 
 
 def test_wasm_target_is_explicit_and_needs_no_native_compiler_fallback(capsys, tmp_path, monkeypatch):

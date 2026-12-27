@@ -22,6 +22,7 @@ from typing import Any, TextIO
 
 from ..assembly.syntax import load
 from ..cli import _example_configs_dir
+from ..defaults import DEFAULT_OUTPUT_DIRECTORY
 from ..solver.simulation import Simulation, validate_model
 from .descriptor import SignalRecorder, Topology, json_safe, small_signal_descriptor
 from .preview_cache import PreviewLayoutCache
@@ -66,7 +67,7 @@ class FrontendService:
                  output_root: str | Path | None = None) -> None:
         self.out = out or sys.stdout
         self.root = Path(root or Path.cwd()).resolve()
-        self.output_root = Path(output_root) if output_root else self.root / "output"
+        self.output_root = Path(output_root) if output_root else self.root / DEFAULT_OUTPUT_DIRECTORY
         self.cases: dict[str, Path] = {}
         self.running = True
         self.preview_cache = PreviewLayoutCache()

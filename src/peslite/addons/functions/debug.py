@@ -19,6 +19,7 @@ import numpy as np
 import yaml
 
 from ... import __version__
+from ...defaults import DEFAULT_OUTPUT_DIRECTORY
 from ...assembly.syntax import Params, _unit_items, flat_paths, to_dict, unit_type
 from ...assembly.syntax import NAME_PATTERN, parse_parameter_mapping, parse_view_declaration
 from ...assembly.control import (LOOP_TYPES, ControlGraphOverlay, continuous_control,
@@ -1067,11 +1068,11 @@ def _recording(plan: DebugPlan, p: Params) -> dict[str, Any]:
     return config
 
 
-def debug_root(config: str | Path, output: str | Path = "output") -> Path:
+def debug_root(config: str | Path, output: str | Path = DEFAULT_OUTPUT_DIRECTORY) -> Path:
     return Path(output) / Path(config).stem / "debug"
 
 
-def debug_history(config: str | Path, output: str | Path = "output") -> list[Path]:
+def debug_history(config: str | Path, output: str | Path = DEFAULT_OUTPUT_DIRECTORY) -> list[Path]:
     root = debug_root(config, output)
     return sorted((path for path in root.iterdir()
                    if path.is_dir() and _RUN_ID.fullmatch(path.name)), reverse=True
@@ -1079,7 +1080,7 @@ def debug_history(config: str | Path, output: str | Path = "output") -> list[Pat
 
 
 def remove_debug_history(config: str | Path, runs: tuple[str, ...] = (), *,
-                         output: str | Path = "output", all_runs: bool = False) -> list[Path]:
+                         output: str | Path = DEFAULT_OUTPUT_DIRECTORY, all_runs: bool = False) -> list[Path]:
     """Remove selected debug-run directories from one case's current output root."""
     history = {path.name: path for path in debug_history(config, output)}
     selected = tuple(history) if all_runs else runs
@@ -1680,7 +1681,7 @@ def _resolve_state_probes(simulation: Simulation, probes: Mapping[str, str]
 
 
 def execute_debug(config: str | Path, p: Params, interface_text: str, plan: DebugPlan, *,
-                  plan_directory: str | Path = ".", output: str | Path = "output",
+                  plan_directory: str | Path = ".", output: str | Path = DEFAULT_OUTPUT_DIRECTORY,
                   timeout: float | None = None, max_rhs: int | None = None,
                   run_dir: str | Path | None = None) -> tuple[Path, dict]:
     """Run one debug overlay and write its canonical plan and structured evidence."""

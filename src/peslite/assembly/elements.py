@@ -3539,12 +3539,15 @@ def circuit_structure(model: Any, circuits: Sequence[Circuit]):
         if circuit._transforms:
             transform = _block_identity(local, ((index, T) for index, T, _ in circuit._transforms))
             inverse = _block_identity(local, ((index, inv) for index, _, inv in circuit._transforms))
-        unsafe = {
-            int(index)
-            for value, _offset, _dimension, _name in circuit.netlist._source_slots
-            for component, name in getattr(value, "state_dependencies", ())
-            for index in circuit._state_index[id(component), name]
-        }
+        unsafe = set()
+        for value, *_ in circuit.netlist._source_slots:
+            # A callback fed by a signal can close feedback through any state of the
+            # circuit. Its explicit state dependencies alone cannot bound that path.
+            if getattr(value, "inputs", ()):
+                unsafe.update(range(local))
+                break
+            for component, name in getattr(value, "state_dependencies", ()):
+                unsafe.update(circuit._state_index[id(component), name])
         for index, _matrix, _inverse in circuit._transforms:
             if unsafe.intersection(map(int, index)):
                 unsafe.update(map(int, index))
@@ -3555,8 +3558,7 @@ def circuit_structure(model: Any, circuits: Sequence[Circuit]):
         }
         if id(circuit) in component_subsystem:
             members[id(circuit)] = component_subsystem[id(circuit)]
-        skipped = (np.zeros(0, dtype=np.intp)
-                   if model.has_external_state_dependency(tuple(members.values())) else exact)
+        skipped = exact[:0] if model.has_external_state_dependency(tuple(members.values())) else exact
         circuit._structure_plan = _CircuitPlan(
             circuit, local_to_model, transform, inverse,
             np.asarray(circuit.netlist.states, dtype=np.intp), exact, skipped,

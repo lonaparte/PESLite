@@ -4,6 +4,7 @@ export { layoutView, normalizeLayout, emptyLayout, LAYOUT_FORMAT } from './layou
 export { chooseSides, routeEdge, pathData } from './routing.js';
 export { segmentAt, niceTicks } from './timeline.js';
 export { nodeInfo, edgeInfo, connectionLabel, INFO_PARAMETER_LINES } from './info.js';
+export { PALETTE_CSS, onThemeChange } from './palette.js';
 export type {
   Diagnostic, SourceLocation, SourceRange, ParameterBlock, NodeDefinition, GraphNode, GraphEdge,
   GraphGroup, GraphView, GraphEvent, EventSegment, PESModel, GraphLayout,

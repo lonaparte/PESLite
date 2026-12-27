@@ -51,7 +51,7 @@ def _run(params, out):
     return peslite.Simulation(params).run(out_dir=out)
 
 
-def test_disabled_output_period_does_not_partition_the_physical_run():
+def test_disabled_output_period_does_not_partition_the_physical_run(tmp_path):
     params = from_dict({
         "base": {"s_base": 1.0},
         "buses": {"node": {"phases": 1, "c": 1e-3}},
@@ -64,8 +64,8 @@ def test_disabled_output_period_does_not_partition_the_physical_run():
             "output": {"states": False, "signals": False, "energy": False},
         },
     })
-    dense = peslite.Simulation(params.replace(**{"simulation.output.period": 1e-7})).run()
-    sparse = peslite.Simulation(params.replace(**{"simulation.output.period": 1e-4})).run()
+    dense = _run(params.replace(**{"simulation.output.period": 1e-7}), tmp_path / "dense")
+    sparse = _run(params.replace(**{"simulation.output.period": 1e-4}), tmp_path / "sparse")
     assert dense.n_rhs == sparse.n_rhs
     assert dense.final_states() == sparse.final_states()
 

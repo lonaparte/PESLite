@@ -268,8 +268,9 @@ trip path, not a WPT phase override.
 
 ## Current limitations
 
-- Supported solvers are fixed `euler`, `heun`, `RK4`, `trapezoidal` and `radau`, plus adaptive `DP45`.
-  Adaptive `auto` and SciPy methods run in Python.
+- Supported solvers are fixed `euler`, `heun`, `RK4`, `trapezoidal` and `radau`, plus adaptive `DP45`,
+  `exponential` and `auto`. An adaptive solver checks diode commutation at `max_step`, which must be
+  finite where circuits have commutating diodes. SciPy methods run in Python.
 - Multirate subsystem schedules are not currently lowered to C++.
 - Arbitrary Python behavior is not embedded in the standalone executable. File or network I/O,
   reflection, run-time type/layout changes and unsupported library calls in a custom equation are

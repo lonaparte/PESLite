@@ -17,10 +17,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .host import Host
-from .workspace import WorkspaceError
+from .host import Host, answer
+from .workspace import MAX_FILE_SIZE, WorkspaceError
 
-MAX_REQUEST = 4 * 1024 * 1024 + 4096
+# Preview requests carry source text escaped as JSON.
+MAX_REQUEST = 2 * MAX_FILE_SIZE + 4096
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -112,14 +113,10 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 raise WorkspaceError("request must be a JSON object")
-            result = self.server.host_api.dispatch(payload["method"], payload.get("params") or {})
-            self._json(200, {"ok": True, "result": result})
-        except (WorkspaceError, ValueError, OSError, TypeError, KeyError) as exc:
-            self._json(getattr(exc, "status", 400), {"ok": False, "error": str(exc)})
-        except Exception as exc:
-            # Do not disclose Python tracebacks or filesystem internals through HTTP.
-            print(f"[peslite-gui] unexpected {type(exc).__name__}: {exc}", file=sys.stderr)
-            self._json(500, {"ok": False, "error": "internal frontend error"})
+            reply = answer(self.server.host_api, payload.get("method"), payload.get("params") or {})
+            self._json(reply.get("status", 200), reply)
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
 
     def log_message(self, format: str, *args):
         print("[peslite-gui] " + format % args, file=sys.stderr)

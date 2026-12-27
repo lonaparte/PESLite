@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added adaptive exponential integration and automatic switching between DP45 and exponential
+  steps in Python and generated C++.
+- Fixed missing Jacobian terms for circuits with signal feedback and reduced redundant work
+  at independent converter boundaries.
+- Added a [static web edition](docs/Graphical-Interface.md#web-edition) with Python and
+  WebAssembly execution, live results and local downloads.
+- Updated the GUI to use the PESLite palette and logo assets.
 - `peslite export --wasm` builds a standalone WebAssembly simulator with the WASI SDK.
   Add `--run` to execute it with Node.js.
 - Standalone C++ simulations support table-driven controller references, series voltage injection

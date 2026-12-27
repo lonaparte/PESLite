@@ -76,9 +76,8 @@ simulation:
 ```
 
 `DP45` is PESLite's built-in Dormand-Prince 4(5) implementation. SciPy methods `RK23`, `RK45`,
-`DOP853`, `radau`, `BDF` and `LSODA` are also available in Python simulations. `auto` starts with DP45
-and switches to adaptive Radau when stiffness limits its steps, using existing stage values and
-Jacobians for the switching decisions. `LSODA` selects
+`DOP853`, `radau`, `BDF` and `LSODA` are also available in Python simulations. `auto` chooses
+between `exponential` and DP45 as the run goes (see below). `LSODA` selects
 between nonstiff and stiff integration internally. Python implicit methods take exact electrical
 blocks from the present netlist mode, retain full finite differences where states enter behavioral
 or cross-subsystem feedback, and reuse the assembled state partition and returning-mode cache across
@@ -89,6 +88,15 @@ identity and commutation boundaries.
 near zero. Smaller tolerances generally increase accepted steps and RHS evaluations. `max_step`
 limits how far the solver may advance even when the error estimate would permit more. Defaults are
 `rtol: 1e-6`, `atol: 1e-9`, `max_step: .inf` and `warm_start: 1` (reuse the last step size).
+
+`exponential` uses an adaptive third-order exponential Rosenbrock method (exprb32).
+It can integrate a linear circuit with constant inputs in one step between switching
+events. For nonlinear models and time-varying inputs it adjusts the step using an
+embedded second-order estimate.
+
+`auto` starts with DP45 and switches to `exponential` when successive accepted steps indicate
+stiffness. It returns to DP45 when accuracy limits the exponential step and the Jacobian norm
+indicates that DP45 can take it stably. Both decisions reuse data from the accepted steps.
 
 Python adaptive solvers check commutation margins after every accepted internal step, so diode
 circuits do not require a finite `max_step`. `BDF` and `LSODA` report a solver note when the current
@@ -136,6 +144,7 @@ and any multirate interface indicators.
 | Switching edges and ripple | fixed RK4 with a converged `dt` |
 | Sampled control without carrier ripple | fixed RK4, PWM-period averaging |
 | Continuous averaged dynamics | adaptive DP45 |
+| Switched linear circuits, stiff parasitics, or long intervals with constant inputs | adaptive `exponential` |
 | Stiff continuous dynamics | a suitable SciPy implicit method, verified against a reference |
 | Strongly separated subsystem time scales | [fixed multirate](Multirate-Simulation.md), after a single-rate baseline |
 

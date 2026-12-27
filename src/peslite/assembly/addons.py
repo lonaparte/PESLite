@@ -13,6 +13,7 @@ import tomllib
 
 
 _CATEGORIES = {"control": "control", "component": "components", "function": "functions"}
+PROJECT_ADDONS = "PESaddons"
 _INSTALLATIONS = frozenset(("standard", "full"))
 _REQUIRED_FIELDS = frozenset(("version", "installation", "dependencies", "summary", *_CATEGORIES))
 _FIELDS = _REQUIRED_FIELDS | {"simulation_reader"}
@@ -219,9 +220,14 @@ def _merge_path(package: ModuleType, directory: Path) -> bool:
     return True
 
 
+def project_directory(simulation_file: str | Path) -> Path:
+    """Return where one simulation file's project-local addons live: beside it."""
+    return Path(simulation_file).resolve().parent / PROJECT_ADDONS
+
+
 def register_project(simulation_file: str | Path) -> tuple[ModuleType, ...]:
     """Register project-local addons beside one simulation file."""
-    root = Path(simulation_file).resolve().parent / "PESaddons"
+    root = project_directory(simulation_file)
     if not root.is_dir():
         return ()
 

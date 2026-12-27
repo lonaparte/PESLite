@@ -71,7 +71,7 @@ def _case(*, model="pwm_averaging", bridge_type="half_bridge",
     })
 
 
-def test_explicit_dc_graph_uses_the_same_assembly_and_runtime_as_a_default_profile():
+def test_explicit_dc_graph_uses_the_same_assembly_and_runtime_as_a_default_profile(tmp_path):
     profiled = _case(model="averaging", t_end=0.001)
     tree = to_dict(profiled)
     control = tree["units"]["converter"]["ctrl"]
@@ -94,8 +94,8 @@ def test_explicit_dc_graph_uses_the_same_assembly_and_runtime_as_a_default_profi
     assert explicit_unit.ctrl.graph.connections == profiled_unit.ctrl.graph.connections
     assert explicit_unit.ctrl.graph.outputs == profiled_unit.ctrl.graph.outputs
 
-    profiled_result = peslite.Simulation(profiled).run()
-    explicit_result = peslite.Simulation(explicit).run()
+    profiled_result = peslite.Simulation(profiled).run(out_dir=tmp_path / "profiled")
+    explicit_result = peslite.Simulation(explicit).run(out_dir=tmp_path / "explicit")
     np.testing.assert_allclose(
         list(explicit_result.final_states().values()),
         list(profiled_result.final_states().values()),

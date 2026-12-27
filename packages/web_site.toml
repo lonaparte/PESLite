@@ -1,0 +1,38 @@
+# Settings of the PESLite web edition, in one place: where a visitor's browser downloads each
+# part from, and what the site keeps in that browser. web_site.py reads this file and writes
+# the values into the site (each build's config.mjs, and version.json at the site's root).
+#
+# {version} in a URL is the version that is pinned elsewhere: pyodide-version below for
+# Pyodide, src/peslite/gui/web/package-lock.json for the npm packages.
+
+[sources]
+# Python for the browser, and the packages built for it (numpy, scipy, matplotlib and the
+# others that PESLite's dependencies need): Pyodide's official distribution on jsDelivr.
+pyodide = "https://cdn.jsdelivr.net/pyodide/v{version}/full/"
+pyodide-version = "314.0.8"
+# PESLite itself, for a site built with --peslite pypi: PyPI.
+python-index = "https://pypi.org/simple"
+# Clang built as WebAssembly (npm @yowasp/clang) and the WASI runtime that runs the programs
+# it compiles (npm @bjorn3/browser_wasi_shim): npm packages, through jsDelivr.
+clang = "https://cdn.jsdelivr.net/npm/@yowasp/clang@{version}/gen/bundle.js"
+wasi-shim = "https://cdn.jsdelivr.net/npm/@bjorn3/browser_wasi_shim@{version}/dist/index.js"
+
+[python]
+# What the browser loads: this distribution, of the version in pyproject.toml, with the
+# dependencies it declares (peslite, peslite-core, numpy, scipy, PyYAML, matplotlib).
+install = "peslite-gui"
+# Of the packages these require, those that starting does not wait for: they load before a
+# run in Python or a project's addons need them.
+on-demand = ["matplotlib"]
+
+[browser]
+# The one IndexedDB database of the site. It holds the workspace, the compiled programs and
+# the page's settings; downloaded files stay in the browser's own HTTP cache. Clearing this
+# site's data and cached files in the browser removes all of it.
+database = "peslite"
+# The example a first visit opens.
+open-first = "buck-example.pes"
+# Compiled programs kept for reuse. Beyond this size the least recently used go first.
+compiled-programs-mib = 256
+# How often a running simulation's results reach the page, in milliseconds.
+results-interval-ms = 500

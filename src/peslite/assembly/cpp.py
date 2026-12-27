@@ -48,9 +48,15 @@ from ..control.blocks import OutputLimit
 from ..control.controller import GraphController, VSCController
 from ..solver.energy import Port, re_product
 from ..solver.signals import DelayedSignal, TableSignal
-from ..solver.integrators import (DormandPrince45, FixedStepSolver, ImplicitSolver, TABLEAUS,
-                                  _JACOBIAN_STEP, _MAX_SPLITS, _NEWTON_ITERATIONS,
-                                  _NEWTON_SCALE, _STABILITY_HALF_DISK, _TABLEAUX, _THETA_MAX)
+from ..solver.integrators import (AutoSolver, DormandPrince45, ExponentialSolver, FixedStepSolver,
+                                  ImplicitSolver, TABLEAUS, _AFFINE_COLUMN_RTOL, _AUTO_ACCURACY_STEPS,
+                                  _AUTO_BACKOFF_LIMIT, _AUTO_STIFF_STEPS, _AUTO_STIFFNESS,
+                                  _EXPONENTIAL_CACHE,
+                                  _EXPONENTIAL_ORDER, _JACOBIAN_STEP, _MAX_SPLITS, _MODE_CACHE,
+                                  _NEGLIGIBLE_CORRECTION, _NEWTON_ITERATIONS, _NEWTON_SCALE,
+                                  _PHI_SCALED_NORM, _PHI_TERMS, _PROBE_RTOL, _STABILITY_HALF_DISK,
+                                  _TABLEAUX, _TAYLOR_THETA, _THETA_MAX, _TIME_DIFFERENCE,
+                                  _UNIT_ROUNDOFF)
 from ..solver.model import _dependency_plan, _record_fields, commutation_tolerance
 from ..solver.netlist import (Element as NetlistElement, Mode, Netlist, Topology,
                               _Degenerate, _FLOAT_RTOL, _MARGIN_RTOL, _MAX_PATTERNS,
@@ -320,6 +326,21 @@ def _specialized_zero(value):
         return True
     return False
 
+
+_LAST_VALUE = r'''
+template<class T> struct LastValue {
+    double key = std::numeric_limits<double>::quiet_NaN();
+    T value{};
+
+    template<class F> T evaluate(double x, F compute) noexcept {
+        if (x != key || std::signbit(x) != std::signbit(key)) {
+            value = compute(x);
+            key = x;
+        }
+        return value;
+    }
+};
+'''
 
 _RUNTIME_SUPPORT = r'''
 #if defined(_MSC_VER)
@@ -1144,6 +1165,711 @@ def _explicit_step_check(
     }}"""
 
 
+def _phi_functions() -> str:
+    """Namespace-level phi-function evaluation for native exponential integration, with the
+    arithmetic of ``phi_action``, ``phi_matrices``, ``phi_costs`` and ``phi3_bound``. Work buffers
+    are sized once, so a step allocates nothing."""
+    theta = ", ".join(f"{{{degree}, {_number(value)}}}" for degree, value in _TAYLOR_THETA)
+    terms = _PHI_TERMS
+    half = _number(_PHI_SCALED_NORM)
+    return f"""struct SparseMatrix {{
+    std::size_t n = 0;
+    std::vector<std::size_t> start, column;
+    std::vector<double> value;
+    double norm = 0.0;  // largest column sum of magnitudes
+}};
+
+inline void sparse_assign(SparseMatrix& matrix, const std::vector<double>& dense, std::size_t n) {{
+    matrix.n = n;
+    matrix.start.assign(n + 1, 0);
+    matrix.column.clear();
+    matrix.value.clear();
+    std::vector<double> sums(n, 0.0);
+    for (std::size_t row = 0; row < n; ++row) {{
+        for (std::size_t column = 0; column < n; ++column) {{
+            const double value = dense[row * n + column];
+            if (value == 0.0) continue;
+            matrix.column.push_back(column);
+            matrix.value.push_back(value);
+            sums[column] += std::abs(value);
+        }}
+        matrix.start[row + 1] = matrix.column.size();
+    }}
+    matrix.norm = 0.0;
+    for (double sum : sums) matrix.norm = std::max(matrix.norm, sum);
+}}
+
+inline std::pair<int, double> taylor_plan(double norm) {{
+    static constexpr std::pair<int, double> theta[] = {{{theta}}};
+    constexpr std::size_t count = sizeof theta / sizeof theta[0];
+    if (!std::isfinite(norm)) fail("the linearized step has a non-finite matrix norm");
+    if (norm <= 0.0) return {{0, 1.0}};
+    const double steps = std::max(1.0, std::ceil(norm / theta[count - 1].second));
+    const double part = norm / steps;
+    std::size_t low = 0, high = count - 1;
+    while (low < high) {{  // the first bound at least part
+        const std::size_t middle = (low + high) / 2;
+        if (theta[middle].second >= part) high = middle;
+        else low = middle + 1;
+    }}
+    return {{theta[low].first, steps}};
+}}
+
+// 2^-k with 2^k the smallest power of two not below value > 1.
+inline double power_of_two_at_least(double value) {{
+    int exponent = 0;
+    const double mantissa = std::frexp(value, &exponent);
+    return std::ldexp(1.0, -(mantissa > 0.5 ? exponent : exponent - 1));
+}}
+
+// A bound on ||phi_3(A)|| whenever ||A|| <= x: phi_3(x) <= e^x / 6 (positive Taylor coefficients).
+inline double phi3_bound(double x) {{
+    return x < 700.0 ? std::exp(x) / 6.0 : std::numeric_limits<double>::infinity();
+}}
+
+template <std::size_t N> struct PhiWork {{
+    std::array<std::array<double, N>, 4> columns{{}};
+    std::array<double, N> total{{}}, term{{}}, product{{}};
+    std::vector<double> scaled, powers;
+    std::array<std::vector<double>, 4> phis, next;
+}};
+
+inline void dense_multiply(const double* a, const double* b, double* c, std::size_t n) {{
+    std::fill(c, c + n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t k = 0; k < n; ++k) {{
+            const double left = a[i * n + k];
+            if (left == 0.0) continue;
+            for (std::size_t j = 0; j < n; ++j) c[i * n + j] += left * b[k * n + j];
+        }}
+}}
+
+// sum_k h^k phi_k(hJ) u[k] for k = 0..order (phi_0 = exp; a null pointer is a zero vector) by the
+// truncated Taylor series of [[hJ, eta V], [0, S]] in s sub-steps (Al-Mohy and Higham 2011).
+template <std::size_t N>
+void phi_action(PhiWork<N>& work, const SparseMatrix& J, double h, const double* const* u,
+                int order, double* out) {{
+    auto& total = work.total;
+    auto& term = work.term;
+    auto& product = work.product;
+    double coupling = 0.0;
+    for (int k = 1; k <= order; ++k) {{
+        auto& column = work.columns[k - 1];
+        double sum = 0.0, power = 1.0;
+        for (int i = 0; i < k; ++i) power *= h;
+        for (std::size_t i = 0; i < N; ++i) {{
+            column[i] = u[k] ? power * u[k][i] : 0.0;
+            sum += std::abs(column[i]);
+        }}
+        coupling = std::max(coupling, sum);
+    }}
+    const double scaled_norm = h * J.norm;
+    const double reference = std::max(scaled_norm, 1.0);
+    const double eta = coupling > reference ? power_of_two_at_least(coupling / reference) : 1.0;
+    double norm = scaled_norm;
+    for (int c = 0; c < order; ++c) {{
+        double sum = 0.0;
+        for (double value : work.columns[order - 1 - c]) sum += std::abs(value);
+        norm = std::max(norm, eta * sum + (c > 0 ? 1.0 : 0.0));
+    }}
+    const auto [degree, steps] = taylor_plan(norm);
+    std::array<double, 4> shift{{}}, coefficients{{}};
+    for (std::size_t i = 0; i < N; ++i) total[i] = u[0] ? u[0][i] : 0.0;
+    if (order) shift[order - 1] = 1.0 / eta;
+    const auto largest = [](const std::array<double, N>& values) {{
+        double value = 0.0;
+        for (double entry : values) value = std::max(value, std::abs(entry));
+        return value;
+    }};
+    bool coupled = order > 0;
+    for (double step = 0.0; step < steps; step += 1.0) {{
+        term = total;
+        coefficients = shift;
+        coupled = order > 0;
+        double previous = largest(term);
+        for (int j = 1; j <= degree; ++j) {{
+            const double reciprocal = 1.0 / (steps * j);
+            if (coupled) {{
+                // The first products still carry the input columns: form them separately.
+                for (std::size_t row = 0; row < N; ++row) {{
+                    double sum = 0.0;
+                    for (std::size_t k = J.start[row]; k < J.start[row + 1]; ++k)
+                        sum += J.value[k] * term[J.column[k]];
+                    product[row] = h * sum;
+                }}
+                for (int c = 0; c < order; ++c)
+                    if (coefficients[c] != 0.0)
+                        for (std::size_t i = 0; i < N; ++i)
+                            product[i] += (eta * coefficients[c]) * work.columns[order - 1 - c][i];
+                for (int c = 0; c + 1 < order; ++c) coefficients[c] = coefficients[c + 1];
+                coefficients[order - 1] = 0.0;
+                coupled = false;
+                for (int c = 0; c < order; ++c) {{
+                    coefficients[c] *= reciprocal;
+                    shift[c] += coefficients[c];
+                    coupled = coupled || coefficients[c] != 0.0;
+                }}
+            }} else {{
+                // One pass: product, scaled term and running sum.
+                double current = 0.0, size = 0.0;
+                for (std::size_t row = 0; row < N; ++row) {{
+                    double sum = 0.0;
+                    for (std::size_t k = J.start[row]; k < J.start[row + 1]; ++k)
+                        sum += J.value[k] * term[J.column[k]];
+                    const double value = (h * sum) * reciprocal;
+                    product[row] = value;
+                    const double accumulated = total[row] + value;
+                    total[row] = accumulated;
+                    current = std::max(current, std::abs(value));
+                    size = std::max(size, std::abs(accumulated));
+                }}
+                term = product;
+                if (previous + current <= {_number(_UNIT_ROUNDOFF)} * size) break;
+                previous = current;
+                continue;
+            }}
+            double current = 0.0, size = 0.0;
+            for (std::size_t i = 0; i < N; ++i) {{
+                term[i] = product[i] * reciprocal;
+                total[i] += term[i];
+                current = std::max(current, std::abs(term[i]));
+                size = std::max(size, std::abs(total[i]));
+            }}
+            if (!coupled && previous + current <= {_number(_UNIT_ROUNDOFF)} * size) break;
+            previous = current;
+        }}
+    }}
+    for (std::size_t i = 0; i < N; ++i) out[i] = total[i];
+}}
+
+// phi_0(hJ) .. phi_order(hJ) into out by Taylor at hJ / 2^q and the modified squaring
+// phi_k(2A) = 2^-k [phi_0(A) phi_k(A) + sum_{{j=1..k}} phi_j(A) / (k-j)!] (Skaflestad and Wright 2009).
+template <std::size_t N>
+void phi_matrices(PhiWork<N>& work, const std::vector<double>& J, double h, int order,
+                  std::array<std::vector<double>, 4>& out) {{
+    constexpr std::size_t size = N * N;
+    work.scaled.resize(size);
+    work.powers.resize({terms} * size);
+    std::array<double, N> sums{{}};
+    for (std::size_t i = 0; i < size; ++i) {{
+        work.scaled[i] = h * J[i];
+        sums[i % N] += std::abs(work.scaled[i]);
+    }}
+    double norm = 0.0;
+    for (double sum : sums) norm = std::max(norm, sum);
+    if (!std::isfinite(norm)) fail("the linearized step has a non-finite matrix norm");
+    const int squarings = norm > {half} ? static_cast<int>(std::ceil(std::log2(norm / {half}))) : 0;
+    const double factor = std::pow(2.0, -squarings);
+    for (double& value : work.scaled) value *= factor;
+    std::fill(work.powers.begin(), work.powers.begin() + size, 0.0);
+    for (std::size_t i = 0; i < N; ++i) work.powers[i * N + i] = 1.0;
+    for (int i = 1; i < {terms}; ++i)
+        dense_multiply(work.powers.data() + (i - 1) * size, work.scaled.data(),
+                       work.powers.data() + i * size, N);
+    std::array<double, {terms} + 4> factorial{{1.0}};
+    for (std::size_t i = 1; i < factorial.size(); ++i) factorial[i] = factorial[i - 1] * i;
+    for (int k = 0; k <= order; ++k) {{
+        work.phis[k].assign(size, 0.0);
+        work.next[k].resize(size);
+        for (int i = 0; i < {terms}; ++i)
+            for (std::size_t entry = 0; entry < size; ++entry)
+                work.phis[k][entry] += work.powers[i * size + entry] / factorial[i + k];
+    }}
+    for (int q = 0; q < squarings; ++q) {{
+        for (int k = 0; k <= order; ++k) {{
+            dense_multiply(work.phis[0].data(), work.phis[k].data(), work.next[k].data(), N);
+            for (int j = 1; j <= k; ++j)
+                for (std::size_t entry = 0; entry < size; ++entry)
+                    work.next[k][entry] += work.phis[j][entry] / factorial[k - j];
+            const double scale = std::pow(2.0, -k);
+            for (double& value : work.next[k]) value *= scale;
+        }}
+        std::swap(work.phis, work.next);
+    }}
+    for (int k = 0; k <= order; ++k) out[k] = work.phis[k];
+}}
+
+// Estimated multiply-adds of one Taylor action and of the dense phi matrices (phi_costs).
+inline std::pair<double, double> phi_costs(const SparseMatrix& J, double h, int order) {{
+    const double norm = h * J.norm;
+    const auto [degree, steps] = taylor_plan(std::max(norm, 1.0) + 1.0);
+    const double size = static_cast<double>(J.n);
+    const double action = degree * steps * (static_cast<double>(J.value.size()) + size * (order + 1));
+    const double squarings = norm > {half} ? std::ceil(std::log2(norm / {half})) : 0.0;
+    return {{action, ({terms - 1} + squarings * (order + 1)) * size * size * size
+                     + {terms} * (order + 1) * size * size}};
+}}"""
+
+
+def _exponential_solver(name: str, arguments: str, max_step: str, atol: str, rtol: str,
+                        safety: str, projection: str, *, mode_size: int, accepted: str = "",
+                        stop: str = "") -> str:
+    """Lower ``ExponentialSolver`` (adaptive exprb32) over the ordinary generated RHS; ``stop``
+    is an expression evaluated after each accepted step which, when true, ends the call there."""
+    order = _EXPONENTIAL_ORDER
+    # Switching patterns of many phases have more modes than the Python cache keeps: as many
+    # as 64 MiB of Jacobians hold, and no fewer than that cache.
+    capacity = (f"std::clamp<std::size_t>((std::size_t{{64}} << 20) / (8 * state_count * state_count + 1), "
+                f"{_MODE_CACHE}, 1024)")
+    return f"""{_mode_jacobian(mode_size, "", affine_columns=True, sparse=True, capacity=capacity)}
+
+    struct ExponentialDense {{ double h = 0.0; std::vector<double> jacobian; std::array<std::vector<double>, 4> phi; }};
+    PhiWork<state_count> exponential_work;
+    std::array<ExponentialDense, {_EXPONENTIAL_CACHE}> exponential_dense{{}};
+    bool exponential_steady = false;  // the last formed time derivative was zero
+    bool exponential_exact = true;  // the last step needed no correction
+    double exponential_scaled_norm = 0.0;  // h ||J||_1 of the last step
+    std::size_t exponential_dense_used = 0, exponential_dense_next = 0;
+
+    // sum_k h^k phi_k(hJ) u[k], k = 0..order, by the cheaper exact evaluation (ExponentialSolver._phi).
+    void exponential_phi(double h, const double* const* u, int order, State& out) {{
+        const ExponentialDense* dense = nullptr;
+        for (std::size_t k = 0; k < exponential_dense_used; ++k) {{
+            const auto& entry = exponential_dense[k];
+            if (entry.h == h && entry.jacobian == implicit_jacobian) {{ dense = &entry; break; }}
+        }}
+        if (dense == nullptr) {{
+            // Dense matrices can only pay off once the step spans the matrix norm.
+            const bool spans = h * implicit_sparse.norm > 1.0;
+            const auto [action, matrices] = spans ? phi_costs(implicit_sparse, h, {order})
+                                                  : std::pair<double, double>{{0.0, 1.0}};
+            if (matrices >= action) {{
+                phi_action(exponential_work, implicit_sparse, h, u, order, out.data());
+                return;
+            }}
+            auto& entry = exponential_dense[exponential_dense_next];
+            exponential_dense_next = (exponential_dense_next + 1) % exponential_dense.size();
+            exponential_dense_used = std::min(exponential_dense_used + 1, exponential_dense.size());
+            entry.h = h;
+            entry.jacobian = implicit_jacobian;
+            phi_matrices(exponential_work, implicit_jacobian, h, {order}, entry.phi);
+            dense = &entry;
+        }}
+        out.fill(0.0);
+        double power = 1.0;
+        for (int k = 0; k <= order; ++k) {{
+            if (k) power *= h;
+            if (!u[k]) continue;
+            const auto& matrix = dense->phi[k];
+            for (std::size_t i = 0; i < state_count; ++i) {{
+                double sum = 0.0;
+                for (std::size_t j = 0; j < state_count; ++j) sum += matrix[i * state_count + j] * u[k][j];
+                out[i] += power * sum;
+            }}
+        }}
+    }}
+
+    // The explicit time derivative at (t, y); whether it is nonzero (ExponentialSolver._drift).
+    bool exponential_drift(double t, double h, const State& f0, State& drift) {{
+        State probe{{}};
+        const double delta = (t + std::min(h, {_number(_TIME_DIFFERENCE)} * std::max(std::abs(t), h))) - t;
+        rhs(t + delta, y, probe);
+        bool varying = false;
+        for (std::size_t i = 0; i < state_count; ++i) {{
+            drift[i] = (probe[i] - f0[i]) / delta;
+            varying = varying || drift[i] != 0.0;
+        }}
+        exponential_steady = !varying;
+        return varying;
+    }}
+
+    void {name}(double& t, double target{arguments}) {{
+        const double span = target - t;
+        if (span <= 0.0) return;
+        double h = std::min(std::isfinite(adaptive_h) ? adaptive_h : span, {max_step});
+        State f0{{}}, drift{{}}, first{{}}, stage{{}}, nonlinear{{}}, correction{{}};
+        rhs(t, y, f0);
+        implicit_select(t, y, f0);
+        double refreshed_at = std::numeric_limits<double>::quiet_NaN();
+        const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));
+        bool current = true;  // f0 belongs to (t, y)
+        bool opening = true;  // the first step, where a held coefficient may have changed a column
+        while (t < target - end_epsilon) {{
+            if (!current) {{ rhs(t, y, f0); current = true; }}
+            // States entering nonlinearly get their Jacobian columns here; affine ones are exact.
+            implicit_refresh_nonaffine(t, y, f0);
+            const double proposed = h;
+            if (t + h > target) h = target - t;
+            // Without a time derivative last time, try the step without one (ExponentialSolver._step).
+            bool drift_known = !exponential_steady;
+            bool varying = drift_known && exponential_drift(t, h, f0, drift);
+            bool columns_known = !opening;
+            opening = false;
+            double error;
+            for (;;) {{
+                const double* linear_terms[] = {{nullptr, f0.data(), varying ? drift.data() : nullptr}};
+                exponential_phi(h, linear_terms, varying ? 2 : 1, first);
+                for (std::size_t i = 0; i < state_count; ++i) stage[i] = y[i] + first[i];
+                rhs(t + h, stage, nonlinear);
+                double magnitude = 0.0, floor = std::numeric_limits<double>::infinity();
+                for (std::size_t i = 0; i < state_count; ++i) {{
+                    double linear = 0.0;
+                    for (std::size_t k = implicit_sparse.start[i]; k < implicit_sparse.start[i + 1]; ++k)
+                        linear += implicit_sparse.value[k] * first[implicit_sparse.column[k]];
+                    nonlinear[i] = nonlinear[i] - f0[i] - linear;
+                    if (varying) nonlinear[i] -= h * drift[i];
+                    magnitude += std::abs(nonlinear[i]);
+                    floor = std::min(floor, {atol} + {rtol} * std::abs(stage[i]));
+                }}
+                // ||2h phi_3(hJ) D|| <= 2h phi_3(h||J||_1) ||D||_1: skip a correction that cannot matter.
+                const double bound = 2.0 * h * magnitude * phi3_bound(h * implicit_sparse.norm);
+                exponential_scaled_norm = h * implicit_sparse.norm;
+                if (bound <= {_number(_NEGLIGIBLE_CORRECTION)} * floor) {{
+                    exponential_exact = true;
+                    correction.fill(0.0);
+                    error = bound / floor;
+                    break;
+                }}
+                // The bound says nothing for a stiff step: form the correction, which is also the
+                // error estimate, and take a negligible one as exact.
+                for (double& value : nonlinear) value *= 2.0 / (h * h);
+                const double* correction_terms[] = {{nullptr, nullptr, nullptr, nonlinear.data()}};
+                exponential_phi(h, correction_terms, {order}, correction);
+                error = 0.0;
+                for (std::size_t i = 0; i < state_count; ++i) {{
+                    const double next = stage[i] + correction[i];
+                    const double ratio = std::abs(correction[i])
+                        / ({atol} + {rtol} * std::max(std::abs(y[i]), std::abs(next)));
+                    if (!(ratio <= error)) error = ratio;  // the largest, or one that is no number
+                }}
+                exponential_exact = error <= {_number(_NEGLIGIBLE_CORRECTION)};
+                if (exponential_exact) break;
+                // D matters: only now find out which part of the linear model it reflects.
+                if (!drift_known) {{
+                    drift_known = true;
+                    varying = exponential_drift(t, h, f0, drift);
+                    if (varying) continue;
+                }}
+                if (!columns_known) {{
+                    columns_known = true;
+                    if (implicit_verify_affine(t, y, f0)) continue;
+                }}
+                break;
+            }}
+            const bool smallest = h <= 1e-15 * std::max(1.0, std::abs(t));
+            if (!std::isfinite(error)) {{
+                if (smallest) fail("the exponential step is not finite");
+                error = std::numeric_limits<double>::infinity();
+            }}
+            if (error <= 1.0 || smallest) {{
+                t += h;
+                for (std::size_t i = 0; i < state_count; ++i) y[i] = stage[i] + correction[i];
+                current = false;
+                {accepted}
+                const double factor = error == 0.0 ? 5.0
+                    : std::clamp({safety} * std::pow(error, -1.0 / 3.0), 0.2, 5.0);
+                // A step cut short at the interval's end does not shorten the ones after it.
+                h = std::min(proposed > h ? std::max(proposed, h * factor) : h * factor, {max_step});
+                {"if (" + stop + ") { adaptive_h = h; return; }" if stop else ""}
+            }} else {{
+                ++n_rejected;
+                if (!(refreshed_at == t)) {{
+                    refreshed_at = t;
+                    implicit_linearize(t, y, f0);
+                }}
+                h *= std::isfinite(error) ? std::max(0.1, {safety} * std::pow(error, -1.0 / 3.0)) : 0.1;
+            }}
+        }}
+        adaptive_h = h;
+        {projection}
+        t = target;
+    }}"""
+
+
+def _dp45_solver(name: str, arguments: str, max_step: str, atol: str, rtol: str, safety: str,
+                 projection: str, solver: Any, *, accepted: str = "", stop: str = "") -> str:
+    """Lower ``DormandPrince45`` with the tableau of ``solver`` over the ordinary generated RHS;
+    ``stop`` as for ``_exponential_solver``, with the accepted step ``h`` and its last stage
+    point ``x``."""
+    c, a, b, e = solver._c, solver._a, solver._b, solver._e
+    names = tuple(f"k{index + 1}[i]" for index in range(len(c)))
+    stages = []
+    for index in range(1, len(c) - 1):
+        stages += ["            for (std::size_t i = 0; i < state_count; ++i) "
+                   f"x[i] = y[i] + h * ({_weighted_sum(a[index], names)});",
+                   f"            rhs(t + h * {_number(c[index])}, x, k{index + 1});"]
+    return f'''    double adaptive_error = {_number(solver._err_prev)};
+
+    void {name}(double& t, double target{arguments}) {{
+        const double span = target - t;
+        if (span <= 0.0) return;
+        double h = std::isfinite(adaptive_h) ? adaptive_h : span;
+        h = std::min(h, std::min(span, {max_step}));
+        State k1{{}}, k2{{}}, k3{{}}, k4{{}}, k5{{}}, k6{{}}, k7{{}}, x{{}}, y1{{}};
+        rhs(t, y, k1);
+        const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));
+        while (t < target - end_epsilon) {{
+            if (t + h > target) h = target - t;
+{chr(10).join(stages)}
+            for (std::size_t i = 0; i < state_count; ++i) y1[i] = y[i] + h * ({_weighted_sum(b, names)});
+            rhs(t + h, y1, k7);
+            double error = 0.0;
+            for (std::size_t i = 0; i < state_count; ++i) {{
+                const double estimate = std::abs(h * ({_weighted_sum(e, names)}));
+                error = std::max(error, estimate / ({atol} + {rtol} * std::max(std::abs(y[i]), std::abs(y1[i]))));
+            }}
+            if (error <= 1.0 || h <= 1e-15) {{
+                t += h;
+                y = y1;
+                k1 = k7;
+                {accepted}
+                double factor = error == 0.0 ? 5.0 : {safety} * std::pow(error, -0.14) * std::pow(adaptive_error, 0.08);
+                factor = std::clamp(factor, 0.2, 5.0);
+                adaptive_error = std::max(error, 1e-4);
+                {"const bool stop = " + stop + ";" if stop else ""}
+                h = std::min(h * factor, {max_step});
+                {"if (stop) { adaptive_h = h; return; }" if stop else ""}
+            }} else {{
+                ++n_rejected;
+                h *= std::max(0.1, {safety} * std::pow(error, -0.25));
+            }}
+        }}
+        adaptive_h = h;
+        {projection}
+        t = target;
+    }}'''
+
+
+def _auto_solver(name: str, arguments: str, forward: str, projection: str, solver: Any) -> str:
+    """Use the accepted-step tests of AutoSolver for both native methods."""
+    return f"""
+    bool auto_exponential = {_literal(solver.exponential)};
+    std::size_t auto_backoff = {solver._backoff};
+    std::size_t auto_stiff_steps = {solver._stiff_steps}, auto_nonstiff_steps = {solver._nonstiff_steps};
+    std::size_t auto_accuracy_steps = {solver._accuracy_steps};
+
+    bool auto_use(bool exponential) {{
+        adaptive_error = 1.0;
+        auto_exponential = exponential;
+        auto_stiff_steps = auto_nonstiff_steps = auto_accuracy_steps = 0;
+        return true;
+    }}
+
+    bool auto_exponential_step() {{
+        if (exponential_exact || exponential_scaled_norm > {_number(_AUTO_STIFFNESS)}) {{
+            auto_accuracy_steps = 0;
+            return false;
+        }}
+        if (++auto_accuracy_steps < {_AUTO_ACCURACY_STEPS} * auto_backoff) return false;
+        auto_backoff = std::min<std::size_t>(2 * auto_backoff, {_AUTO_BACKOFF_LIMIT});
+        return auto_use(false);
+    }}
+
+    // After an accepted DP45 step: Hairer's stiffness estimate from its last two stages.
+    bool auto_dp_step(double h, const State& y6, const State& y1, const State& k6, const State& k7) {{
+        double denominator = 0.0, numerator = 0.0;
+        for (std::size_t i = 0; i < state_count; ++i) denominator += (y1[i] - y6[i]) * (y1[i] - y6[i]);
+        bool stiff = false;
+        if (denominator > 0.0) {{
+            for (std::size_t i = 0; i < state_count; ++i) numerator += (k7[i] - k6[i]) * (k7[i] - k6[i]);
+            stiff = h * h * numerator / denominator > {_number(_AUTO_STIFFNESS ** 2)};
+        }}
+        if (stiff) {{
+            auto_nonstiff_steps = 0;
+            if (++auto_stiff_steps >= {_AUTO_STIFF_STEPS} * auto_backoff) return auto_use(true);
+        }} else if (++auto_nonstiff_steps >= {_AUTO_ACCURACY_STEPS}) {{
+            auto_stiff_steps = 0;
+        }}
+        return false;
+    }}
+
+    void {name}(double& t, double target{arguments}) {{
+        if (!(target > t)) return;
+        const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));
+        while (t < target - end_epsilon) {{
+            if (auto_exponential) integrate_exponential(t, target{forward});
+            else integrate_dp45(t, target{forward});
+        }}
+        {projection}
+        t = target;
+    }}"""
+
+
+def _mode_jacobian(mode_size: int, on_change: str, *, affine_columns: bool = False,
+                   sparse: bool = False, capacity: str = str(_MODE_CACHE)) -> str:
+    """The finite-difference Jacobian kept per structural mode, shared by native implicit and
+    exponential integration; ``on_change`` drops whatever the caller derived from it.
+
+    With ``affine_columns`` a column is the secant over a unit-scale increment where it agrees with
+    the tangent, which is exact for a state entering affinely, and the other columns are listed in
+    ``implicit_nonaffine`` for ``implicit_refresh_nonaffine`` (``LinearSystem.affine_columns``);
+    with ``sparse`` each mode also keeps its matrix in compressed rows (``implicit_sparse``).
+    Modes live in a ring of ``capacity`` entries found through a map; the oldest is replaced.
+    """
+    tangent = f"{_number(_JACOBIAN_STEP)} * std::max(std::abs(state[j]), 1.0)"
+    if affine_columns:
+        column = f"""    // Column j at (t, state); whether the state enters affinely (LinearSystem._columns).
+    bool implicit_column(double t, const State& state, const State& f0, std::size_t j) {{
+        State probe = state, value{{}}, secant{{}};
+        const double increment = {tangent};
+        probe[j] = state[j] + increment;
+        rhs(t, probe, value);
+        const double wide = std::max(std::abs(state[j]), 1.0);
+        probe[j] = state[j] + wide;
+        rhs(t, probe, secant);
+        bool affine = true;
+        for (std::size_t i = 0; i < state_count; ++i) {{
+            const double slope = (value[i] - f0[i]) / increment;
+            const double chord = (secant[i] - f0[i]) / wide;
+            const double rounding = {_number(4.0 * _UNIT_ROUNDOFF)} * (std::abs(f0[i]) + std::abs(value[i])) / increment;
+            affine = affine && std::abs(chord - slope)
+                <= {_number(_AFFINE_COLUMN_RTOL)} * (std::abs(chord) + std::abs(slope)) + rounding;
+            implicit_jacobian[i * state_count + j] = slope;
+        }}
+        if (affine)
+            for (std::size_t i = 0; i < state_count; ++i)
+                implicit_jacobian[i * state_count + j] = (secant[i] - f0[i]) / wide;
+        return affine;
+    }}
+
+    // Compare the affine columns with one wide secant along a fixed direction; form the Jacobian
+    // again if a held coefficient outside the mode identity changed it (verify_affine).
+    bool implicit_verify_affine(double t, const State& state, const State& f0) {{
+        if (implicit_jacobian.empty()) return false;
+        std::vector<bool> affine(state_count, true);
+        for (std::size_t j : implicit_nonaffine) affine[j] = false;
+        State direction{{}}, probe = state, value{{}};
+        double wide = 1.0;
+        bool any = false;
+        for (std::size_t j = 0; j < state_count; ++j) {{
+            if (!affine[j]) continue;
+            direction[j] = 0.5 + std::fmod({_number(0.6180339887498949)} * static_cast<double>(j + 1), 1.0);
+            wide = std::max(wide, std::abs(state[j]));
+            any = true;
+        }}
+        if (!any) return false;
+        for (std::size_t j = 0; j < state_count; ++j) probe[j] = state[j] + wide * direction[j];
+        rhs(t, probe, value);
+        double difference = 0.0, size = 0.0;
+        for (std::size_t i = 0; i < state_count; ++i) {{
+            double predicted = 0.0;
+{"            for (std::size_t k = implicit_sparse.start[i]; k < implicit_sparse.start[i + 1]; ++k)" + chr(10) + "                predicted += implicit_sparse.value[k] * direction[implicit_sparse.column[k]];" if sparse else "            for (std::size_t j = 0; j < state_count; ++j)" + chr(10) + "                predicted += implicit_jacobian[i * state_count + j] * direction[j];"}
+            const double measured = (value[i] - f0[i]) / wide;
+            difference = std::max(difference, std::abs(measured - predicted));
+            size = std::max({{size, std::abs(measured), std::abs(predicted)}});
+        }}
+        if (difference <= {_number(_PROBE_RTOL)} * size + 1e-300) return false;
+        implicit_linearize(t, state, f0);
+        return true;
+    }}
+
+    // Form again at (t, state) the tangent columns of states which did not enter affinely.
+    bool implicit_refresh_nonaffine(double t, const State& state, const State& f0) {{
+        if (implicit_nonaffine.empty()) return false;
+        State probe = state, value{{}};
+        for (std::size_t j : implicit_nonaffine) {{
+            const double increment = {tangent};
+            probe[j] = state[j] + increment;
+            rhs(t, probe, value);
+            probe[j] = state[j];
+            for (std::size_t i = 0; i < state_count; ++i)
+                implicit_jacobian[i * state_count + j] = (value[i] - f0[i]) / increment;
+        }}
+        {on_change}{"" if not sparse else chr(10) + "        sparse_assign(implicit_sparse, implicit_jacobian, state_count);"}
+        return true;
+    }}
+"""
+        columns = """        implicit_nonaffine.clear();
+        for (std::size_t j = 0; j < state_count; ++j)
+            if (!implicit_column(t, state, f0, j)) implicit_nonaffine.push_back(j);"""
+    else:
+        column = ""
+        columns = f"""        State probe{{}}, value{{}};
+        for (std::size_t j = 0; j < state_count; ++j) {{
+            const double increment = {tangent};
+            probe = state;
+            probe[j] = state[j] + increment;
+            rhs(t, probe, value);
+            for (std::size_t i = 0; i < state_count; ++i)
+                implicit_jacobian[i * state_count + j] = (value[i] - f0[i]) / increment;
+        }}"""
+    extra_member = ""
+    extra_field = ""
+    stored = ""
+    update = ""
+    restore = ""
+    if sparse:
+        extra_member += "\n    SparseMatrix implicit_sparse;"
+        extra_field += " SparseMatrix sparse;"
+        stored += ", implicit_sparse"
+        update += " found->sparse = implicit_sparse;"
+        restore += "\n            implicit_sparse = found->sparse;"
+    if affine_columns:
+        extra_member += "\n    std::vector<std::size_t> implicit_nonaffine;"
+        extra_field += " std::vector<std::size_t> nonaffine;"
+        stored += ", implicit_nonaffine"
+        update += " found->nonaffine = implicit_nonaffine;"
+        restore += "\n            implicit_nonaffine = found->nonaffine;"
+    sparse_build = "\n        sparse_assign(implicit_sparse, implicit_jacobian, state_count);" if sparse else ""
+    return f"""    using StructuralMode = std::array<double, {mode_size}>;
+    std::vector<double> implicit_jacobian;{extra_member}
+    struct ImplicitMode {{ StructuralMode key; std::vector<double> jacobian;{extra_field} }};
+    std::vector<ImplicitMode> implicit_modes;
+    std::map<StructuralMode, std::size_t> implicit_slots;  // mode -> ring position
+    std::size_t implicit_next = 0;
+    StructuralMode implicit_mode{{}};
+    bool implicit_mode_valid = false;
+    std::size_t implicit_epoch = 0;
+
+    ImplicitMode* implicit_find(const StructuralMode& mode) {{
+        const auto slot = implicit_slots.find(mode);
+        return slot == implicit_slots.end() ? nullptr : &implicit_modes[slot->second];
+    }}
+
+    void implicit_store(ImplicitMode&& entry) {{
+        const std::size_t capacity = {capacity};
+        if (implicit_modes.size() < capacity) {{
+            implicit_slots[entry.key] = implicit_modes.size();
+            implicit_modes.push_back(std::move(entry));
+            return;
+        }}
+        ImplicitMode& oldest = implicit_modes[implicit_next];
+        implicit_slots.erase(oldest.key);
+        implicit_slots[entry.key] = implicit_next;
+        oldest = std::move(entry);
+        implicit_next = (implicit_next + 1) % capacity;
+    }}
+
+    void implicit_invalidate() {{
+        implicit_jacobian.clear();
+        {on_change}
+        implicit_modes.clear();
+        implicit_slots.clear();
+        implicit_next = 0;
+        implicit_mode_valid = false;
+        ++implicit_epoch;
+    }}
+{column}
+    void implicit_linearize(double t, const State& state, const State& f0) {{
+        implicit_jacobian.assign(state_count * state_count, 0.0);
+        {on_change}
+        const StructuralMode selected_mode = structural_mode();
+{columns}{sparse_build}
+        implicit_mode = selected_mode;
+        implicit_mode_valid = true;
+        ImplicitMode* found = implicit_find(implicit_mode);
+        if (found == nullptr) {{
+            implicit_store({{implicit_mode, implicit_jacobian{stored}}});
+        }} else {{
+            found->jacobian = implicit_jacobian;{update}
+        }}
+    }}
+
+    void implicit_select(double t, const State& state, const State& f0) {{
+        const StructuralMode selected = structural_mode();
+        if (!implicit_jacobian.empty() && implicit_mode_valid && selected == implicit_mode) return;
+        const ImplicitMode* found = implicit_find(selected);
+        {on_change}
+        if (found == nullptr) {{
+            implicit_linearize(t, state, f0);
+        }} else {{
+            implicit_mode = selected;
+            implicit_mode_valid = true;
+            implicit_jacobian = found->jacobian;{restore}
+        }}
+    }}"""
+
+
 def _implicit_solver(method: str, name: str, arguments: str,
                      dt: str, atol: str, rtol: str, projection: str, *,
                      n_states: int,
@@ -1167,18 +1893,6 @@ def _implicit_solver(method: str, name: str, arguments: str,
 
     group_values = ", ".join("{" + expanded(group) + "}" for group in state_groups)
     interface_values = expanded(interface)
-    select_body = '''const StructuralMode selected = structural_mode();
-        if (!implicit_jacobian.empty() && implicit_mode_valid && selected == implicit_mode) return;
-        auto found = std::find_if(implicit_modes.begin(), implicit_modes.end(),
-            [&](const auto& item) {{ return item.key == selected; }});
-        implicit_factors.clear();
-        if (found == implicit_modes.end()) {{
-            implicit_linearize(t, state, f0);
-        }} else {{
-            implicit_mode = selected;
-            implicit_mode_valid = true;
-            implicit_jacobian = found->jacobian;
-        }}'''
     return f'''
     static constexpr std::size_t implicit_stages = {stages};
     static constexpr std::size_t implicit_size = implicit_stages * state_count;
@@ -1186,7 +1900,6 @@ def _implicit_solver(method: str, name: str, arguments: str,
     static constexpr double implicit_c[implicit_stages] = {{{nodes}}};
     static constexpr double implicit_e0[implicit_stages] = {{{initial}}};
     using ImplicitVector = std::array<double, implicit_size>;
-    using StructuralMode = std::array<double, {mode_size}>;
 
     struct ImplicitGroupFactor {{
         std::vector<std::size_t> index;
@@ -1200,50 +1913,8 @@ def _implicit_solver(method: str, name: str, arguments: str,
         std::vector<std::size_t> interface;
         DenseFactor schur;
     }};
-    std::vector<double> implicit_jacobian;
     std::vector<ImplicitFactor> implicit_factors;
-    struct ImplicitMode {{ StructuralMode key; std::vector<double> jacobian; }};
-    std::vector<ImplicitMode> implicit_modes;
-    StructuralMode implicit_mode{{}};
-    bool implicit_mode_valid = false;
-    std::size_t implicit_epoch = 0;
-
-    void implicit_invalidate() {{
-        implicit_jacobian.clear();
-        implicit_factors.clear();
-        implicit_modes.clear();
-        implicit_mode_valid = false;
-        ++implicit_epoch;
-    }}
-
-    void implicit_linearize(double t, const State& state, const State& f0) {{
-        implicit_jacobian.assign(state_count * state_count, 0.0);
-        implicit_factors.clear();
-        const StructuralMode selected_mode = structural_mode();
-        State probe{{}}, value{{}};
-        for (std::size_t j = 0; j < state_count; ++j) {{
-            const double increment = {_number(_JACOBIAN_STEP)} * std::max(std::abs(state[j]), 1.0);
-            probe = state;
-            probe[j] = state[j] + increment;
-            rhs(t, probe, value);
-            for (std::size_t i = 0; i < state_count; ++i)
-                implicit_jacobian[i * state_count + j] = (value[i] - f0[i]) / increment;
-        }}
-        implicit_mode = selected_mode;
-        implicit_mode_valid = true;
-        auto found = std::find_if(implicit_modes.begin(), implicit_modes.end(),
-            [&](const auto& item) {{ return item.key == implicit_mode; }});
-        if (found == implicit_modes.end()) {{
-            if (implicit_modes.size() >= 64) implicit_modes.erase(implicit_modes.begin());
-            implicit_modes.push_back({{implicit_mode, implicit_jacobian}});
-        }} else {{
-            found->jacobian = implicit_jacobian;
-        }}
-    }}
-
-    void implicit_select(double t, const State& state, const State& f0) {{
-        {select_body}
-    }}
+{_mode_jacobian(mode_size, "implicit_factors.clear();")}
 
     const ImplicitFactor& implicit_factor(double h) {{
         for (const auto& factor : implicit_factors)
@@ -2523,6 +3194,7 @@ class _ModelGenerator:
         self._dynamic_netlist_programs = {}
         self.event_parameter_bindings: dict[str, tuple[bool, str | None]] = {}
         self._runtime_networks = {}
+        self._waveforms: dict[tuple[str, str], str] = {}
         self.equation_bindings = {}
         self.equation_members = {}
         self.equation_references = {}
@@ -3478,8 +4150,8 @@ class _ModelGenerator:
             return self.value(source, source_field)
         return _sum(f"({_number(gain)} * {self.value(out, name)})" for out, name, gain in fanin)
 
-    def _source_equations(self, source, time="t"):
-        """Use the same phase law for generated output stages and initial presets."""
+    def _source_equations(self, source, time="t", *, cached=False):
+        """Share a waveform across stages and sources with the same phase expression."""
         actual = self.runtime.object(source)
         name = getattr(source, "name", None)
         t = _Expression(time, "real")
@@ -3498,8 +4170,14 @@ class _ModelGenerator:
             magnitude = _number(getattr(actual, source.quantity))
             phi = _number(actual.phase(t)) if actual.phase is not None else "0.0"
         theta = f"({_number(actual.w0)} * ({time}) + ({phi}))"
-        wave = (f"std::cos({theta})" if source.phases == 1 else
-                f"Complex{{std::cos({theta}), std::sin({theta})}}")
+        real = source.phases == 1
+        expression = "std::cos(angle)" if real else "Complex{std::cos(angle), std::sin(angle)}"
+        if cached:
+            key = ("double" if real else "Complex", theta)
+            slot = self._waveforms.setdefault(key, f"waveform_{len(self._waveforms)}")
+            wave = f"{slot}.evaluate({theta}, [](double angle) {{ return {expression}; }})"
+        else:
+            wave = expression.replace("angle", theta)
         return {"phi": _Expression(phi, "real"), "theta": _Expression(theta, "real"),
                 source.quantity: _Expression(f"({magnitude}) * {wave}",
                                              "real" if source.phases == 1 else "complex")}
@@ -3556,8 +4234,11 @@ class _ModelGenerator:
         """Render one source's configured native waveform."""
         return [
             f"{self.value(source.output, field)} = {value.code};"
-            for field, value in self._source_equations(source).items()
+            for field, value in self._source_equations(source, cached=True).items()
         ]
+
+    def waveform_members(self) -> list[str]:
+        return [f"LastValue<{kind}> {name}{{}};" for (kind, _), name in self._waveforms.items()]
 
     def ramped_equation_value(self, owner: Any, value: Any) -> Any:
         """Bind a source-like equation value to its optional native ramp function."""
@@ -4897,7 +5578,7 @@ class _ModelGenerator:
         return self.runtime.cached(_InitializationExpression.make(condition, True, self.runtime)).code
 
     def structural_mode_values(
-        self,
+        self, *, ratios: bool = True,
     ) -> tuple[
         tuple[
             Any,
@@ -4906,7 +5587,9 @@ class _ModelGenerator:
         ],
         ...,
     ]:
-        """Return structural values and the solver-check regions that cover them."""
+        """Return structural values and the solver-check regions that cover them; without
+        ``ratios`` only the discrete ones, leaving out continuously varying transformer ratios
+        (``circuit_mode_key``)."""
         modes = []
         for circuit in self.system.circuits:
             with self._netlist_symbols(circuit):
@@ -4938,7 +5621,7 @@ class _ModelGenerator:
                     if value.code in ("true", "false")
                 )
                 coefficient = 0
-                for transformer in circuit.netlist._transformers:
+                for transformer in circuit.netlist._transformers if ratios else ():
                     if transformer.constant is None:
                         ratio = tuple(
                             _Expression.of(value)
@@ -8875,6 +9558,8 @@ class _CppGenerator:
         row_type = f"std::array<double, {len(energy_columns) + 2}>"
         sync_parameter = f", {row_type}* energy_row = nullptr" if energy_on else ""
         native_implicit = isinstance(self.simulation.solver, ImplicitSolver)
+        native_exponential = isinstance(self.simulation.solver, ExponentialSolver)
+        native_auto = isinstance(self.simulation.solver, AutoSolver)
         structure = self.model.linear_structure()
         # A custom model without an assembled partition factors its Newton matrix whole.
         groups, interface = ((), ()) if structure is None else (structure.groups, structure.interface)
@@ -8882,7 +9567,8 @@ class _CppGenerator:
             circuit._structure_plan for circuit in self.system.circuits
             if circuit._structure_plan is not None and circuit._structure_plan.local_to_model.size)
         stiff_fallback = isinstance(self.simulation.solver, FixedStepSolver) and bool(solver_check_plans)
-        uses_implicit_linearization = native_implicit or stiff_fallback
+        uses_implicit_linearization = (native_implicit or stiff_fallback or native_exponential
+                                       or native_auto)
         mode_size = 0
         mode_lines: list[str] = []
         step_check_layout: dict[int, list[int]] = {}
@@ -8903,7 +9589,10 @@ class _CppGenerator:
                     entries.append(f"static_cast<double>({code})")
                 return tuple(range(start, len(entries)))
 
-            for circuit, mode_values, regions in model.structural_mode_values():
+            # An exponential step finds a held ratio that changed by its residual, as the
+            # Python solver does: its modes are the discrete ones.
+            for circuit, mode_values, regions in model.structural_mode_values(
+                    ratios=not (native_exponential or native_auto)):
                 positions = step_check_layout[id(circuit.netlist)] = []
                 region_positions = [[] for _region in regions]
                 for index, value in enumerate(mode_values):
@@ -8972,6 +9661,7 @@ class _CppGenerator:
         if mode_lines:
             methods.append("\n".join(mode_lines))
         methods.extend(model.runtime_network_methods())
+        methods.extend(model.waveform_members())
         methods_text = "\n\n    ".join(method.replace("\n", "\n    ") for method in methods if method)
         circuit_times = [
             f"next_{tag}()"
@@ -8983,10 +9673,21 @@ class _CppGenerator:
         clocks = {name: [generator._clock_time(), *(
             generator._adc_next_values() if generator.adc is not None and generator.adc.clocked
             else [])] for name, generator in continuous.items()}
-        owner_tags = (*(generators[name].tag for name in unit_names), *event_tags)
-        sense = [f"if (sense_{tag}(t)) sync(t);" for tag in owner_tags]
-        actuate = [f"trip_now = actuate_{tag}(t) || trip_now;" for tag in owner_tags]
-        protect = [f"trip_now = protect_{generators[name].tag}(t) || trip_now;" for name in unit_names]
+        due_units = [
+            f"const bool due_{g.tag} = actions_applied || next_{g.tag}() <= t + time_eps;"
+            for g in (generators[name] for name in sampled)
+        ]
+
+        def dispatch(name: str, statement: str) -> str:
+            return f"if (due_{generators[name].tag}) {statement}" if name in sampled else statement
+
+        sense = [*(dispatch(name, f"if (sense_{generators[name].tag}(t)) sync(t);") for name in unit_names),
+                 *(f"if (sense_{tag}(t)) sync(t);" for tag in event_tags)]
+        actuate = [*(dispatch(name, f"trip_now = actuate_{generators[name].tag}(t) || trip_now;")
+                     for name in unit_names),
+                   *(f"trip_now = actuate_{tag}(t) || trip_now;" for tag in event_tags)]
+        protect = [dispatch(name, f"trip_now = protect_{generators[name].tag}(t) || trip_now;")
+                   for name in unit_names]
         adc_calls = {name: call for name, generator in generators.items()
                      if (call := generator.adc_accumulate_call("t"))}
         adc_accumulate = list(adc_calls.values())
@@ -9128,6 +9829,24 @@ class _CppGenerator:
             mode_size=mode_size, groups=groups, interface=interface, accepted=accepted_implicit)
         if implicit:
             solver_code = implicit_solver(solver.method, integration_name)
+        elif native_exponential:
+            solver_code = _exponential_solver(
+                integration_name, integration_args, adaptive_max_step, adaptive_atol, adaptive_rtol,
+                adaptive_safety, raw_projection_call, mode_size=mode_size, accepted=accepted_step)
+        elif native_auto:
+            forward = ", maximum_step" if local_limit else ""
+            solver_code = "\n".join((
+                _exponential_solver(
+                    "integrate_exponential", integration_args, adaptive_max_step, adaptive_atol,
+                    adaptive_rtol, adaptive_safety, "", mode_size=mode_size,
+                    accepted=accepted_step, stop="auto_exponential_step()"),
+                _dp45_solver(
+                    "integrate_dp45", integration_args, adaptive_max_step, adaptive_atol,
+                    adaptive_rtol, adaptive_safety, "", self.simulation.solver._dp,
+                    accepted=accepted_step, stop="auto_dp_step(h, x, y, k6, k7)"),
+                _auto_solver(integration_name, integration_args, forward, raw_projection_call,
+                             self.simulation.solver),
+            ))
         elif fixed:
             step_code = _fixed_step(solver.method, accepted_step)
             if stiff_fallback:
@@ -9160,50 +9879,9 @@ class _CppGenerator:
         t = target;
     }}'''
         else:
-            actual = self.simulation.solver
-            c, a, b, e = actual._c, actual._a, actual._b, actual._e
-            names = tuple(f"k{index + 1}[i]" for index in range(len(c)))
-            stages = []
-            for index in range(1, len(c) - 1):
-                stages += ["            for (std::size_t i = 0; i < state_count; ++i) "
-                           f"x[i] = y[i] + h * ({_weighted_sum(a[index], names)});",
-                           f"            rhs(t + h * {_number(c[index])}, x, k{index + 1});"]
-            solver_code = f'''    void {integration_name}(double& t, double target{integration_args}) {{
-        const double span = target - t;
-        if (span <= 0.0) return;
-        double h = std::isfinite(adaptive_h) ? adaptive_h : span;
-        h = std::min(h, std::min(span, {adaptive_max_step}));
-        State k1{{}}, k2{{}}, k3{{}}, k4{{}}, k5{{}}, k6{{}}, k7{{}}, x{{}}, y1{{}};
-        rhs(t, y, k1);
-        const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));
-        while (t < target - end_epsilon) {{
-            if (t + h > target) h = target - t;
-{chr(10).join(stages)}
-            for (std::size_t i = 0; i < state_count; ++i) y1[i] = y[i] + h * ({_weighted_sum(b, names)});
-            rhs(t + h, y1, k7);
-            double error = 0.0;
-            for (std::size_t i = 0; i < state_count; ++i) {{
-                const double estimate = std::abs(h * ({_weighted_sum(e, names)}));
-                error = std::max(error, estimate / ({adaptive_atol} + {adaptive_rtol} * std::max(std::abs(y[i]), std::abs(y1[i]))));
-            }}
-            if (error <= 1.0 || h <= 1e-15) {{
-                t += h;
-                y = y1;
-                k1 = k7;
-                {accepted_step}
-                double factor = error == 0.0 ? 5.0 : {adaptive_safety} * std::pow(error, -0.14) * std::pow(adaptive_error, 0.08);
-                factor = std::clamp(factor, 0.2, 5.0);
-                adaptive_error = std::max(error, 1e-4);
-                h = std::min(h * factor, {adaptive_max_step});
-            }} else {{
-                ++n_rejected;
-                h *= std::max(0.1, {adaptive_safety} * std::pow(error, -0.25));
-            }}
-        }}
-        adaptive_h = h;
-        {raw_projection_call}
-        t = target;
-    }}'''
+            solver_code = _dp45_solver(
+                integration_name, integration_args, adaptive_max_step, adaptive_atol, adaptive_rtol,
+                adaptive_safety, raw_projection_call, self.simulation.solver, accepted=accepted_step)
         if local_limit:
             solver_code += "\n" + "\n".join([
                 *(f"double solver_maximum_step_{k}() {{ return {value}; }}"
@@ -9276,8 +9954,7 @@ class _CppGenerator:
             if commutation_margins:
                 conduction_sync = "diode_conduction.synchronize(t);"
         adaptive_members = (f'''std::size_t n_rejected = 0;
-    double adaptive_h = {_number(math.nan if self.simulation.solver._h is None else self.simulation.solver._h)};
-    double adaptive_error = {_number(self.simulation.solver._err_prev)};''' if not fixed else "")
+    double adaptive_h = {_number(math.nan if self.simulation.solver._h is None else self.simulation.solver._h)};''' if not fixed else "")
         # The execution backend is deliberately emitted as one TU: whole-program optimisation can
         # inline the configured RHS and remove unused output paths without crossing a library ABI.
         action_times, action_cases = self._actions(model, generators)
@@ -9311,6 +9988,7 @@ class _CppGenerator:
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -9339,6 +10017,7 @@ constexpr double pi = 3.141592653589793238462643383279502884;
 constexpr double time_eps = {_number(TIME_EPS)};
 
 {_RUNTIME_SUPPORT}
+{_LAST_VALUE}
 
 {reference_code}
 
@@ -9351,6 +10030,8 @@ constexpr double time_eps = {_number(TIME_EPS)};
 {_CSV_STREAM}
 
 {_DENSE_SOLVER}
+
+{_phi_functions() if native_exponential or native_auto else ''}
 
 template <std::size_t N> struct RMSWindow {{
     MovingWindow<N> window;
@@ -9652,6 +10333,7 @@ public:
                 }}
                 if (actions_applied) {{ {boundary_call} sync(t); {'implicit_invalidate();' if uses_implicit_linearization else ''} }}
                 {conduction_sync}
+                {' '.join(due_units)}
                 bool trip_now = false;
                 {' '.join(protect)}
                 {'if (trip_now) { ' + boundary_call + ' }' if boundary_call else ''}
@@ -9856,6 +10538,10 @@ class _CppExport(ExportResult):
         return b"".join(lines), "".join(assignments).encode()
 
 
+# Adaptive methods with a native lowering, by ``simulation.solver.method``.
+_NATIVE_ADAPTIVE = {"DP45": DormandPrince45, "exponential": ExponentialSolver, "auto": AutoSolver}
+
+
 @_exporter("cpp")
 def _export_cpp(simulation: Any, out_dir: Path, name: str,
                 variables: tuple[str, ...], reusable: bool) -> ExportResult:
@@ -9868,8 +10554,8 @@ def _export_cpp(simulation: Any, out_dir: Path, name: str,
                  and settings.type == "fixed"
                  and actual.method == settings.method and actual.dt == settings.dt
                  and (not implicit or (actual.rtol, actual.atol) == (settings.rtol, settings.atol)))
-    supported = supported or (_uses_implementation(actual, DormandPrince45)
-                              and settings.type == "adaptive" and settings.method == "DP45"
+    supported = supported or (settings.type == "adaptive"
+                              and _uses_implementation(actual, _NATIVE_ADAPTIVE.get(settings.method, ()))
                               and (actual.rtol, actual.atol, actual.max_step)
                               == (settings.rtol, settings.atol, settings.max_step))
     if not supported:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import tomllib
 from email.parser import Parser
 from itertools import combinations
 from pathlib import Path
+from typing import Iterable
 from zipfile import ZipFile
 
 
@@ -23,7 +25,9 @@ ADDON_DIRECTORIES = {"control": "control", "component": "components", "function"
 
 
 def _matching_files(pattern: str) -> set[Path]:
-    files = {path.relative_to(ROOT) for path in ROOT.glob(pattern) if path.is_file()}
+    # A staged tree installs its own npm packages.
+    files = {path.relative_to(ROOT) for path in ROOT.glob(pattern)
+             if path.is_file() and "node_modules" not in path.parts}
     if not files:
         raise RuntimeError(f"distribution pattern matches no files: {pattern}")
     return files
@@ -149,22 +153,59 @@ def _run_build_steps(project: Path, config: dict) -> None:
         subprocess.run(command, cwd=directory, check=True)
 
 
-def build(output: str | Path, *, isolation: bool = True) -> None:
-    """Build every declared wheel and source archive sequentially."""
+def build(output: str | Path, *, isolation: bool = True, names: Iterable[str] | None = None,
+          sdist: bool = True) -> None:
+    """Build the declared distributions, or those named, sequentially: each wheel, and its
+    source archive unless ``sdist`` is false."""
     distributions, _, staged = _build_plan()
     destination = Path(output).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    for name, config in distributions.items():
+    for name in distributions if names is None else names:
+        config = distributions[name]
         package_output = destination / name
         package_output.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f"peslite-{name}-") as temporary:
             project = _stage(config, staged[name], Path(temporary) / name)
             _run_build_steps(project, config)
             command = [sys.executable, "-m", "build", "--outdir", str(package_output)]
+            if not sdist:
+                command.append("--wheel")
             if not isolation:
                 command.append("--no-isolation")
             command.append(str(project))
             subprocess.run(command, check=True)
+
+
+def dependencies(name: str) -> tuple[list[str], list[str]]:
+    """Return ``name`` and the PESLite distributions it requires, directly or not, dependencies
+    first, and the names of the other packages they require."""
+    distributions = _manifest()[1]
+    chain, packages = [], []
+
+    def visit(current: str) -> None:
+        if current in chain:
+            return
+        if current not in distributions:
+            raise KeyError(f"unknown distribution {current!r}; expected {sorted(distributions)}")
+        with (ROOT / distributions[current]["project"]).open("rb") as handle:
+            declared = tomllib.load(handle)["project"].get("dependencies", [])
+        for requirement in declared:
+            required = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower()
+            required = re.sub(r"[._-]+", "-", required)
+            if required in distributions:
+                visit(required)
+            elif required not in packages:
+                packages.append(required)
+        chain.append(current)
+
+    visit(name)
+    return chain, packages
+
+
+def data_files(names: Iterable[str]) -> set[Path]:
+    """Return the files outside the package that the named distributions install."""
+    distributions = _manifest()[1]
+    return set().union(*(_configured_files(distributions[name]) for name in names))
 
 
 def _installed_path(name: str) -> str:
@@ -215,6 +256,7 @@ def check(directory: str | Path = "dist") -> None:
         ],
         "peslite-gui": [
             "peslite/gui/legacy_yaml.py",
+            "peslite/gui/browser.py",
             "peslite/gui/host.py",
             "peslite/gui/service.py",
             "peslite/gui/web_service.py",

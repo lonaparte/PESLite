@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 
 import peslite
-from peslite.assembly.syntax import ConfigError
-from peslite.assembly.system import Plant
+from peslite.assembly.syntax import ConfigError, from_dict
+from peslite.assembly.system import ConverterRuntime, Plant
 from peslite.components.bridge import PWMAveragingModel, ThreePhaseBridge
 from peslite.components.pwm import ZOH, carrier_position
 from peslite.solver.model import Bag, Model
@@ -412,3 +412,23 @@ def test_a_window_open_before_a_new_run_uses_the_start_values(gfl, tmp_path):
     for result in (shifted, plain):
         assert result.ctrl["vsc.vdc_pu"][0] == pytest.approx(1.0, abs=0.01)
         assert result.ctrl["vsc.vac_pu"][0] == pytest.approx(1.0, abs=0.02)
+
+
+def test_a_sampled_unit_acts_only_at_its_own_boundaries(monkeypatch, tmp_path):
+    """Interleaved units sense at their own boundaries, including coincident edges."""
+    from test_cpp_switched import _interleaved
+
+    params = from_dict(_interleaved(3, t_end=0.0004))
+    sensed = []
+    sense = ConverterRuntime.sense
+
+    def counted(unit, t, plant):
+        sensed.append((unit.name, t))
+        return sense(unit, t, plant)
+
+    monkeypatch.setattr(ConverterRuntime, "sense", counted)
+    peslite.Simulation(params).run(out_dir=tmp_path / "due")
+    times = {time for _, time in sensed}
+    assert {name for name, _ in sensed} == set(params.units)
+    assert len(sensed) < 2 * len(times)
+    assert len(sensed) == len(set(sensed))

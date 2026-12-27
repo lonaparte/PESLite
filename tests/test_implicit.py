@@ -10,7 +10,7 @@ from scipy.linalg import expm
 import peslite
 from conftest import EXAMPLES
 from peslite.solver import AdaptiveSolver, AutoSolver, ConfigError, DormandPrince45, FixedStepSolver, make_solver
-from peslite.solver.integrators import (ImplicitSolver, LinearSystem, ModeJacobian, Structure,
+from peslite.solver.integrators import (ExponentialSolver, ImplicitSolver, LinearSystem, ModeJacobian, Structure,
                                         _Factor, _ShiftFactor, _TABLEAUX, _increment, integrator,
                                         linear_system)
 
@@ -51,7 +51,7 @@ def test_implicit_methods_have_their_design_order(method, order):
 
 
 @pytest.mark.parametrize("lists", [False, True])
-def test_auto_reuses_dp45_without_constructing_an_unused_implicit_solver(lists):
+def test_auto_reuses_dp45_on_nonstiff_systems(lists):
     class Oscillator:
         def rhs_list(self, t, y):
             return [y[1], -4.0 * y[0]]
@@ -67,7 +67,7 @@ def test_auto_reuses_dp45_without_constructing_an_unused_implicit_solver(lists):
     expected = DormandPrince45(rtol=1e-8, atol=1e-11)(rhs, 0.0, 0.5, y0)
     np.testing.assert_array_equal(actual.y, expected.y)
     assert actual.n_rhs == expected.n_rhs
-    assert solver.switches == 0 and "_implicit" not in vars(solver)
+    assert solver.switches == 0 and solver._exponential.n_rhs == 0
 
 
 def test_auto_switches_for_stiffness_and_returns_when_the_dynamics_change():
@@ -81,19 +81,19 @@ def test_auto_switches_for_stiffness_and_returns_when_the_dynamics_change():
 
     solver = AutoSolver(rtol=1e-8, atol=1e-11)
     result = solver(rhs, 0.0, 0.05, np.array([2.0]))
-    assert solver.stiff and solver.switches == 1
+    assert solver.exponential and solver.switches == 1
     assert result.n_rhs == calls < 3000
     np.testing.assert_allclose(result.y, [math.cos(0.05)], rtol=1e-8, atol=1e-10)
     rate = 1.0
     solver.parameters_changed()
     for k in range(6):
         result = solver(rhs, 0.05 + k * 0.02, 0.05 + (k + 1) * 0.02, result.y)
-    assert not solver.stiff and solver.switches == 2
+    assert not solver.exponential and solver.switches == 2
     assert result.n_rhs == calls
     np.testing.assert_allclose(result.y, [math.cos(0.17)], rtol=1e-8, atol=1e-10)
 
 
-def test_auto_keeps_the_implicit_solver_on_a_stiff_cable(tmp_path):
+def test_auto_uses_exponential_steps_on_a_stiff_cable(tmp_path):
     params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **QUIET, **{
         "simulation.t_end": 0.002,
         "simulation.energy_check": "off",
@@ -106,7 +106,7 @@ def test_auto_keeps_the_implicit_solver_on_a_stiff_cable(tmp_path):
     })
     simulation = peslite.Simulation(params)
     result = simulation.run(out_dir=tmp_path)
-    assert simulation.solver.stiff and simulation.solver.switches == 1
+    assert simulation.solver.exponential and simulation.solver.switches == 1
     assert result.n_rhs < 2400
 
 
@@ -242,6 +242,47 @@ def test_exact_circuit_block_retains_continuous_control_feedback(form):
     np.testing.assert_allclose(
         linear.J[np.ix_(other_states, circuit_states)], feedback, rtol=1e-8, atol=1e-10
     )
+
+
+@pytest.mark.parametrize("example", sorted(path.stem for path in EXAMPLES.glob("*.pes")))
+def test_exact_circuit_blocks_match_the_rhs_jacobian(example):
+    """Netlist matrices are in netlist state order; placement must map them, transforms included.
+    Each advertised column covers every row of its circuit."""
+    model = peslite.System(peslite.load(EXAMPLES / f"{example}.pes", **QUIET)).model
+    for y in (model.get_initial_values(),
+              model.get_initial_values() + np.linspace(0.5, 2.0, model.n_states)):
+        f0 = model.rhs(0.0, y)
+        for states, matrix, exact, _skipped in model.linear_blocks():
+            states = np.asarray(states, dtype=int)
+            exact = np.asarray(exact, dtype=int)
+            position = {int(state): column for column, state in enumerate(states)}
+            for state in exact:
+                step = 1e-6 * max(1.0, abs(y[state]))
+                unit = np.eye(1, model.n_states, state)[0] * step
+                forward = (model.rhs(0.0, y + unit) - f0) / step
+                backward = (f0 - model.rhs(0.0, y - unit)) / step
+                scale = max(np.abs(forward).max(), np.abs(backward).max(), 1.0)
+                if np.abs(forward - backward).max() > 1e-6 * scale:
+                    continue  # a switching boundary: one-sided derivatives differ
+                np.testing.assert_allclose(np.asarray(matrix)[:, position[state]], forward[states],
+                                           rtol=1e-6, atol=1e-6 * scale)
+
+
+
+def test_partial_netlist_keeps_the_branch_voltage_derivative():
+    params = peslite.load(EXAMPLES / "buck-example.pes", **{
+        "units.converter.bridge.model": "averaging",
+    })
+    model = peslite.System(params).model
+    y = model.get_initial_values().copy()
+    y[:2] = [12.0, 1.0]
+    linear = linear_system(model)
+    linear.ensure(model.rhs, 0.0, y, model.rhs(0.0, y).copy())
+    numerical = np.column_stack([
+        (model.rhs(0.0, y + delta).copy() - model.rhs(0.0, y - delta)) / 2e-5
+        for delta in np.eye(y.size) * 1e-5
+    ])
+    np.testing.assert_allclose(linear.J, numerical, rtol=1e-6, atol=1e-5)
 
 
 @pytest.mark.parametrize("method", ["trapezoidal", "radau"])

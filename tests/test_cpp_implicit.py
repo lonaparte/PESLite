@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import peslite
-from peslite.assembly.cpp import _implicit_solver
+from peslite.assembly.cpp import _implicit_solver, _mode_jacobian
 from conftest import EXAMPLES
 from test_cpp_export import _compiler, _final_csv, _run_generated
 
@@ -18,6 +18,13 @@ def test_native_implicit_factor_assembles_only_required_blocks():
     )
     assert "stage_entry" in source
     assert "std::vector<double> matrix(n * n)" not in source
+
+
+def test_native_modes_are_found_by_their_values_on_every_target():
+    """No hash of std::size_t width, which has 32 bits in WebAssembly, stands for a mode."""
+    source = _mode_jacobian(2, "")
+    assert "std::map<StructuralMode, std::size_t> implicit_slots;" in source
+    assert "hash" not in source
 
 
 def test_native_radau_group_interface_matches_python(tmp_path):
@@ -122,9 +129,32 @@ def test_native_export_traces_amplitude_normalised_pll(tmp_path):
     _compare_native(params, tmp_path, rtol=1e-10, atol=1e-11)
 
 
+@pytest.mark.parametrize(("case", "options", "stiff"), [
+    ("gfl", {"simulation.t_end": 0.005, "simulation.solver.rtol": 1e-8,
+             "simulation.solver.atol": 1e-10}, False),
+    ("cable-gfl", {"simulation.t_end": 0.002, "simulation.solver.rtol": 1e-4,
+                   "simulation.solver.atol": 1e-6, "elements.cable1.sections": 8,
+                   "elements.cable1.length_km": 5.0}, True),
+])
+def test_native_auto_matches_python(case, options, stiff, tmp_path):
+    params = peslite.load(EXAMPLES / f"{case}-example.pes", **{
+        "simulation.solver.type": "adaptive", "simulation.solver.method": "auto",
+        "simulation.solver.linearisations": 0, "simulation.progress.enable": 0,
+        "simulation.energy_check": "off", "simulation.output.states": True, **options,
+    })
+    simulation = peslite.Simulation(params)
+    simulation.run(out_dir=tmp_path / "probe")
+    assert simulation.solver.exponential is stiff and simulation.solver.switches == int(stiff)
+    # Cross-backend differences must stay within 1% of the requested step tolerances.
+    _compare_native(params, tmp_path, rtol=simulation.solver.rtol * 0.01,
+                    atol=simulation.solver.atol * 0.01)
+    text = (tmp_path / "native" / "peslite.cpp").read_text(encoding="utf-8")
+    assert "integrate_exponential" in text and "integrate_dp45" in text
+
+
 def test_native_export_keeps_python_adaptive_methods_explicit(tmp_path):
     params = peslite.load(EXAMPLES / "gfl-example.pes", **{
-        "simulation.solver.type": "adaptive", "simulation.solver.method": "auto",
+        "simulation.solver.type": "adaptive", "simulation.solver.method": "BDF",
     })
     with pytest.raises(TypeError, match="supported solver"):
         peslite.export(params, "cpp", tmp_path / "unsupported")

@@ -1,0 +1,11 @@
+{
+  "name": "@peslite/web",
+  "private": true,
+  "version": "0.6.0",
+  "description": "Versions of the npm packages the PESLite web edition downloads in the browser (packages/web_site.toml names where from); Node uses them in tests.",
+  "type": "module",
+  "dependencies": {
+    "@bjorn3/browser_wasi_shim": "0.4.2",
+    "@yowasp/clang": "22.0.0-git20695-13"
+  }
+}

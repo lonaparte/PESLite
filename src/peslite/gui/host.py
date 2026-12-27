@@ -13,10 +13,20 @@ import sys
 import threading
 from collections import deque
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
+from ..cli import case_name
+from ..defaults import DEFAULT_OUTPUT_DIRECTORY
 from .preview_cache import PreviewLayoutCache
 from .workspace import Workspace, WorkspaceError
+
+# How much of a run's log a host keeps for the page, in characters.
+LOG_CHARACTERS = 30000
+
+
+def results_directory(model: Path) -> str:
+    """Where a plain run of a model writes its results, relative to the workspace."""
+    return f"{DEFAULT_OUTPUT_DIRECTORY}/{case_name(model)}"
 
 
 def _debug_model(workspace: Workspace, path: Path, plan: Any) -> tuple[Path, str]:
@@ -27,9 +37,24 @@ def _debug_model(workspace: Workspace, path: Path, plan: Any) -> tuple[Path, str
     if not model.is_absolute():
         model = path.parent / model
     model = model.resolve()
-    if not model.is_relative_to(workspace.root) or model.suffix != ".pes":
+    if not model.is_relative_to(workspace.root) or model.suffix.lower() != ".pes":
         raise WorkspaceError("the debug model must be a .pes file inside the workspace")
     return model, model.relative_to(workspace.root).as_posix()
+
+
+def _addons(workspace: Workspace, model: str, trusted: bool) -> bool:
+    """Whether a model has project addons, which only a request that trusts them may import."""
+    addons = workspace.has_project_addons(model)
+    if addons and not trusted:
+        raise WorkspaceError("project-local PESaddons execute Python code; explicit trust is required")
+    return addons
+
+
+def run_options(params: Mapping[str, Any]) -> dict[str, Any]:
+    """The options of a run request, as ``SimulationProcess`` takes them."""
+    return {"trust_addons": params.get("trustAddons") is True, "action": params.get("action"),
+            "finding": params.get("finding"), "skip_events": params.get("skipEvents") is True,
+            "loop_options": params.get("loopOptions")}
 
 
 def _native_preview(text: str, path: Path) -> dict[str, Any]:
@@ -49,6 +74,16 @@ def _native_preview(text: str, path: Path) -> dict[str, Any]:
             "diagnostics": diagnostics, "source": text}
 
 
+class Run(NamedTuple):
+    """One validated run request: its CLI arguments, its model's workspace path, whether that
+    model has project addons, and the results directory of a plain run."""
+
+    arguments: list[str]
+    model: str
+    addons: bool
+    results: str | None
+
+
 class SimulationProcess:
     """Launch the existing PESLite CLI, with bounded output and cancellation."""
 
@@ -57,20 +92,21 @@ class SimulationProcess:
         self.python = python
         self.process: subprocess.Popen | None = None
         self.path = ""
+        self.results: str | None = None
         self.log: deque[str] = deque(maxlen=300)
         self._lock = threading.RLock()
 
-    def command(self, name: str, *, trust_addons: bool = False,
-                action: str | None = None, finding: str | None = None,
-                skip_events: bool = False,
-                loop_options: Mapping[str, Any] | None = None) -> list[str]:
-        """Validate one run request and return its CLI command."""
+    def plan(self, name: str, *, trust_addons: bool = False,
+             action: str | None = None, finding: str | None = None,
+             skip_events: bool = False,
+             loop_options: Mapping[str, Any] | None = None) -> Run:
+        """Validate one run request."""
         suffixes = {".json"} if action is not None else {".pes", ".pesdbg"}
         path = self.workspace.path(name, suffixes=suffixes)
         if not path.is_file():
             raise WorkspaceError("select an existing simulation, debug plan, or debug report")
-        model = path
-        command = [self.python, "-m", "peslite.cli"]
+        results = None
+        arguments = []
         if action is not None:
             if action not in {"zoom", "loops"}:
                 raise WorkspaceError(f"unknown debug run action: {action}")
@@ -79,20 +115,21 @@ class SimulationProcess:
                     or path.name != "report.json"):
                 raise WorkspaceError("debug actions require a PESLite debug report")
             model = Path(report.get("model", {}).get("path", "")).resolve()
-            if (not model.is_relative_to(self.workspace.root) or model.suffix != ".pes"
+            if (not model.is_relative_to(self.workspace.root) or model.suffix.lower() != ".pes"
                     or not model.is_file()):
                 raise WorkspaceError("the debug report model is outside the workspace")
-            expected = self.workspace.root / "output" / model.stem / "debug" / path.parent.name
-            if path.parent != expected:
+            from ..addons.functions.debug import debug_root
+            history = debug_root(model, self.workspace.root / DEFAULT_OUTPUT_DIRECTORY)
+            if path.parent != history / path.parent.name:
                 raise WorkspaceError("the report is not in this model's debug history")
             model_name = model.relative_to(self.workspace.root).as_posix()
-            command.extend(("debug", action, str(model), path.parent.name))
+            arguments.extend(("debug", action, str(model), path.parent.name))
             if action == "zoom" and finding:
                 if not isinstance(finding, str):
                     raise WorkspaceError("the debug finding must be text")
-                command.extend(("--finding", finding))
+                arguments.extend(("--finding", finding))
             if action == "loops" and skip_events:
-                command.append("--skip-events")
+                arguments.append("--skip-events")
             if action == "loops":
                 if loop_options is not None and not isinstance(loop_options, Mapping):
                     raise WorkspaceError("loop options must be a mapping")
@@ -104,7 +141,7 @@ class SimulationProcess:
                         or any(not isinstance(stage, str) or not stage for stage in stages):
                     raise WorkspaceError("loop stages must be nonempty text")
                 for stage in stages:
-                    command.extend(("--stage", stage))
+                    arguments.extend(("--stage", stage))
                 flags = {
                     "at": "--at", "period": "--period", "step": "--step",
                     "periods": "--periods", "overshoot": "--overshoot",
@@ -116,34 +153,33 @@ class SimulationProcess:
                 for key, flag in flags.items():
                     value = options.get(key)
                     if value is not None:
-                        command.extend((flag, str(value)))
-        elif path.suffix == ".pesdbg":
+                        arguments.extend((flag, str(value)))
+        elif path.suffix.lower() == ".pesdbg":
             from ..addons.functions.debug import read_debug_plan
-            plan = read_debug_plan(path)
-            model, model_name = _debug_model(self.workspace, path, plan)
-            command.extend(("debug", str(model), "--plan", str(path)))
+            model, model_name = _debug_model(self.workspace, path, read_debug_plan(path))
+            arguments.extend(("debug", str(model), "--plan", str(path)))
         else:
-            model_name = name
-            command.append(str(path))
-        if self.workspace.has_project_addons(model_name) and not trust_addons:
-            raise WorkspaceError("project-local PESaddons execute Python code; explicit trust is required")
-        return command
+            model_name, results = name, results_directory(path)
+            arguments.append(str(path))
+        return Run(arguments, model_name, _addons(self.workspace, model_name, trust_addons), results)
 
-    def start(self, name: str, *, trust_addons: bool = False,
-              action: str | None = None, finding: str | None = None,
-              skip_events: bool = False,
-              loop_options: Mapping[str, Any] | None = None) -> dict:
-        command = self.command(name, trust_addons=trust_addons, action=action,
-                               finding=finding, skip_events=skip_events,
-                               loop_options=loop_options)
+    def _command(self, run: Run) -> list[str]:
+        return [self.python, "-m", "peslite.cli", *run.arguments]
+
+    def command(self, name: str, **options: Any) -> list[str]:
+        """Validate one run request and return its CLI command."""
+        return self._command(self.plan(name, **options))
+
+    def start(self, name: str, **options: Any) -> dict:
+        run = self.plan(name, **options)
         with self._lock:
             if self.process is not None and self.process.poll() is None:
                 raise WorkspaceError("another simulation is already running")
             self.log.clear()
-            self.path = name
+            self.path, self.results = name, run.results
             # Use the normal CLI, its default output directory and addon discovery.
             self.process = subprocess.Popen(
-                command,
+                self._command(run),
                 cwd=self.workspace.root, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, errors="replace", bufsize=1,
@@ -163,8 +199,8 @@ class SimulationProcess:
         with self._lock:
             process = self.process
             return {"running": bool(process is not None and process.poll() is None),
-                    "exitCode": process.poll() if process else None,
-                    "path": self.path, "log": "".join(self.log)[-30000:]}
+                    "exitCode": process.poll() if process else None, "path": self.path,
+                    "results": self.results, "log": "".join(self.log)[-LOG_CHARACTERS:]}
 
     def stop(self) -> dict:
         with self._lock:
@@ -193,12 +229,23 @@ class Host:
             return {"files": self.files.tree(name)}
         if method == "file.read":
             return self.files.read(name)
+        if method == "file.bytes":
+            return {"data": self.files.download(name)}
+        if method == "file.zip":
+            return {"data": self.files.zip(name)}
+        if method == "workspace.active":
+            # The document to show first: none, the page starts at the file list.
+            return {"path": ""}
+        if method == "workspace.remember":
+            # The page's choices last as long as the page here.
+            return {}
         if method == "csv.read":
             return self.files.csv(name, offset=int(params.get("offset", 0)),
                                   stride=int(params.get("stride", 1)),
                                   limit=int(params.get("limit", 1000)),
                                   byte_offset=(int(params["byteOffset"])
-                                               if params.get("byteOffset") is not None else None))
+                                               if params.get("byteOffset") is not None else None),
+                                  mark=params.get("mark"))
         if method == "summary.read":
             return self.files.summary(name)
         if method == "json.read":
@@ -211,13 +258,7 @@ class Host:
             from ..addons.functions.debug import parse_debug_text, prepare_debug
             plan = parse_debug_text(text, target)
             model, model_name = _debug_model(self.files, target, plan)
-            if self.files.has_project_addons(model_name):
-                if params.get("trustAddons") is not True:
-                    raise WorkspaceError(
-                        "project-local PESaddons execute Python code; explicit trust is required"
-                    )
-                from ..assembly.addons import register_project
-                register_project(model)
+            _addons(self.files, model_name, params.get("trustAddons") is True)
             from ..assembly.syntax import _load_case
             configured, _interface = _load_case(model)
             prepared = prepare_debug(configured, plan, directory=target.parent)
@@ -252,29 +293,18 @@ class Host:
             from ..assembly.syntax import is_native_source
             if is_native_source(text):
                 return _native_preview(text, target)
-            if params.get("trustAddons") is True and self.files.has_project_addons(name):
+            if params.get("trustAddons") is True:
                 from ..assembly.addons import register_project
                 # A workspace may place PESaddons next to a nested model or at
                 # the workspace root. Both locations require the same approval.
-                if (self.files.root / "PESaddons").is_dir():
-                    register_project(self.files.root / "workspace.pes")
+                register_project(self.files.root / "workspace.pes")
                 register_project(target)
             from .legacy_yaml import preview as legacy_yaml_preview
             return legacy_yaml_preview(text, target)
         if method == "run.command":
-            return {"command": self.runs.command(
-                name, trust_addons=params.get("trustAddons") is True,
-                action=params.get("action"), finding=params.get("finding"),
-                skip_events=params.get("skipEvents") is True,
-                loop_options=params.get("loopOptions"),
-            )}
+            return {"command": self.runs.command(name, **run_options(params))}
         if method == "run.start":
-            return self.runs.start(
-                name, trust_addons=params.get("trustAddons") is True,
-                action=params.get("action"), finding=params.get("finding"),
-                skip_events=params.get("skipEvents") is True,
-                loop_options=params.get("loopOptions"),
-            )
+            return self.runs.start(name, **run_options(params))
         if method == "run.stop":
             return self.runs.stop()
         if method == "run.status":
@@ -282,17 +312,26 @@ class Host:
         raise WorkspaceError(f"unknown GUI operation: {method}")
 
 
+def answer(host: Host, method: Any, params: Any) -> dict[str, Any]:
+    """Answer one request in the envelope of every host: its result, or its error with the
+    HTTP status of its kind."""
+    try:
+        return {"ok": True, "result": host.dispatch(method, params)}
+    except (KeyError, ValueError, OSError, TypeError) as exc:
+        return {"ok": False, "error": str(exc), "status": getattr(exc, "status", 400)}
+    except Exception as exc:
+        # Do not disclose Python tracebacks or filesystem internals to the page.
+        print(f"[peslite-gui] unexpected {type(exc).__name__}: {exc}", file=sys.stderr)
+        return {"ok": False, "error": "internal frontend error", "status": 500}
+
+
 def invoke(root: str | Path, request: dict[str, Any]) -> dict:
     """One-shot JSON bridge used by the VS Code extension host process."""
+    host = Host(root)
     try:
-        host = Host(root)
-        try:
-            result = host.dispatch(request["method"], request.get("params") or {})
-        finally:
-            host.close()
-        return {"ok": True, "result": result}
-    except (WorkspaceError, KeyError, ValueError, OSError, TypeError) as exc:
-        return {"ok": False, "error": str(exc)}
+        return answer(host, request.get("method"), request.get("params") or {})
+    finally:
+        host.close()
 
 
 def main(argv: list[str] | None = None) -> int:

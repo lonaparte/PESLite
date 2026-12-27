@@ -3,12 +3,17 @@ import { createPESPreview, emptyLayout, parsePES } from '../../preview/index.js'
 import type {
   GraphEdge, GraphNode, PESModel, PreviewLayout, SourceLocation,
 } from '../../preview/types.js';
-import { closePreviewSession, request, subscribe, inVSCode } from './transport';
+import { closePreviewSession, features, request, subscribe } from './transport';
+import type { Engine, Progress } from './transport';
 import type {
   CsvResponse, DebugOperation, DebugPreview, DebugReport, PreviewResponse, RunStatus, TextFile,
   TreeEntry,
 } from './transport';
 import { Waveform } from './Waveform';
+import logo from './assets/logo-horizontal-shizhu-transparent.svg?raw';
+
+// The horizontal logo, bricks and letters aligned, in the palette's logo color for the theme in use.
+const LOGO = logo.replace(/fill="#[0-9A-Fa-f]{6}"/g, 'fill="currentColor"');
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -22,8 +27,53 @@ function debugReport(document: unknown): DebugReport | null {
   if (candidate.schema !== 'peslite.debug/v1' || !Array.isArray(candidate.findings)) return null;
   return document as DebugReport;
 }
+/** Save base64 data, as hosts send file contents, as a download. */
+async function saveBytes(name: string, data: string, type = 'application/octet-stream'): Promise<void> {
+  // The browser decodes the data off this thread.
+  const url = URL.createObjectURL(await (await fetch(`data:${type};base64,${data}`)).blob());
+  const link = document.createElement('a');
+  link.href = url; link.download = name;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+/** Rows of a CSV: from its start, or those after `data`, which a read before returned. */
+async function readCsv(path: string, stride: number, data?: CsvResponse): Promise<CsvResponse> {
+  const next = await request<CsvResponse>('csv.read', {
+    path, stride, limit: 1200, offset: data?.nextOffset ?? 0,
+    byteOffset: data?.nextByteOffset, mark: data?.mark,
+  });
+  return data ? { ...next, rows: [...data.rows, ...next.rows].slice(-8000) } : next;
+}
+/** The rows a followed CSV gained, or, after a new run started it over, the CSV from the start. */
+async function follow(path: string, data: CsvResponse, stride: number): Promise<CsvResponse> {
+  try {
+    const next = await readCsv(path, stride, data);
+    return next.nextByteOffset !== data.nextByteOffset ? next : data;
+  } catch {
+    return readCsv(path, stride).catch(() => data);
+  }
+}
+function megabytes(bytes: number): string {
+  return (bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0);
+}
+
+/** Downloads and compiles the host reports, such as the web edition's first visit. */
+function ProgressStrip() {
+  const [progress, setProgress] = useState<Progress | null>(null);
+  useEffect(() => features.onProgress(setProgress), []);
+  if (!progress?.detail) return null;
+  const share = progress.total ? Math.min(1, (progress.done || 0) / progress.total) : null;
+  const failed = progress.stage === 'error';
+  return <div className={'progress-strip' + (failed ? ' failed' : '')} role={failed ? 'alert' : 'status'}>
+    <span>{progress.stage === 'download' ? `Downloading ${progress.detail}` : progress.detail}
+      {share !== null && ` · ${megabytes(progress.done || 0)} / ${megabytes(progress.total!)} MB`}</span>
+    {share !== null && <span className="meter"><span style={{ width: `${share * 100}%` }} /></span>}
+  </div>;
+}
+
 function FileTree({ directory, current, onOpen, stamp }: {
-  directory: string; current: string; onOpen: (path: string) => void; stamp: number;
+  directory: string; current: string; onOpen: (path: string) => void;
+  stamp: number;
 }) {
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [expanded, setExpanded] = useState<string[]>([]);
@@ -36,12 +86,15 @@ function FileTree({ directory, current, onOpen, stamp }: {
   }, [directory, stamp]);
   return <div className="tree-list">
     {entries.map(entry => <div key={entry.path}>
-      <button className={'tree-entry ' + (entry.path === current ? 'active' : '')}
-        onClick={() => entry.directory ? setExpanded(old => old.includes(entry.path)
-          ? old.filter(item => item !== entry.path) : [...old, entry.path]) : onOpen(entry.path)}>
-        <span aria-hidden="true">{entry.directory ? expanded.includes(entry.path) ? '▾' : '▸' : '◇'}</span>
-        {entry.name}
-      </button>
+      <div className="tree-row">
+        <button className={'tree-entry ' + (entry.path === current ? 'active' : '')}
+          aria-expanded={entry.directory ? expanded.includes(entry.path) : undefined}
+          onClick={() => entry.directory ? setExpanded(old => old.includes(entry.path)
+            ? old.filter(item => item !== entry.path) : [...old, entry.path]) : onOpen(entry.path)}>
+          <span aria-hidden="true">{entry.directory ? expanded.includes(entry.path) ? '▾' : '▸' : '◇'}</span>
+          {entry.name}
+        </button>
+      </div>
       {entry.directory && expanded.includes(entry.path) &&
         <FileTree directory={entry.path} current={current} onOpen={onOpen} stamp={stamp} />}
     </div>)}
@@ -167,9 +220,11 @@ export function App() {
   const [layout, setLayout] = useState<PreviewLayout>(emptyLayout());
   const [selected, setSelected] = useState<Selection | null>(null);
   const [error, setError] = useState('');
+  const [sourceLine, setLocation] = useState<(SourceLocation & { path: string }) | null>(null);
   const [stamp, setStamp] = useState(0);
   const [run, setRun] = useState<RunStatus | null>(null);
-  const pendingRun = useRef(false);
+  const runningRef = useRef(false);
+  runningRef.current = !!run?.running;
   const [stride, setStride] = useState(1);
   const [showOutput, setShowOutput] = useState(false);
   const [trustAddons, setTrustAddons] = useState(false);
@@ -177,6 +232,9 @@ export function App() {
   const [loopOptions, setLoopOptions] = useState({
     stage: '', at: '', period: '', step: '', periods: '', overshoot: '', settlingBand: '',
   });
+  const [engine, setEngine] = useState<Engine>('auto');
+  // On a phone the file list and the document take turns on the screen.
+  const [filesOpen, setFilesOpen] = useState(true);
   const activePath = useRef(path);
   activePath.current = path;
   const kind = path.toLowerCase().endsWith('.csv') ? 'csv'
@@ -187,47 +245,60 @@ export function App() {
   const isPes = !!path && kind === 'pes';
   const isDebug = !!path && kind === 'debug';
   const report = debugReport(jsonDocument);
+  const pageFiles = features.files === 'page';
+  const fileRef = useRef(file);
+  fileRef.current = file;
 
-  const open = useCallback(async (name: string) => {
+  // Counts opens: one that another overtook while it loaded is not shown.
+  const opening = useRef(0);
+  const open = useCallback(async (selectedPath: string) => {
+    if (!selectedPath) return;
+    const turn = ++opening.current;
     try {
       setError('');
-      const selectedPath = name || (await request<{ path: string }>('workspace.active')).path;
-      if (!selectedPath) return;
-      setPath(selectedPath); setSelected(null); setPreview(null);
-      setDebugPreview(null);
-      setShowOutput(false); setComparison(null);
-      if (selectedPath.endsWith('.csv')) {
-        setCsv(await request<CsvResponse>('csv.read', {
-          path: selectedPath, offset: 0, stride: 1, limit: 1200,
-        }));
-        setStride(1); setSummary(null); setJsonDocument(null); setFile(null); setText('');
-        setLayout(emptyLayout());
-      } else if (selectedPath.endsWith('summary.json')) {
-        setSummary(await request<{ summary: unknown; simulationFile: string | null }>(
-          'summary.read', { path: selectedPath }));
-        setCsv(null); setJsonDocument(null); setFile(null); setText('');
-        setLayout(emptyLayout());
-      } else if (selectedPath.endsWith('.json')) {
-        const result = await request<{ document: unknown }>('json.read', { path: selectedPath });
-        setJsonDocument(result.document);
-        setCsv(null); setSummary(null); setFile(null); setText('');
-        setLayout(emptyLayout());
+      const extension = selectedPath.toLowerCase();
+      let csvData = null, summaryData = null, document = null, content = null;
+      let saved = emptyLayout();
+      if (extension.endsWith('.csv')) {
+        csvData = await readCsv(selectedPath, 1);
+      } else if (extension.endsWith('summary.json')) {
+        summaryData = await request<{ summary: unknown; simulationFile: string | null }>(
+          'summary.read', { path: selectedPath });
+      } else if (extension.endsWith('.json')) {
+        document = (await request<{ document: unknown }>('json.read', { path: selectedPath })).document;
       } else {
-        const [content, saved] = await Promise.all([
-          request<TextFile>('file.read', { path: selectedPath }),
-          selectedPath.toLowerCase().endsWith('.pes')
-            ? request<{ layout: PreviewLayout }>('preview.layout.load', { path: selectedPath })
-            : Promise.resolve({ layout: emptyLayout() }),
-        ]);
-        setFile(content); setText(content.text);
-        setLayout(saved.layout);
-        setCsv(null); setSummary(null); setJsonDocument(null);
+        content = await request<TextFile>('file.read', { path: selectedPath });
+        if (extension.endsWith('.pes')) {
+          saved = (await request<{ layout: PreviewLayout }>('preview.layout.load', { path: selectedPath })).layout;
+        }
       }
-    } catch (problem) { setError(message(problem)); }
+      if (turn !== opening.current) return;
+      void request('workspace.remember', { path: selectedPath }).catch(() => {});
+      setFilesOpen(false);
+      setLocation(null); setPath(selectedPath); setSelected(null); setPreview(null); setDebugPreview(null);
+      setShowOutput(false); setComparison(null); setStride(1);
+      setCsv(csvData); setSummary(summaryData); setJsonDocument(document);
+      setFile(content); setText(content?.text ?? ''); setLayout(saved);
+    } catch (problem) { if (turn === opening.current) setError(message(problem)); }
+  }, []);
+
+  /** Shows what the open file holds now, including external changes. */
+  const reload = useCallback(() => {
+    const current = fileRef.current;
+    if (!current) return;
+    request<TextFile>('file.read', { path: current.path }).then(content => {
+      if (fileRef.current === current && content.version !== current.version) {
+        setFile(content); setText(content.text);
+      }
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
-    if (inVSCode) void open('');
+    // The host names the document to show first and the engine chosen before, if it keeps them.
+    void request<{ path: string; engine?: Engine }>('workspace.active').then(active => {
+      if (features.engines.some(item => item.id === active.engine)) setEngine(active.engine!);
+      return open(active.path);
+    }).catch(problem => setError(message(problem)));
     return subscribe(event => {
       if (event.path === activePath.current) {
         setText(event.text);
@@ -236,8 +307,26 @@ export function App() {
   }, [open]);
 
   useEffect(() => {
+    // Other programs may change the open file (a folder of the user's): coming back to the page
+    // shows what it holds now.
+    if (!pageFiles) return;
+    window.addEventListener('focus', reload);
+    return () => window.removeEventListener('focus', reload);
+  }, [pageFiles, reload]);
+
+  useEffect(() => {
     window.addEventListener('pagehide', closePreviewSession);
     return () => window.removeEventListener('pagehide', closePreviewSession);
+  }, []);
+
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (features.pageWorkspace && runningRef.current) {
+        event.preventDefault(); event.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
   }, []);
 
   useEffect(() => {
@@ -269,16 +358,22 @@ export function App() {
   }, [isDebug, file?.path, text, trustAddons]);
 
   useEffect(() => {
-    const poll = () => request<RunStatus>('run.status').then(setRun).catch(() => {});
+    // An unchanged status keeps its object, so that only news draws the page again.
+    const poll = () => request<RunStatus>('run.status').then(next => setRun(old =>
+      old && JSON.stringify(old) === JSON.stringify(next) ? old : next)).catch(() => {});
     poll();
-    const timer = setInterval(poll, 1600);
+    // Follow a run closely, so that its end shows at once; otherwise look now and then.
+    const timer = setInterval(poll, run?.running ? 400 : 1600);
     return () => clearInterval(timer);
-  }, []);
+  }, [run?.running]);
 
   useEffect(() => {
-    if (pendingRun.current && run?.exitCode != null) setStamp(v => v + 1);
-    pendingRun.current = !!run?.running;
-  }, [run]);
+    // The file list follows a run's results as they appear, and shows them all at its end.
+    setStamp(v => v + 1);
+    if (!run?.running) return;
+    const timer = setInterval(() => setStamp(v => v + 1), 2000);
+    return () => clearInterval(timer);
+  }, [run?.running]);
 
   // Continue reading existing or growing files even when the simulator runs
   // in another process. Byte cursors avoid rescanning previously plotted rows.
@@ -286,16 +381,10 @@ export function App() {
     if (!path.toLowerCase().endsWith('.csv') || !csv || !autoRefresh) return;
     let active = true;
     const timer = setInterval(() => {
-      request<CsvResponse>('csv.read', {
-        path, offset: csv.nextOffset, byteOffset: csv.nextByteOffset,
-        stride, limit: 1200,
-      }).then(next => {
-        if (!active) return;
-        setCsv(current => current && current.nextByteOffset === csv.nextByteOffset &&
-          current.nextOffset === csv.nextOffset &&
-          (next.rows.length || next.nextByteOffset !== current.nextByteOffset)
-          ? { ...next, rows: [...current.rows, ...next.rows].slice(-8000) } : current);
-      }).catch(() => {});
+      void follow(path, csv, stride).then(next => {
+        // Only if nothing else changed the view meanwhile.
+        if (active && next !== csv) setCsv(current => current === csv ? next : current);
+      });
     }, 1500);
     return () => { active = false; clearInterval(timer); };
   }, [path, csv?.nextByteOffset, csv?.nextOffset, stride, autoRefresh]);
@@ -305,18 +394,10 @@ export function App() {
     let active = true;
     const timer = setInterval(() => {
       const previous = comparison;
-      request<CsvResponse>('csv.read', {
-        path: previous.path, offset: previous.data.nextOffset,
-        byteOffset: previous.data.nextByteOffset, stride, limit: 1200,
-      }).then(next => {
-        if (!active) return;
-        setComparison(current => current && current.path === previous.path &&
-          current.data.nextByteOffset === previous.data.nextByteOffset &&
-          (next.rows.length || next.nextByteOffset !== current.data.nextByteOffset)
-          ? { path: current.path,
-              data: { ...next, rows: [...current.data.rows, ...next.rows].slice(-8000) } }
-          : current);
-      }).catch(() => {});
+      void follow(previous.path, previous.data, stride).then(next => {
+        if (active && next !== previous.data) setComparison(current =>
+          current === previous ? { path: previous.path, data: next } : current);
+      });
     }, 1500);
     return () => { active = false; clearInterval(timer); };
   }, [comparison?.path, comparison?.data.nextByteOffset, comparison?.data.nextOffset,
@@ -324,19 +405,10 @@ export function App() {
 
   async function loadCsv(more: boolean, nextStride = stride) {
     try {
-      const response = await request<CsvResponse>('csv.read', {
-        path, offset: more ? csv?.nextOffset || 0 : 0,
-        byteOffset: more ? csv?.nextByteOffset : undefined,
-        stride: nextStride, limit: 1200,
-      });
-      setCsv(more && csv ? { ...response, rows: [...csv.rows, ...response.rows].slice(-8000) }
-        : response);
+      setCsv(await readCsv(path, nextStride, more && csv ? csv : undefined));
       setStride(nextStride);
       if (comparison) {
-        const other = await request<CsvResponse>('csv.read', {
-          path: comparison.path, offset: 0, limit: 1200, stride: nextStride,
-        });
-        setComparison({ path: comparison.path, data: other });
+        setComparison({ path: comparison.path, data: await readCsv(comparison.path, nextStride) });
       }
     } catch (problem) { setError(message(problem)); }
   }
@@ -347,19 +419,22 @@ export function App() {
       path.replace(/[^/]*$/, 'plant.csv'));
     if (!candidate) return;
     try {
-      const other = await request<CsvResponse>('csv.read', {
-        path: candidate, offset: 0, stride, limit: 1200,
-      });
-      setComparison({ path: candidate, data: other });
+      setComparison({ path: candidate, data: await readCsv(candidate, stride) });
       setError('');
+    } catch (problem) { setError(message(problem)); }
+  }
+
+  /** Downloads a file, or with `archive` a directory as a ZIP archive of that name. */
+  async function download(name: string, archive?: string) {
+    try {
+      const { data } = await request<{ data: string }>(archive ? 'file.zip' : 'file.bytes', { path: name });
+      await saveBytes(archive ?? name.split('/').pop()!, data, archive ? 'application/zip' : undefined);
     } catch (problem) { setError(message(problem)); }
   }
 
   async function startRun(params: Record<string, unknown>) {
     const start = async (trusted: boolean) => {
-      const status = await request<RunStatus>('run.start', { ...params, trustAddons: trusted });
-      pendingRun.current = true;
-      setRun(status);
+      setRun(await request<RunStatus>('run.start', { ...params, trustAddons: trusted, engine }));
     };
     try {
       setError(''); setShowOutput(true);
@@ -378,7 +453,10 @@ export function App() {
   }
 
   async function reveal(location: SourceLocation, sourcePath = path) {
-    if (inVSCode) {
+    if (pageFiles) {
+      if (sourcePath !== path) await open(sourcePath);
+      setLocation({ ...location, path: sourcePath });
+    } else {
       try { await request('editor.reveal', { path: sourcePath, line: location.line, column: location.column }); }
       catch (problem) { setError(message(problem)); }
     }
@@ -386,30 +464,51 @@ export function App() {
 
   return <div className="app">
     <header className="top-bar">
-      <div className="identity"><strong>PESLite</strong><span>Workspace</span></div>
+      <div className="identity">{pageFiles && <button className="files-toggle"
+        aria-pressed={filesOpen} onClick={() => setFilesOpen(value => !value)}>☰ Files</button>}
+        <span className="logo" role="img" aria-label="PESLite"
+          dangerouslySetInnerHTML={{ __html: LOGO }} /></div>
       <div className="header-actions">
+        {features.engines.length > 0 && <label className="engine" title={features.engineHint}>Engine
+          <select value={engine} onChange={(event: { target: { value: string } }) => {
+            const value = event.target.value as Engine;
+            setEngine(value);
+            void request('workspace.remember', { engine: value }).catch(() => {});
+          }}>
+            {features.engines.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+          </select></label>}
         {(isPes || isDebug) && <><button title="Load project-local Python addons only after explicit trust"
           onClick={() => { if (window.confirm('Allow this workspace to execute local PESaddons Python code during preview and simulation?')) setTrustAddons(true); }}
           disabled={trustAddons}>{trustAddons ? 'Addons trusted' : 'Trust addons'}</button>
-          <button onClick={execute} disabled={!!run?.running}>▶ Run</button>
+          <button className="primary" onClick={execute} disabled={!!run?.running}>▶ Run</button>
           <button disabled={!run?.running} onClick={() =>
             request('run.stop').then(() => setShowOutput(true)).catch(problem => setError(message(problem)))}>■ Stop</button></>}
       </div>
     </header>
-    <div className="workspace-body">
-      {!inVSCode && <aside className="sidebar">
+    <ProgressStrip />
+    <div className={'workspace-body' + (filesOpen ? ' files-open' : '')}>
+      {pageFiles && <aside className="sidebar">
         <div className="sidebar-title"><strong>FILES</strong>
           <button onClick={() => setStamp(v => v + 1)} title="Refresh">↻</button></div>
-        <FileTree directory="" current={path} onOpen={value => void open(value)} stamp={stamp} />
+        <FileTree directory="" current={path} onOpen={value => void open(value)}
+          stamp={stamp} />
+        {features.pageWorkspace && <div className="sidebar-footer">
+          <button onClick={() => void download('', 'peslite-workspace.zip')}>Download workspace</button>
+          <p className="hint">PESLite runs in this browser; your files and results stay here.</p>
+        </div>}
       </aside>}
       <main className="content">
         <div className="document-bar">
-          <strong>{path || (inVSCode ? 'Select a .pes document in the editor' : 'Select a file')}</strong>
+          <strong>{path || (pageFiles ? 'Select a file' : 'Select a .pes document in the editor')}
+            {sourceLine?.path === path && ` · line ${sourceLine.line}, column ${sourceLine.column}`}
+          </strong>
+          {pageFiles && !!path && <div className="document-actions">
+            <button onClick={() => void download(path)}>Download</button>
+          </div>}
         </div>
         {error && <div className="error-bar" role="alert">{error}
           <button onClick={() => setError('')}>Dismiss</button></div>}
         {(isPes || isDebug) && file && <>
-          <div className="editor-layout only-diagram">
             <GraphPane
               path={debugPreview?.modelPath || path}
               text={debugPreview?.modelText || text}
@@ -426,7 +525,6 @@ export function App() {
                 id: entity.id, view, kind: selectedKind,
               })}
               onSource={location => void reveal(location, debugPreview?.modelPath || path)} />
-          </div>
           {isDebug && debugPreview && <section className="inspector">
             <div className="section-header"><h3>Debug overlay · {debugPreview.modelPath}</h3></div>
             <p className="hint">{debugPreview.operations.length} operations · {debugPreview.sources.length} sources · {Object.keys(debugPreview.probes).length} probes · {debugPreview.analyses.length} analyses · {debugPreview.checks.length} checks</p>
@@ -436,10 +534,7 @@ export function App() {
               <button onClick={() => setSelected(null)}>Close</button></div>
           </section>}
         </>}
-        {!!path && kind === 'text' && file && !inVSCode && <section className="source-pane">
-          <h3>File</h3>
-          <pre>{text}</pre>
-        </section>}
+        {kind === 'text' && file && <section className="results"><pre>{text}</pre></section>}
         {!!path && kind === 'csv' && csv && <section className="results">
           <div className="result-controls"><strong>{path}</strong>
             <label>Downsample <select value={stride} onChange={(event: { target: { value: string } }) => void loadCsv(false, Number(event.target.value))}>
@@ -503,7 +598,12 @@ export function App() {
           <p>Select a .pes file to inspect its circuit and run it. CSV and JSON results can be opened without rerunning.</p></div>}
         {run && (run.running || run.log || showOutput) && <section className="run-output">
           <div className="section-header"><h3>CLI · {run.running ? 'running' : `exit ${run.exitCode ?? '—'}`}</h3>
-            <button onClick={() => setShowOutput(!showOutput)}>{showOutput ? 'Hide' : 'Show'}</button></div>
+            <div className="document-actions">
+              {pageFiles && !run.running && run.results && <button onClick={() =>
+                void download(run.results!, `${run.results!.split('/').pop()}-results.zip`)}>
+                Download results</button>}
+              <button onClick={() => setShowOutput(!showOutput)}>{showOutput ? 'Hide' : 'Show'}</button>
+            </div></div>
           {showOutput && <pre>{run.log || 'Starting PESLite...'}</pre>}
         </section>}
       </main>
