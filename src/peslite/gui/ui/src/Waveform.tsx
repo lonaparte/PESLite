@@ -58,7 +58,7 @@ export function Waveform({ data, comparison }: {
       // The palette's properties for the theme in use (see preview/palette.ts).
       const style = getComputedStyle(element);
       const color = (name: string) => style.getPropertyValue(`--pes-${name}`).trim();
-      ctx.fillStyle = color('card');
+      ctx.fillStyle = color('surface-content');
       ctx.fillRect(0, 0, width, height);
       const box = { left: 62, top: 14, right: width - 16, bottom: height - 34 };
       let lower = Infinity;
@@ -76,7 +76,7 @@ export function Waveform({ data, comparison }: {
         (xRange[1] - xRange[0] || 1) * (box.right - box.left);
       const ty = (y: number) => box.bottom - (y - minY) /
         (maxY - minY) * (box.bottom - box.top);
-      ctx.fillStyle = color('text-muted');
+      ctx.fillStyle = color('text-secondary');
       ctx.strokeStyle = color('border');
       ctx.font = '11px system-ui';
       ctx.textAlign = 'right';
@@ -90,7 +90,7 @@ export function Waveform({ data, comparison }: {
         const x = box.left + i * (box.right - box.left) / 5;
         ctx.fillText((xRange[0] + i * (xRange[1] - xRange[0]) / 5).toPrecision(4), x, height - 13);
       }
-      const colors = ['accent', 'info', 'success', 'warning', 'error', 'text-muted'];
+      const colors = ['accent', 'info', 'success', 'warning', 'error', 'text-secondary'];
       visible.forEach((trace, index) => {
         ctx.strokeStyle = color(colors[index % colors.length]);
         ctx.setLineDash(Math.floor(index / colors.length) % 2 ? [6, 3] : []);
@@ -111,7 +111,7 @@ export function Waveform({ data, comparison }: {
         ctx.stroke();
       });
       if (cursor) {
-        ctx.strokeStyle = color('text-muted');
+        ctx.strokeStyle = color('text-secondary');
         ctx.setLineDash([4, 4]);
         ctx.beginPath(); ctx.moveTo(cursor.x, box.top);
         ctx.lineTo(cursor.x, box.bottom); ctx.stroke();

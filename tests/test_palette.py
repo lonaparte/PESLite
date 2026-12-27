@@ -26,28 +26,29 @@ def test_both_themes_name_the_same_colors():
     light, dark = PALETTE["light"], PALETTE["dark"]
     assert set(PALETTE) == {"light", "dark"} and light.keys() == dark.keys()
     for theme in (light, dark):
-        # A value is a color, or names the color of this theme that it shares.
         for value in theme.values():
-            assert (re.fullmatch(r"#[0-9A-F]{6}", value)
-                    or re.fullmatch(r"#[0-9A-F]{6}", theme[value])), value
+            assert re.fullmatch(r"#[0-9A-F]{6}", value), value
 
 
 def test_the_palette_holds_the_brand_colors():
-    """The day and night colors of the PESLite brand sheet (lonaparte/brand, peslite/palette.png)."""
-    roles = ("background", "card", "border", "text", "text-muted", "accent", "accent-wash",
-             "error", "warning", "success", "info")
+    """The day and night interface colors in lonaparte/brand, peslite/ui/tokens.json."""
+    roles = ("surface-frame", "surface-content", "border", "text", "text-secondary",
+             "accent", "on-accent", "error", "warning", "success", "info")
     assert [PALETTE["light"][role] for role in roles] == [
-        "#F8F5F0", "#FFFEF9", "#E4DFD7", "#1D1B1C", "#856D72", "#63071C", "#ECE2DF",
+        "#F8F5F0", "#FFFFFF", "#E4DFD7", "#1D1B1C", "#856D72", "#63071C", "#F8F5F0",
         "#A5441B", "#815F25", "#1A6840", "#1661AB"]
     assert [PALETTE["dark"][role] for role in roles] == [
-        "#1D1B1C", "#2C2C2C", "#3B3A3E", "#F8F5F0", "#BDAEAD", "#F0A1A8", "#3B2E30",
+        "#1A1A1A", "#1D1B1C", "#3B3A3E", "#F8F5F0", "#BDAEAD", "#F0A1A8", "#1D1B1C",
         "#F9723D", "#FCC307", "#3CB371", "#93B5CF"]
 
 
 def test_colors_are_defined_only_in_the_palette():
     for path in STYLED:
         assert path.is_file(), path
-        assert not COLOR.search(path.read_text(encoding="utf-8")), path
+        text = path.read_text(encoding="utf-8")
+        assert not COLOR.search(text), path
+        used = re.findall(r"var\(--pes-([\w-]+)\)", text)
+        assert set(used) <= PALETTE["light"].keys(), path
 
 
 def test_readme_logos_are_in_the_repository():

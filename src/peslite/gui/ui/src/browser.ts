@@ -8,7 +8,7 @@
  * starts on the first run and can be reused by later runs. Nothing is uploaded: the page only
  * downloads its own files.
  */
-import { channel } from './channel';
+import { channel } from './channel.ts';
 import type { JsonObject, RunStatus } from './transport';
 
 export type Engine = 'auto' | 'wasm' | 'python';
@@ -137,7 +137,15 @@ export class BrowserRuntime {
     this.current = worker;
     this.reusable = prepared.fresh ? null : engine;
     this.status = { ...this.status, path: prepared.path, results: prepared.results };
-    worker.onmessage = ({ data }: MessageEvent) => void this.receive(worker, data);
+    // A run completes only after the workspace has acknowledged its last result batch.
+    let pending = Promise.resolve();
+    worker.onmessage = ({ data }: MessageEvent) => {
+      pending = pending.then(() => this.receive(worker, data)).catch(error => {
+        if (worker !== this.current) return;
+        this.append(`error: ${data.type === 'output' ? 'results could not be written: ' : ''}${error.message}`);
+        this.finish(worker, 1);
+      });
+    };
     worker.onerror = (event: ErrorEvent) => {
       event.preventDefault();
       this.append(`error: ${event.message || 'the run worker stopped unexpectedly'}`);
@@ -160,8 +168,7 @@ export class BrowserRuntime {
       this.host.postMessage({method: 'run.export', params: {path: data.path}, port: data.port}, [data.port]);
     } else if (data?.type === 'output') {
       // Results arrive as the run writes them, as on the desktop, where they grow on disk.
-      this.requests.send('output.write', { appends: data.appends, deleted: data.deleted })
-        .catch(error => this.append(`error: results could not be written: ${(error as Error).message}`));
+      await this.requests.send('output.write', { appends: data.appends, deleted: data.deleted });
     } else if (data?.type === 'failed') {
       this.append(`error: Python could not start: ${data.error}`);
       this.finish(worker, 1);
@@ -169,13 +176,10 @@ export class BrowserRuntime {
       let exitCode = data.exitCode;
       if (data.finish) {
         // The workspace host reports a compiled run from its summary, as the command line does.
-        try {
-          const report = await this.requests.send<{ exitCode: number; log: string }>('run.finish', data.finish);
-          this.append(report.log.trimEnd());
-          exitCode = report.exitCode;
-        } catch (error) {
-          this.append(`error: ${(error as Error).message}`);
-        }
+        const report = await this.requests.send<{ exitCode: number; log: string }>('run.finish', data.finish);
+        if (worker !== this.current) return;
+        this.append(report.log.trimEnd());
+        exitCode = report.exitCode;
       }
       this.finish(worker, typeof exitCode === 'number' ? exitCode : 1, this.reusable);
     }

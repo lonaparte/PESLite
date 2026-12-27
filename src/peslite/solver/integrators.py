@@ -1693,7 +1693,8 @@ _EXPONENTIAL_ORDER = 3  # exprb32 uses phi_1, phi_2 and phi_3
 _EXPONENTIAL_CACHE = 8
 # A correction bounded below this fraction of the smallest tolerance is neither formed nor added.
 _NEGLIGIBLE_CORRECTION = 1e-3
-_TIME_DIFFERENCE = 1.5e-8
+# An interior Gauss node avoids sampling the same phase at whole multiples of a period.
+_DRIFT_NODE = 0.5 - math.sqrt(3.0) / 6.0
 _AFFINE_COLUMN_RTOL = 1e-7
 # Python pays about one microsecond-scale dispatch per NumPy product whatever its size; in
 # multiply-adds that is this many, which the choice between the Taylor action (many small
@@ -1862,7 +1863,7 @@ class ExponentialSolver(_Advancing):
         self.linear.affine_columns = True
         self._h: float | None = None
         self._dense: "OrderedDict[tuple[float, bytes], list[NDArray[np.float64]]]" = OrderedDict()
-        self._steady = False  # the last formed time derivative was zero
+        self._steady = False  # the last interior time probe saw no change
         self.n_rhs = 0
         self.n_steps = 0
         self.n_rejected = 0
@@ -1871,8 +1872,9 @@ class ExponentialSolver(_Advancing):
         self.scaled_norm = 0.0
 
     def parameters_changed(self) -> None:
-        """Forget Jacobians after a parameter event; phi matrices are kept by the matrix they are of."""
+        """A parameter event can change both the Jacobian and the time dependence."""
         self.linear.invalidate()
+        self._steady = False
 
     def _phi(self, J: NDArray[np.float64], h: float,
              vectors: Sequence[Optional[NDArray[np.float64]]]) -> NDArray[np.float64]:
@@ -1899,12 +1901,19 @@ class ExponentialSolver(_Advancing):
 
     def _drift(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64],
                h: float) -> Optional[NDArray[np.float64]]:
-        """The explicit time derivative of ``f`` at ``(t, y)``, or ``None`` where it is zero."""
-        delta = (t + min(h, _TIME_DIFFERENCE * max(abs(t), h))) - t
-        drift = (f(t + delta, y) - f0) / delta
+        """Differentiate the quadratic through the start, an interior point and the end at fixed y.
+
+        A local slope and the endpoint alone can both miss a whole oscillation. The interior
+        sample also detects held inputs without another evaluation at the end.
+        """
+        c = _DRIFT_NODE
+        change = f(t + c * h, y) - f0
         self.n_rhs += 1
-        self._steady = not np.any(drift)
-        return None if self._steady else drift
+        self._steady = not np.any(change)
+        if self._steady:
+            return None
+        self.n_rhs += 1
+        return (change / c - c * (f(t + h, y) - f0)) / ((1 - c) * h)
 
     def _step(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64],
               h: float, first: bool = False) -> tuple[NDArray[np.float64], float]:

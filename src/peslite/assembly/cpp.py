@@ -51,12 +51,11 @@ from ..solver.signals import DelayedSignal, TableSignal
 from ..solver.integrators import (AutoSolver, DormandPrince45, ExponentialSolver, FixedStepSolver,
                                   ImplicitSolver, TABLEAUS, _AFFINE_COLUMN_RTOL, _AUTO_ACCURACY_STEPS,
                                   _AUTO_BACKOFF_LIMIT, _AUTO_STIFF_STEPS, _AUTO_STIFFNESS,
-                                  _EXPONENTIAL_CACHE,
+                                  _DRIFT_NODE, _EXPONENTIAL_CACHE,
                                   _EXPONENTIAL_ORDER, _JACOBIAN_STEP, _MAX_SPLITS, _MODE_CACHE,
                                   _NEGLIGIBLE_CORRECTION, _NEWTON_ITERATIONS, _NEWTON_SCALE,
                                   _PHI_SCALED_NORM, _PHI_TERMS, _PROBE_RTOL, _STABILITY_HALF_DISK,
-                                  _TABLEAUX, _TAYLOR_THETA, _THETA_MAX, _TIME_DIFFERENCE,
-                                  _UNIT_ROUNDOFF)
+                                  _TABLEAUX, _TAYLOR_THETA, _THETA_MAX, _UNIT_ROUNDOFF)
 from ..solver.model import _dependency_plan, _record_fields, commutation_tolerance
 from ..solver.netlist import (Element as NetlistElement, Mode, Netlist, Topology,
                               _Degenerate, _FLOAT_RTOL, _MARGIN_RTOL, _MAX_PATTERNS,
@@ -1416,7 +1415,7 @@ def _exponential_solver(name: str, arguments: str, max_step: str, atol: str, rto
     struct ExponentialDense {{ double h = 0.0; std::vector<double> jacobian; std::array<std::vector<double>, 4> phi; }};
     PhiWork<state_count> exponential_work;
     std::array<ExponentialDense, {_EXPONENTIAL_CACHE}> exponential_dense{{}};
-    bool exponential_steady = false;  // the last formed time derivative was zero
+    bool exponential_steady = false;  // the last interior time probe saw no change
     bool exponential_exact = true;  // the last step needed no correction
     double exponential_scaled_norm = 0.0;  // h ||J||_1 of the last step
     std::size_t exponential_dense_used = 0, exponential_dense_next = 0;
@@ -1459,18 +1458,17 @@ def _exponential_solver(name: str, arguments: str, max_step: str, atol: str, rto
         }}
     }}
 
-    // The explicit time derivative at (t, y); whether it is nonzero (ExponentialSolver._drift).
+    // Differentiate the same quadratic at fixed y as ExponentialSolver._drift.
     bool exponential_drift(double t, double h, const State& f0, State& drift) {{
-        State probe{{}};
-        const double delta = (t + std::min(h, {_number(_TIME_DIFFERENCE)} * std::max(std::abs(t), h))) - t;
-        rhs(t + delta, y, probe);
-        bool varying = false;
-        for (std::size_t i = 0; i < state_count; ++i) {{
-            drift[i] = (probe[i] - f0[i]) / delta;
-            varying = varying || drift[i] != 0.0;
-        }}
-        exponential_steady = !varying;
-        return varying;
+        constexpr double c = {_number(_DRIFT_NODE)};
+        rhs(t + c * h, y, drift);
+        exponential_steady = drift == f0;
+        if (exponential_steady) return false;
+        State end{{}};
+        rhs(t + h, y, end);
+        for (std::size_t i = 0; i < state_count; ++i)
+            drift[i] = ((drift[i] - f0[i]) / c - c * (end[i] - f0[i])) / ((1.0 - c) * h);
+        return true;
     }}
 
     void {name}(double& t, double target{arguments}) {{
@@ -1479,6 +1477,7 @@ def _exponential_solver(name: str, arguments: str, max_step: str, atol: str, rto
         double h = std::min(std::isfinite(adaptive_h) ? adaptive_h : span, {max_step});
         State f0{{}}, drift{{}}, first{{}}, stage{{}}, nonlinear{{}}, correction{{}};
         rhs(t, y, f0);
+        if (!implicit_mode_valid) exponential_steady = false;
         implicit_select(t, y, f0);
         double refreshed_at = std::numeric_limits<double>::quiet_NaN();
         const double end_epsilon = 1e-15 * std::max(1.0, std::abs(target));

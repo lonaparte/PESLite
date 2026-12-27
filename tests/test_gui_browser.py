@@ -169,6 +169,44 @@ def test_a_webassembly_run_is_reported_from_its_summary_as_the_command_line_repo
             host.dispatch("run.finish", wrong)
 
 
+def test_browser_run_waits_for_result_writes_and_reports_failures(tmp_path):
+    node = shutil.which("node")
+    if not node or subprocess.run([node, "--experimental-transform-types", "--version"],
+                                  capture_output=True).returncode:
+        pytest.skip("Node.js with TypeScript support is required for the browser runtime")
+    check = tmp_path / "writes.mjs"
+    check.write_text(f"""
+import assert from "node:assert/strict";
+import {{ setImmediate }} from "node:timers/promises";
+globalThis.document = {{ baseURI: "http://localhost/", querySelector: () => null }};
+const workers = [];
+globalThis.Worker = class {{
+  constructor() {{ workers.push(this); }}
+  postMessage({{ id, method }}) {{
+    if (method === "output.write") this.write = id;
+    else if (method) this.onmessage({{data: {{id, ok: true, result: {{}}}}}});
+  }}
+  terminate() {{}}
+}};
+const {{ BrowserRuntime }} = await import({json.dumps((WEB.parent / "ui/src/browser.ts").as_uri())});
+const runtime = new BrowserRuntime();
+for (const ok of [false, true]) {{
+  await runtime.request("run.start", {{ path: "test.pes" }});
+  const host = workers[0], run = workers.at(-1);
+  run.onmessage({{data: {{type: "output", appends: {{}}, deleted: []}}}});
+  run.onmessage({{data: {{type: "done", exitCode: 0}}}});
+  await setImmediate();
+  assert.equal((await runtime.request("run.status", {{}})).running, true);
+  host.onmessage({{data: {{id: host.write, ok, error: "write failed"}}}});
+  await setImmediate();
+  const status = await runtime.request("run.status", {{}});
+  assert.equal(status.exitCode, ok ? 0 : 1);
+  assert.equal(status.log.includes("write failed"), !ok);
+}}
+""", encoding="utf-8")
+    subprocess.run([node, "--experimental-transform-types", str(check)], check=True, timeout=30)
+
+
 def test_results_reach_the_workspace_in_batches_while_a_run_writes_them(tmp_path):
     node = shutil.which("node")
     if node is None:

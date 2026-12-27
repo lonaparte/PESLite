@@ -10,10 +10,8 @@ import type {
   TreeEntry,
 } from './transport';
 import { Waveform } from './Waveform';
-import logo from './assets/logo-horizontal-shizhu-transparent.svg?raw';
-
-// The horizontal logo, bricks and letters aligned, in the palette's logo color for the theme in use.
-const LOGO = logo.replace(/fill="#[0-9A-Fa-f]{6}"/g, 'fill="currentColor"');
+import logo from './assets/lockup-horizontal-transparent.svg';
+import darkLogo from './assets/lockup-horizontal-dark-transparent.svg';
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -466,8 +464,10 @@ export function App() {
     <header className="top-bar">
       <div className="identity">{pageFiles && <button className="files-toggle"
         aria-pressed={filesOpen} onClick={() => setFilesOpen(value => !value)}>☰ Files</button>}
-        <span className="logo" role="img" aria-label="PESLite"
-          dangerouslySetInnerHTML={{ __html: LOGO }} /></div>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcSet={darkLogo} />
+          <img className="logo" src={logo} alt="PESLite" height="32" />
+        </picture></div>
       <div className="header-actions">
         {features.engines.length > 0 && <label className="engine" title={features.engineHint}>Engine
           <select value={engine} onChange={(event: { target: { value: string } }) => {

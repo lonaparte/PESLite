@@ -1,15 +1,9 @@
 import PALETTE from './palette.json' with { type: 'json' };
 
-/** PESLite's colors, defined only in palette.json beside this file: a light and a dark theme. */
-
-
 type Theme = typeof PALETTE.light;
 
-/** A palette value in CSS: a color, or the property of the color it names. */
-const css = (value: string) => value.startsWith('#') ? value : `var(--pes-${value})`;
-
 function properties(theme: Theme): string {
-  return Object.entries(theme).map(([name, value]) => `--pes-${name}:${css(value)};`).join('');
+  return Object.entries(theme).map(([name, value]) => `--pes-${name}:${value};`).join('');
 }
 
 /**

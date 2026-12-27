@@ -53,6 +53,41 @@ def _exponential(tree, rtol=1e-6, **solver):
     return from_dict(tree)
 
 
+@pytest.mark.parametrize("cycles", [1, 2, 5])
+def test_periodic_forcing_is_resolved_inside_a_step(cycles):
+    """At a cosine peak both the initial slope and the change over whole periods vanish."""
+    solver = ExponentialSolver(rtol=1e-6, atol=1e-9)
+    end = cycles / 50
+    omega = 2 * math.pi * 50
+    solver.advance(lambda t, y: -y / 0.01, -end, 0.0, np.zeros(1))
+    solver.parameters_changed()
+    result = solver.advance(lambda t, y: (100 * math.cos(omega * t) - y) / 0.01,
+                            0.0, end, np.zeros(1))
+    expected = 100 * (1 - math.exp(-end / 0.01)) / (1 + (omega * 0.01) ** 2)
+    assert result.y[0] == pytest.approx(expected, rel=2e-6)
+
+
+@pytest.mark.long
+def test_exponential_grid_current_matches_the_analytic_solution(tmp_path):
+    from test_cpp_export import _compiler, _final_csv, _run_generated
+
+    compiler = _compiler()
+    if compiler is None:
+        pytest.skip("no C++17 compiler installed")
+    params = _exponential({
+        "base": {"s_base": 1000, "v_ll_rms": 230, "f0": 50},
+        "buses": {"node": {"phases": 1}},
+        "elements": {"load": {"type": "resistor", "r": 1, "bus": "node"}},
+        "sources": {"grid": {"bus": "node", "l": 0.01, "r": 0, "v": 100}},
+        "simulation": {"t_end": 0.02, "output": {"period": 0.02, "states": True},
+                       "progress": {"enable": False}, "energy_check": "off"},
+    }, linearisations=0)
+    _, native, python = _run_generated(params, tmp_path / "periodic", compiler)
+    expected = 100 * (1 - math.exp(-2)) / (1 + math.pi ** 2)
+    for output in (python, native):
+        assert _final_csv(output / "states.csv")["grid.branch.i"] == pytest.approx(expected, rel=2e-6)
+
+
 def test_a_switched_linear_interval_is_one_exact_step(tmp_path):
     """Between boundaries the interleaved Buck is affine: the result does not depend on the
     tolerance, agrees with a fine fixed-step reference, and every interval is a single step."""

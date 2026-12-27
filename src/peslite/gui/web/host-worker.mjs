@@ -7,7 +7,7 @@
 // A later { type: "progress", stage: "error", detail } says that this browser keeps nothing.
 
 import * as config from "./config.mjs";
-import { ROOT, bootPython, completePython, errorText, progress, writeFile } from "./python.mjs";
+import { ROOT, bootPython, completePython, errorText, progress, walk, writeFile } from "./python.mjs";
 import { loadWorkspace, readSettings, saveWorkspace, writeSettings } from "./storage.mjs";
 
 const MARKER = `${ROOT}/.peslite-web.json`;
@@ -58,6 +58,14 @@ async function seed() {
     if (!response.ok) throw new Error(`example ${path}: HTTP ${response.status}`);
     return new Uint8Array(await response.arrayBuffer());
   }));
+  const { FS } = pyodide;
+  const keep = new Set(wanted);
+  // Outside the results directory, simulation files and debug plans are read-only examples.
+  for (const [file] of walk(FS, ROOT)) {
+    const path = file.slice(ROOT.length + 1);
+    if (!path.startsWith(`${config.results}/`) && /\.pes(dbg)?$/.test(path) && !keep.has(path))
+      FS.unlink(file);
+  }
   wanted.forEach((path, index) => writeFile(pyodide, `${ROOT}/${path}`, contents[index]));
   writeFile(pyodide, MARKER, JSON.stringify({ seeded: config.version }));
   await persist();
