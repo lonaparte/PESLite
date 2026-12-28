@@ -13,6 +13,8 @@ import { Waveform } from './Waveform';
 import logo from './assets/lockup-horizontal-transparent.svg';
 import darkLogo from './assets/lockup-horizontal-dark-transparent.svg';
 
+const simulationFile = /\.(pes|cir)$/i;
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -123,14 +125,14 @@ function GraphPane({ text, path, response, operations, layout, onLayout, onSelec
   useEffect(() => { preview.current?.setLayout(layout); }, [layout]);
   useEffect(() => {
     if (!preview.current || !response) return;
-    if (response.format === 'legacy') {
+    if (response.format === 'legacy' || response.nativeSource === null) {
       if (response.model) preview.current.updateModel(response.model);
       else preview.current.updateModel({
         views: [], globals: [], timeline: [], events: [], defaultView: 'circuit',
         diagnostics: response.diagnostics,
       });
     } else {
-      const parsed = parsePES(text);
+      const parsed = parsePES(response.nativeSource ?? text);
       const model = operations?.length ? debugModel(parsed, operations) : parsed;
       const host = response.source === text ? response.diagnostics : [];
       const lines = new Set(model.diagnostics.map(item => item.range.start.line));
@@ -238,7 +240,7 @@ export function App() {
   const kind = path.toLowerCase().endsWith('.csv') ? 'csv'
     : path.toLowerCase().endsWith('summary.json') ? 'summary'
     : path.toLowerCase().endsWith('.json') ? 'json'
-    : path.toLowerCase().endsWith('.pes') ? 'pes'
+    : simulationFile.test(path) ? 'pes'
     : path.toLowerCase().endsWith('.pesdbg') ? 'debug' : 'text';
   const isPes = !!path && kind === 'pes';
   const isDebug = !!path && kind === 'debug';
@@ -266,7 +268,7 @@ export function App() {
         document = (await request<{ document: unknown }>('json.read', { path: selectedPath })).document;
       } else {
         content = await request<TextFile>('file.read', { path: selectedPath });
-        if (extension.endsWith('.pes')) {
+        if (simulationFile.test(selectedPath)) {
           saved = (await request<{ layout: PreviewLayout }>('preview.layout.load', { path: selectedPath })).layout;
         }
       }
@@ -499,7 +501,7 @@ export function App() {
       </aside>}
       <main className="content">
         <div className="document-bar">
-          <strong>{path || (pageFiles ? 'Select a file' : 'Select a .pes document in the editor')}
+          <strong>{path || (pageFiles ? 'Select a file' : 'Select a simulation file in the editor')}
             {sourceLine?.path === path && ` · line ${sourceLine.line}, column ${sourceLine.column}`}
           </strong>
           {pageFiles && !!path && <div className="document-actions">
@@ -595,7 +597,7 @@ export function App() {
           <pre>{JSON.stringify(jsonDocument, null, 2)}</pre>
         </section>}
         {!path && <div className="welcome"><h2>File-backed simulation workspace</h2>
-          <p>Select a .pes file to inspect its circuit and run it. CSV and JSON results can be opened without rerunning.</p></div>}
+          <p>Select a simulation file to inspect its circuit and run it. CSV and JSON results can be opened without rerunning.</p></div>}
         {run && (run.running || run.log || showOutput) && <section className="run-output">
           <div className="section-header"><h3>CLI · {run.running ? 'running' : `exit ${run.exitCode ?? '—'}`}</h3>
             <div className="document-actions">

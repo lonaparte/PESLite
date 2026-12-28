@@ -182,15 +182,32 @@ def import_category(category: str) -> tuple[ModuleType, ...]:
     return tuple(module for _name, module in _installed(category))
 
 
-def simulation_readers() -> tuple[Callable[[str, Path], Mapping[str, object] | None], ...]:
-    """Return installed simulation readers declared by function addons."""
-    readers = []
+@cache
+def _simulation_io():
+    """Separate suffix-based formats from fallback readers in one discovery pass."""
+    readers, formats = [], {}
     for name, module in _installed("function", lambda spec: spec.simulation_reader):
         reader = getattr(module, "read_simulation", None)
         if not callable(reader):
             raise RuntimeError(f"simulation-reader addon {name!r} must define read_simulation")
-        readers.append(reader)
-    return tuple(readers)
+        suffix = getattr(module, "SUFFIX", None)
+        if suffix is None:
+            readers.append(reader)
+        elif suffix == ".pes" or suffix in formats:
+            raise RuntimeError(f"duplicate simulation format: {suffix}")
+        else:
+            formats[suffix] = module
+    return tuple(readers), MappingProxyType(formats)
+
+
+def simulation_readers() -> tuple[Callable[[str, Path], Mapping[str, object] | None], ...]:
+    """Fallback readers for files without a dedicated format."""
+    return _simulation_io()[0]
+
+
+def simulation_formats() -> Mapping[str, ModuleType]:
+    """Installed formats that read and write a dedicated file suffix."""
+    return _simulation_io()[1]
 
 
 def _import_modules(package: str, paths: Iterable[str]) -> tuple[ModuleType, ...]:

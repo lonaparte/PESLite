@@ -156,7 +156,7 @@ def _examples(chain: list[str], target: Path) -> list[str]:
     """Copy the simulation files and debug plans that the distributions install as examples."""
     names = []
     for path in sorted(distributions.data_files(chain)):
-        if path.suffix in (".pes", ".pesdbg"):
+        if path.suffix in (".pes", ".cir", ".pesdbg"):
             name = path.relative_to("examples").as_posix()
             (target / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / path, target / name)

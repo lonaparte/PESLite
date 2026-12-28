@@ -38,6 +38,7 @@ nav:
       - C++ Export: Cpp-Export.md
       - Imperix Export: Imperix-Export.md
       - Extending PESLite: Extending-PESLite.md
+      - SPICE Support: SPICE-Support.md
       - Debugging: Debugging.md
       - Model Predictive Control: Model-Predictive-Control.md
       - Online System Analysis: Online-System-Analysis.md

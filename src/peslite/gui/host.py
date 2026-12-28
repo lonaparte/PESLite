@@ -18,7 +18,7 @@ from typing import Any, Mapping, NamedTuple
 from ..cli import case_name
 from ..defaults import DEFAULT_OUTPUT_DIRECTORY
 from .preview_cache import PreviewLayoutCache
-from .workspace import Workspace, WorkspaceError
+from .workspace import MODEL_SUFFIXES, Workspace, WorkspaceError
 
 # How much of a run's log a host keeps for the page, in characters.
 LOG_CHARACTERS = 30000
@@ -37,8 +37,8 @@ def _debug_model(workspace: Workspace, path: Path, plan: Any) -> tuple[Path, str
     if not model.is_absolute():
         model = path.parent / model
     model = model.resolve()
-    if not model.is_relative_to(workspace.root) or model.suffix.lower() != ".pes":
-        raise WorkspaceError("the debug model must be a .pes file inside the workspace")
+    if not model.is_relative_to(workspace.root) or model.suffix.lower() not in MODEL_SUFFIXES:
+        raise WorkspaceError("the debug model must be a simulation file inside the workspace")
     return model, model.relative_to(workspace.root).as_posix()
 
 
@@ -59,19 +59,23 @@ def run_options(params: Mapping[str, Any]) -> dict[str, Any]:
 
 def _native_preview(text: str, path: Path) -> dict[str, Any]:
     """Return diagnostics from the numerical parser; the browser renders the interface."""
-    from ..assembly.syntax import SimulationFileError, parse_native_text
+    from ..assembly.syntax import SimulationFileError, native_text, parse_simulation_text
     diagnostics = []
+    result = {"format": "native", "model": None, "diagnostics": diagnostics, "source": text}
     try:
-        parse_native_text(text, path)
+        tree, view = parse_simulation_text(text, path)
+        if path.suffix.lower() != ".pes":
+            result["nativeSource"] = native_text(tree, view)
     except SimulationFileError as exc:
+        if path.suffix.lower() != ".pes":
+            result["nativeSource"] = None
         line, column = exc.line or 1, exc.column or 1
         diagnostics.append({
             "severity": "error", "message": exc.message,
             "range": {"start": {"line": line, "column": column},
                       "end": {"line": line, "column": column + 1}},
         })
-    return {"format": "native", "model": None,
-            "diagnostics": diagnostics, "source": text}
+    return result
 
 
 class Run(NamedTuple):
@@ -101,7 +105,7 @@ class SimulationProcess:
              skip_events: bool = False,
              loop_options: Mapping[str, Any] | None = None) -> Run:
         """Validate one run request."""
-        suffixes = {".json"} if action is not None else {".pes", ".pesdbg"}
+        suffixes = {".json"} if action is not None else MODEL_SUFFIXES | {".pesdbg"}
         path = self.workspace.path(name, suffixes=suffixes)
         if not path.is_file():
             raise WorkspaceError("select an existing simulation, debug plan, or debug report")
@@ -115,7 +119,7 @@ class SimulationProcess:
                     or path.name != "report.json"):
                 raise WorkspaceError("debug actions require a PESLite debug report")
             model = Path(report.get("model", {}).get("path", "")).resolve()
-            if (not model.is_relative_to(self.workspace.root) or model.suffix.lower() != ".pes"
+            if (not model.is_relative_to(self.workspace.root) or model.suffix.lower() not in MODEL_SUFFIXES
                     or not model.is_file()):
                 raise WorkspaceError("the debug report model is outside the workspace")
             from ..addons.functions.debug import debug_root
@@ -276,9 +280,9 @@ class Host:
                 "watch": list(prepared.watch),
             }
         if method in {"preview.layout.load", "preview.layout.save"}:
-            target = self.files.path(name, suffixes={".pes"})
+            target = self.files.path(name, suffixes=MODEL_SUFFIXES)
             if not target.is_file():
-                raise WorkspaceError("preview layout requires an existing .pes file")
+                raise WorkspaceError("preview layout requires an existing simulation file")
             if method == "preview.layout.load":
                 return {"layout": self.preview_cache.load(name)}
             return {"layout": self.preview_cache.save(name, params.get("layout"))}
@@ -286,12 +290,12 @@ class Host:
             self.preview_cache.clear()
             return {"cleared": True}
         if method == "preview":
-            target = self.files.path(name, suffixes={".pes"})
+            target = self.files.path(name, suffixes=MODEL_SUFFIXES)
             text = params.get("text")
             if not isinstance(text, str):
                 raise WorkspaceError("preview requires source text")
             from ..assembly.syntax import is_native_source
-            if is_native_source(text):
+            if target.suffix.lower() != ".pes" or is_native_source(text):
                 return _native_preview(text, target)
             if params.get("trustAddons") is True:
                 from ..assembly.addons import register_project

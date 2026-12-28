@@ -16,9 +16,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Iterator
 
 from ..assembly.addons import PROJECT_ADDONS, project_directory
+from ..cli import CASE_SUFFIXES
 from ..defaults import DEFAULT_OUTPUT_DIRECTORY
 
-READ_SUFFIXES = frozenset({".pes", ".pesdbg", ".yaml", ".yml", ".json", ".csv"})
+MODEL_SUFFIXES = frozenset(CASE_SUFFIXES)
+READ_SUFFIXES = MODEL_SUFFIXES | {".pesdbg", ".yaml", ".yml", ".json", ".csv"}
 MAX_FILE_SIZE = 4 * 1024 * 1024
 # A download, one file or the files of a directory as a ZIP archive.
 MAX_DOWNLOAD = 16 * MAX_FILE_SIZE
@@ -113,8 +115,8 @@ class Workspace:
         """The path of a file that the page handles."""
         path = self.path(name, suffixes=None)
         if not self.handled(path):
-            raise WorkspaceError("only .pes, .pesdbg, .yaml, .yml, .json and .csv files are "
-                                 f"handled, and .py files inside a {PROJECT_ADDONS} directory")
+            raise WorkspaceError(f"expected a file ending in {', '.join(sorted(READ_SUFFIXES))} "
+                                 f"or a .py file inside a {PROJECT_ADDONS} directory")
         return path
 
     def shown(self, path: Path) -> bool:
@@ -276,4 +278,4 @@ class Workspace:
 
     def has_project_addons(self, name: str) -> bool:
         """Whether a run of a simulation file imports project addons."""
-        return project_directory(self.path(name, suffixes={".pes"})).is_dir()
+        return project_directory(self.path(name, suffixes=MODEL_SUFFIXES)).is_dir()

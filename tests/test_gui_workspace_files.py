@@ -67,6 +67,33 @@ def test_native_host_preview_does_not_execute_addons(tmp_path):
         api.dispatch('run.start', {'path': 'model.pes'})
 
 
+def test_netlist_preview_preserves_the_source_and_reuses_the_run_path(tmp_path):
+    from conftest import EXAMPLES
+    from peslite.assembly.syntax import parse_native_text, read_simulation_file
+    from peslite.gui.host import Host, WorkspaceError
+    from peslite.gui.service import discover_cases
+
+    model = tmp_path / "model.cir"
+    text = (EXAMPLES / "gfl-example2.cir").read_text()
+    model.write_text(text)
+    host = Host(tmp_path)
+    try:
+        assert discover_cases(tmp_path)["model"] == model
+        assert host.dispatch("file.read", {"path": model.name})["text"] == text
+        response = host.dispatch("preview", {"path": model.name, "text": text})
+        assert response["source"] == text and not response["diagnostics"]
+        assert parse_native_text(response["nativeSource"]) == read_simulation_file(model)
+        bad = host.dispatch("preview", {"path": model.name, "text": "test\nQ1 a b c\n"})
+        assert bad["diagnostics"][0]["range"]["start"]["line"] == 2
+        assert host.dispatch("run.command", {"path": model.name})["command"][-1] == str(model)
+        (tmp_path / "PESaddons").mkdir()
+        with pytest.raises(WorkspaceError, match="trust"):
+            host.dispatch("run.command", {"path": model.name})
+        assert model.read_text() == text
+    finally:
+        host.close()
+
+
 def test_native_preview_detection_does_not_depend_on_section_order(tmp_path):
     from peslite.gui.host import Host
 
