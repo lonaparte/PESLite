@@ -93,12 +93,13 @@ def test_function_addons_use_their_explicit_modules():
 def test_simulation_readers_are_declared_and_loaded_through_addon_assembly():
     declared = [name for name, spec in addon_assembly.ADDONS.items()
                 if spec.simulation_reader]
-    readers = addon_assembly.simulation_readers()
-
-    assert declared == ["legacy_yaml"]
-    assert [reader.__module__ for reader in readers] == [
-        "peslite.addons.functions.legacy_yaml"
-    ]
+    formats = addon_assembly.simulation_formats()
+    readers = (*addon_assembly.simulation_readers(),
+               *(module.read_simulation for module in formats.values()))
+    assert {reader.__module__ for reader in readers} == {
+        f"peslite.addons.functions.{name}" for name in declared
+    }
+    assert all(callable(module.write_simulation) for module in formats.values())
 
 
 def test_every_installed_addon_module_is_declared_once():

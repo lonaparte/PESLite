@@ -372,9 +372,9 @@ def test_the_site_builder_writes_a_static_site_that_downloads_the_rest(builder, 
     version = json.loads((site / "version.json").read_text("utf-8"))
     assert version["sources"] == origins and version["python"]["from"] == "source"
     manifest = json.loads((app / "examples/manifest.json").read_text("utf-8"))
-    assert {"buck-example.pes", "debug/gfl-debug-example.pesdbg",
+    assert {"buck-example.pes", "gfl-example2.cir", "debug/gfl-debug-example.pesdbg",
             "templates/template.pes"} <= set(manifest["files"])
-    assert all(Path(name).suffix in (".pes", ".pesdbg") for name in manifest["files"])
+    assert all(Path(name).suffix in (".pes", ".cir", ".pesdbg") for name in manifest["files"])
     assert all((app / "examples" / name).is_file() for name in manifest["files"])
     # The runtime names exactly the meta elements and request names the frontend uses.
     frontend = (ROOT / "src/peslite/gui/ui/src/browser.ts").read_text("utf-8")

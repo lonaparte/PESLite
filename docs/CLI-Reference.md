@@ -1,9 +1,10 @@
 # CLI Reference
 
-PESLite installs one `peslite` command with seven operations:
+Use `peslite` to create and run simulation files:
 
 ```bash
 peslite create case.pes
+peslite convert case.pes
 peslite run case.pes
 peslite ls
 peslite validate case.pes
@@ -250,6 +251,12 @@ Use `--imperix` for [Imperix ELF export (Experimental)](Imperix-Export.md):
 peslite export case.pes all --imperix
 peslite export case.pes all --imperix --imperix-source-only
 ```
+
+## Convert a simulation file
+
+Use `peslite convert SOURCE [OUTPUT]` to write a new file in another installed format.
+If there is just one other format, omit `OUTPUT` to use the same name with the new extension.
+See [SPICE Support](SPICE-Support.md) for examples.
 
 ## Common command patterns
 

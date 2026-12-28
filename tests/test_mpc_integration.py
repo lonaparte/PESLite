@@ -67,6 +67,25 @@ def _ac(case, mode="pwm_averaging", **overrides):
     return from_dict(tree).replace(**overrides)
 
 
+def test_vsc_observes_the_connected_current_reference(case, gfl):
+    loops = dict(_ac(case).unit("vsc").ctrl.loops)
+    loops["DCVoltageControl"] = gfl().unit("vsc").ctrl.loops["DCVoltageControl"]
+    params = _ac(case, **{"units.vsc.ctrl.loops": loops})
+    ctrl = peslite.Simulation(params).unit().ctrl
+    source = "DCVoltageControl.current_reference"
+    assert ctrl.mode_log_sources()["id_ref_pu"] == source
+    assert "id_ref_limit_fraction" in ctrl.summary()
+
+    # Keep the voltage loop active on an auxiliary output while bypassing it for control.
+    ctrl = peslite.Simulation(params.replace(**{
+        "units.vsc.ctrl.connections": {f"{_AC_MPC}.id_ref": "references.id_ref_pu"},
+        "units.vsc.ctrl.outputs": {"monitor": source},
+    })).unit().ctrl
+    assert "DCVoltageControl" in ctrl.graph.nodes
+    assert ctrl.mode_log_sources()["id_ref_pu"] == "references.id_ref_pu"
+    assert "id_ref_limit_fraction" not in ctrl.summary()
+
+
 def test_current_profile_is_not_specific_to_mpc():
     params = _dc(**{
         "units.converter.ctrl.loops": {

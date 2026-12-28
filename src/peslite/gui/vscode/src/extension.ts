@@ -6,7 +6,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
 interface Message { id: number; method: string; params: Record<string, any> }
 const bridged = new Set(['preview', 'debug.inspect', 'csv.read', 'summary.read', 'json.read']);
-const safeSuffix = /\.(pes|pesdbg|yaml|yml|csv|json)$/i;
+const safeSuffix = /\.(pes|cir|pesdbg|yaml|yml|csv|json)$/i;
 
 function python() {
   return vscode.workspace.getConfiguration('peslite').get<string>('pythonPath') || 'python';
@@ -120,7 +120,7 @@ function webviewHtml(panel: vscode.WebviewPanel, context: vscode.ExtensionContex
 
 async function openPreview(context: vscode.ExtensionContext, uri?: vscode.Uri) {
   const target = uri || vscode.window.activeTextEditor?.document.uri;
-  if (!target) throw new Error('Open a .pes, .pesdbg, CSV or summary.json file first');
+  if (!target) throw new Error('Open a .pes, .cir, .pesdbg, CSV or summary.json file first');
   const folder = folderFor(target);
   const filename = relative(folder, target);
   const layoutKey = `${folder.uri.toString()}\0${filename}`;

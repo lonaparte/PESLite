@@ -31,6 +31,8 @@
   doubled single quote no longer exposes a quoted `#` as a comment.
 - Delay histories return no derivative outside their committed interpolation bracket, including
   a non-finite query time.
+- Added the `spice` addon for reading, writing and previewing SPICE-style netlists.
+  Use `peslite convert` to convert between `.pes` and `.cir` files.
 - Behavioral electrical sources now carry total-rate declarations into the netlist. Stateful
   black boxes and nonlinear magnetic laws therefore retain series-inductor and parallel-capacitor
   dynamics instead of treating a recorded source value as constant in time.

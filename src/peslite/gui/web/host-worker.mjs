@@ -63,7 +63,7 @@ async function seed() {
   // Outside the results directory, simulation files and debug plans are read-only examples.
   for (const [file] of walk(FS, ROOT)) {
     const path = file.slice(ROOT.length + 1);
-    if (!path.startsWith(`${config.results}/`) && /\.pes(dbg)?$/.test(path) && !keep.has(path))
+    if (!path.startsWith(`${config.results}/`) && /\.(pes|cir|pesdbg)$/.test(path) && !keep.has(path))
       FS.unlink(file);
   }
   wanted.forEach((path, index) => writeFile(pyodide, `${ROOT}/${path}`, contents[index]));

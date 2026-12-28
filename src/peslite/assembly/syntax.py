@@ -63,7 +63,7 @@ from ..solver.model import ConfigError, _parameter_type, _resolved_hints
 from ..solver.multirate import own_schedule, parse_step
 from ..solver.timing import TIME_EPS, PeriodicClock
 from .events import EVENT_TYPES, NAMED, SWITCHABLE, SWITCHING, events_for
-from .addons import register_installed, register_project
+from .addons import register_installed, register_project, simulation_formats, simulation_readers
 
 
 PARAMETER_DOMAINS = (
@@ -321,12 +321,19 @@ def parse_native_text(text: str, path: str | Path = "<string>") -> tuple[dict[st
     return parse_parameter_mapping(parameters, path, domains=PARAMETER_DOMAINS), interface
 
 
+def simulation_format(path: Path):
+    """Native files need no addon lookup."""
+    suffix = path.suffix.lower()
+    return None if suffix == ".pes" else simulation_formats().get(suffix)
+
+
 def parse_simulation_text(text: str, path: str | Path = "<string>") -> tuple[dict[str, Any], str]:
-    """Parse native syntax, or delegate a parameter-only buffer to a compatibility function."""
+    """Read an explicit file format, native syntax or a parameter-only buffer."""
     source = Path(path)
+    if module := simulation_format(source):
+        return module.read_simulation(text, source)
     if is_native_source(text):
         return parse_native_text(text, source)
-    from .addons import simulation_readers
 
     errors: list[SimulationFileError] = []
     for reader in (*_READERS, *simulation_readers()):
@@ -2106,7 +2113,8 @@ def read_initial(path: str | Path, t: Optional[float] = None) -> dict:
             if not math.isnan(value):
                 states[name] = value
         return {"t": float(row[0]), "states": states}
-    data = read_tree(path) if path.suffix.lower() == ".pes" else _read(path)
+    simulation_file = path.suffix.lower() == ".pes" or simulation_format(path) is not None
+    data = read_tree(path) if simulation_file else _read(path)
     if isinstance(data, dict) and isinstance(data.get("simulation"), dict):
         if "initial" not in data["simulation"]:
             raise ConfigError(f"{path}: a simulation file without a simulation.initial section")
@@ -2159,6 +2167,20 @@ def _switches(value: Any) -> Any:
     return value
 
 
+class _NativeDumper(yaml.SafeDumper):
+    """Keep lists and matrices inline for the graphical interface."""
+
+    def represent_sequence(self, tag, sequence, flow_style=None):
+        return super().represent_sequence(tag, sequence, flow_style=True)
+
+
+def native_text(tree: dict[str, Any], interface_text: str = "") -> str:
+    """Render a parameter mapping and interface as a native simulation file."""
+    interface = interface_text.strip() or "@circuit"
+    body = yaml.dump(tree, Dumper=_NativeDumper, sort_keys=False, width=math.inf)
+    return f"{interface}\n\n{body}"
+
+
 def _native_text(body: str, interface_text: str = "") -> str:
     """Wrap a parameter body as a resolved native simulation file."""
     from .. import __version__
@@ -2171,13 +2193,17 @@ def _native_text(body: str, interface_text: str = "") -> str:
 
 def dumps(p: Params, interface_text: str = "") -> str:
     """Return a complete resolved native simulation file."""
-    import yaml  # type: ignore
     return _native_text(yaml.safe_dump(_written_out(p), sort_keys=False), interface_text)
 
 
 def dump(p: Params, path: str | Path, interface_text: str = "") -> None:
     """Write a complete resolved simulation file (see :func:`dumps`)."""
-    Path(path).write_text(dumps(p, interface_text), encoding="utf-8")
+    target = Path(path)
+    if module := simulation_format(target):
+        text = module.write_simulation(_written_out(p), target.stem)
+    else:
+        text = dumps(p, interface_text)
+    target.write_text(text, encoding="utf-8")
 
 
 # ------------------------------------------------------------------ whole-tree validation

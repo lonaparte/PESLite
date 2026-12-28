@@ -46,10 +46,6 @@ from .elements import unit_type
 
 
 LOOP_TYPES: dict[str, type[Loop]] = {}
-_LOOP_ROLES = (
-    "pll", "sync", "current", "dc_voltage", "impedance", "admittance",
-    "damping", "modulation",
-)
 
 
 def _equation_sample_evaluator(cls: type[Loop]):
@@ -100,8 +96,6 @@ def register_loop_type(cls: type[Loop]) -> type[Loop]:
         raise TypeError(f"loop type {name!r}: Params must define type and period")
     if params.__dataclass_fields__["type"].default != name:
         raise TypeError(f"loop type {name!r}: Params.type must default to {name!r}")
-    if cls.role is not None and cls.role not in _LOOP_ROLES:
-        raise ValueError(f"loop type {name!r}: role {cls.role!r} is not one of {_LOOP_ROLES}")
     if cls.flow_inputs is None and cls.equation is not Loop.equation:
         cls.flow_inputs = tuple(cls.inputs)
     if cls.sample_into is not Loop.sample_into:
@@ -1432,7 +1426,7 @@ def _role_lookup(cfg: Any, label: str):
         found = [name for name, value in roles.items() if value == role]
         if len(found) > 1:
             raise ConfigError(
-                f"ctrl.loops: ambiguous {label} role {found}; use explicit "
+                f"ctrl.loops: ambiguous {label} role {role!r} in {found}; omit ctrl.type and specify "
                 "ctrl.connections and ctrl.outputs"
             )
         return found[0] if found else None

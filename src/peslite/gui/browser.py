@@ -23,7 +23,7 @@ from .. import cli
 from ..defaults import DEFAULT_OUTPUT_DIRECTORY
 from ..solver.simulation import result_files
 from .host import Host, answer, results_directory, run_options
-from .workspace import WorkspaceError
+from .workspace import MODEL_SUFFIXES, WorkspaceError
 
 
 class BrowserHost(Host):
@@ -95,7 +95,7 @@ class BrowserHost(Host):
         if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
                 or not isinstance(detail, str)):
             raise WorkspaceError("run.finish requires the run's seconds and how it ran")
-        results = results_directory(self.files.path(name, suffixes={".pes"}))
+        results = results_directory(self.files.path(name, suffixes=MODEL_SUFFIXES))
         log = io.StringIO()
         with redirect_stdout(log), redirect_stderr(log):
             try:

@@ -1,4 +1,4 @@
-"""The package has five code parts; the root examples directory contains native .pes files."""
+"""The package has five code parts; the root examples directory contains simulation files."""
 
 import ast
 from pathlib import Path
@@ -48,10 +48,11 @@ def test_the_package_has_five_code_parts_and_shared_defaults():
     assert entries == {"gui", *ROOT_MODULES, *PARTS}
 
 
-def test_the_root_examples_directory_contains_only_pes_case_files():
+def test_the_root_examples_directory_contains_only_simulation_files():
     examples = ROOT / "examples"
     assert examples.is_dir()
-    assert {path.suffix for path in examples.iterdir() if path.is_file()} == {".pes"}
+    from peslite.cli import CASE_SUFFIXES
+    assert {path.suffix for path in examples.iterdir() if path.is_file()} <= set(CASE_SUFFIXES)
 
 
 def test_each_part_imports_only_the_parts_below_it():

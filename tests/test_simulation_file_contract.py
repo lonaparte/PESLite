@@ -2,19 +2,20 @@
 
 import pytest
 from conftest import EXAMPLES
-from peslite.assembly.syntax import parse_native_text
+from peslite.assembly.syntax import read_simulation_file
 from peslite import cli
 from peslite.cli import _config_path
 
 pytestmark = pytest.mark.static
 
 
-def test_bundled_examples_are_native_pes_files():
+def test_bundled_examples_have_a_circuit_view():
     paths = {path.name: path for path in EXAMPLES.iterdir() if path.is_file()}
-    assert paths and all(name.endswith("-example.pes") for name in paths)
+    # .pes examples are named *-example.pes; .cir netlist examples use their own names
+    assert paths and all(name.endswith(("-example.pes", ".cir")) for name in paths)
     for path in paths.values():
         assert path.is_file()
-        parameters, interface = parse_native_text(path.read_text(encoding="utf-8"), path)
+        parameters, interface = read_simulation_file(path)
         assert parameters
         assert interface.startswith("@circuit")
 
@@ -26,11 +27,14 @@ def test_command_line_finds_bundled_pes_files():
     assert _config_path(None) == found
 
 
-def test_suffix_inference_discovers_only_native_pes_files(tmp_path, monkeypatch):
+def test_suffix_inference_prefers_native_files_and_ignores_yaml(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "local.yaml").write_text("base: {s_base: 1}\n", encoding="utf-8")
     with pytest.raises(FileNotFoundError):
         _config_path("local")
+    netlist = tmp_path / "local.cir"
+    netlist.touch()
+    assert _config_path("local") == netlist.resolve()
     native = tmp_path / "local.pes"
     native.write_text("@circuit\n\nbase: {s_base: 1}\n", encoding="utf-8")
     assert _config_path("local") == native.resolve()

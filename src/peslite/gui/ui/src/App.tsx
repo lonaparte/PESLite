@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { createPESPreview, emptyLayout, parsePES } from '../../preview/index.js';
+import { connectionLabel, createPESPreview, emptyLayout, parsePES } from '../../preview/index.js';
 import type {
   GraphEdge, GraphNode, PESModel, PreviewLayout, SourceLocation,
 } from '../../preview/types.js';
@@ -10,8 +10,10 @@ import type {
   TreeEntry,
 } from './transport';
 import { Waveform } from './Waveform';
-import logo from './assets/lockup-horizontal-transparent.svg';
-import darkLogo from './assets/lockup-horizontal-dark-transparent.svg';
+import logo from './assets/logo-horizontal-shizhu-transparent.svg';
+import darkLogo from './assets/logo-horizontal-lihua-transparent.svg';
+
+const simulationFile = /\.(pes|cir)$/i;
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -84,15 +86,13 @@ function FileTree({ directory, current, onOpen, stamp }: {
   }, [directory, stamp]);
   return <div className="tree-list">
     {entries.map(entry => <div key={entry.path}>
-      <div className="tree-row">
-        <button className={'tree-entry ' + (entry.path === current ? 'active' : '')}
-          aria-expanded={entry.directory ? expanded.includes(entry.path) : undefined}
-          onClick={() => entry.directory ? setExpanded(old => old.includes(entry.path)
-            ? old.filter(item => item !== entry.path) : [...old, entry.path]) : onOpen(entry.path)}>
-          <span aria-hidden="true">{entry.directory ? expanded.includes(entry.path) ? '▾' : '▸' : '◇'}</span>
-          {entry.name}
-        </button>
-      </div>
+      <button title={entry.name} className={'tree-entry ' + (entry.path === current ? 'active' : '')}
+        aria-expanded={entry.directory ? expanded.includes(entry.path) : undefined}
+        onClick={() => entry.directory ? setExpanded(old => old.includes(entry.path)
+          ? old.filter(item => item !== entry.path) : [...old, entry.path]) : onOpen(entry.path)}>
+        <span aria-hidden="true">{entry.directory ? expanded.includes(entry.path) ? '▾' : '▸' : '◇'}</span>
+        <span>{entry.name}</span>
+      </button>
       {entry.directory && expanded.includes(entry.path) &&
         <FileTree directory={entry.path} current={current} onOpen={onOpen} stamp={stamp} />}
     </div>)}
@@ -103,7 +103,7 @@ function GraphPane({ text, path, response, operations, layout, onLayout, onSelec
   text: string; path: string; response: PreviewResponse | null;
   operations?: DebugOperation[];
   layout: PreviewLayout; onLayout: (layout: PreviewLayout) => void;
-  onSelect: (node: GraphNode | GraphEdge, view: string, kind: 'node' | 'edge') => void;
+  onSelect: (selection: Selection) => void;
   onSource: (location: SourceLocation) => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
@@ -113,8 +113,8 @@ function GraphPane({ text, path, response, operations, layout, onLayout, onSelec
   useEffect(() => {
     if (!container.current) return;
     preview.current = createPESPreview(container.current, {
-      onNodeSelect: (node, view) => callback.current?.onSelect(node, view, 'node'),
-      onEdgeSelect: (edge, view) => callback.current?.onSelect(edge, view, 'edge'),
+      onNodeSelect: (node, view) => callback.current?.onSelect({ entity: node, view }),
+      onEdgeSelect: (edge, view) => callback.current?.onSelect({ entity: edge, view }),
       onSourceSelect: loc => callback.current?.onSource(loc),
       onLayoutChange: value => callback.current?.onLayout(value),
     });
@@ -123,14 +123,14 @@ function GraphPane({ text, path, response, operations, layout, onLayout, onSelec
   useEffect(() => { preview.current?.setLayout(layout); }, [layout]);
   useEffect(() => {
     if (!preview.current || !response) return;
-    if (response.format === 'legacy') {
+    if (response.format === 'legacy' || response.nativeSource === null) {
       if (response.model) preview.current.updateModel(response.model);
       else preview.current.updateModel({
         views: [], globals: [], timeline: [], events: [], defaultView: 'circuit',
         diagnostics: response.diagnostics,
       });
     } else {
-      const parsed = parsePES(text);
+      const parsed = parsePES(response.nativeSource ?? text);
       const model = operations?.length ? debugModel(parsed, operations) : parsed;
       const host = response.source === text ? response.diagnostics : [];
       const lines = new Set(model.diagnostics.map(item => item.range.start.line));
@@ -202,7 +202,7 @@ function debugModel(model: PESModel, operations: DebugOperation[]): PESModel {
   return { ...model, views };
 }
 
-type Selection = { name: string; id: string; view: string; kind: 'node' | 'edge' };
+type Selection = { entity: GraphNode | GraphEdge; view: string };
 
 export function App() {
   const [path, setPath] = useState('');
@@ -238,11 +238,14 @@ export function App() {
   const kind = path.toLowerCase().endsWith('.csv') ? 'csv'
     : path.toLowerCase().endsWith('summary.json') ? 'summary'
     : path.toLowerCase().endsWith('.json') ? 'json'
-    : path.toLowerCase().endsWith('.pes') ? 'pes'
+    : simulationFile.test(path) ? 'pes'
     : path.toLowerCase().endsWith('.pesdbg') ? 'debug' : 'text';
   const isPes = !!path && kind === 'pes';
   const isDebug = !!path && kind === 'debug';
   const report = debugReport(jsonDocument);
+  const entity = selected?.entity;
+  const status = run?.running ? 'Running' : run?.exitCode == null ? 'Ready'
+    : run.exitCode === 0 ? 'Completed' : `Exit ${run.exitCode}`;
   const pageFiles = features.files === 'page';
   const fileRef = useRef(file);
   fileRef.current = file;
@@ -266,7 +269,7 @@ export function App() {
         document = (await request<{ document: unknown }>('json.read', { path: selectedPath })).document;
       } else {
         content = await request<TextFile>('file.read', { path: selectedPath });
-        if (extension.endsWith('.pes')) {
+        if (simulationFile.test(selectedPath)) {
           saved = (await request<{ layout: PreviewLayout }>('preview.layout.load', { path: selectedPath })).layout;
         }
       }
@@ -286,7 +289,7 @@ export function App() {
     if (!current) return;
     request<TextFile>('file.read', { path: current.path }).then(content => {
       if (fileRef.current === current && content.version !== current.version) {
-        setFile(content); setText(content.text);
+        setFile(content); setText(content.text); setSelected(null);
       }
     }).catch(() => {});
   }, []);
@@ -299,7 +302,7 @@ export function App() {
     }).catch(problem => setError(message(problem)));
     return subscribe(event => {
       if (event.path === activePath.current) {
-        setText(event.text);
+        setText(event.text); setSelected(null);
       }
     });
   }, [open]);
@@ -466,7 +469,7 @@ export function App() {
         aria-pressed={filesOpen} onClick={() => setFilesOpen(value => !value)}>☰ Files</button>}
         <picture>
           <source media="(prefers-color-scheme: dark)" srcSet={darkLogo} />
-          <img className="logo" src={logo} alt="PESLite" height="32" />
+          <img className="logo" src={logo} alt="PESLite" height="25" />
         </picture></div>
       <div className="header-actions">
         {features.engines.length > 0 && <label className="engine" title={features.engineHint}>Engine
@@ -477,18 +480,14 @@ export function App() {
           }}>
             {features.engines.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
           </select></label>}
-        {(isPes || isDebug) && <><button title="Load project-local Python addons only after explicit trust"
+        {(isPes || isDebug) && <button title="Load project-local Python addons only after explicit trust"
           onClick={() => { if (window.confirm('Allow this workspace to execute local PESaddons Python code during preview and simulation?')) setTrustAddons(true); }}
-          disabled={trustAddons}>{trustAddons ? 'Addons trusted' : 'Trust addons'}</button>
-          <button className="primary" onClick={execute} disabled={!!run?.running}>▶ Run</button>
-          <button disabled={!run?.running} onClick={() =>
-            request('run.stop').then(() => setShowOutput(true)).catch(problem => setError(message(problem)))}>■ Stop</button></>}
+          disabled={trustAddons}>{trustAddons ? 'Addons trusted' : 'Trust addons'}</button>}
       </div>
     </header>
-    <ProgressStrip />
     <div className={'workspace-body' + (filesOpen ? ' files-open' : '')}>
       {pageFiles && <aside className="sidebar">
-        <div className="sidebar-title"><strong>FILES</strong>
+        <div className="sidebar-title"><strong>Files</strong>
           <button onClick={() => setStamp(v => v + 1)} title="Refresh">↻</button></div>
         <FileTree directory="" current={path} onOpen={value => void open(value)}
           stamp={stamp} />
@@ -499,9 +498,7 @@ export function App() {
       </aside>}
       <main className="content">
         <div className="document-bar">
-          <strong>{path || (pageFiles ? 'Select a file' : 'Select a .pes document in the editor')}
-            {sourceLine?.path === path && ` · line ${sourceLine.line}, column ${sourceLine.column}`}
-          </strong>
+          <h1>{path || 'File-backed simulation workspace'}</h1>
           {pageFiles && !!path && <div className="document-actions">
             <button onClick={() => void download(path)}>Download</button>
           </div>}
@@ -520,23 +517,12 @@ export function App() {
                   path: debugPreview?.modelPath || path, layout: value,
                 })
                   .catch(problem => setError(message(problem)));
-              }} onSelect={(entity, view, selectedKind) => setSelected({
-                name: selectedKind === 'node' ? (entity as GraphNode).name : entity.id,
-                id: entity.id, view, kind: selectedKind,
-              })}
+              }} onSelect={setSelected}
               onSource={location => void reveal(location, debugPreview?.modelPath || path)} />
-          {isDebug && debugPreview && <section className="inspector">
-            <div className="section-header"><h3>Debug overlay · {debugPreview.modelPath}</h3></div>
-            <p className="hint">{debugPreview.operations.length} operations · {debugPreview.sources.length} sources · {Object.keys(debugPreview.probes).length} probes · {debugPreview.analyses.length} analyses · {debugPreview.checks.length} checks</p>
-          </section>}
-          {selected && <section className="inspector">
-            <div className="section-header"><h3>{selected.name} · {selected.kind}</h3>
-              <button onClick={() => setSelected(null)}>Close</button></div>
-          </section>}
         </>}
         {kind === 'text' && file && <section className="results"><pre>{text}</pre></section>}
         {!!path && kind === 'csv' && csv && <section className="results">
-          <div className="result-controls"><strong>{path}</strong>
+          <div className="result-controls">
             <label>Downsample <select value={stride} onChange={(event: { target: { value: string } }) => void loadCsv(false, Number(event.target.value))}>
               {[1, 10, 100, 1000].map(value => <option key={value} value={value}>1 in {value}</option>)}
             </select></label>
@@ -594,10 +580,9 @@ export function App() {
           </>}
           <pre>{JSON.stringify(jsonDocument, null, 2)}</pre>
         </section>}
-        {!path && <div className="welcome"><h2>File-backed simulation workspace</h2>
-          <p>Select a .pes file to inspect its circuit and run it. CSV and JSON results can be opened without rerunning.</p></div>}
+        {!path && <p className="welcome">{pageFiles ? 'Select a simulation file' : 'Open a simulation file in the editor'} to inspect its circuit and run it. CSV and JSON results can be opened without rerunning.</p>}
         {run && (run.running || run.log || showOutput) && <section className="run-output">
-          <div className="section-header"><h3>CLI · {run.running ? 'running' : `exit ${run.exitCode ?? '—'}`}</h3>
+          <div className="section-header"><h3>Simulation output</h3>
             <div className="document-actions">
               {pageFiles && !run.running && run.results && <button onClick={() =>
                 void download(run.results!, `${run.results!.split('/').pop()}-results.zip`)}>
@@ -607,6 +592,33 @@ export function App() {
           {showOutput && <pre>{run.log || 'Starting PESLite...'}</pre>}
         </section>}
       </main>
+      {(isPes || isDebug) && <aside className="inspector">
+        {isDebug && debugPreview && <section>
+          <div className="section-header"><h3>Debug overlay · {debugPreview.modelPath}</h3></div>
+          <p>{debugPreview.operations.length} operations · {debugPreview.sources.length} sources · {Object.keys(debugPreview.probes).length} probes · {debugPreview.analyses.length} analyses · {debugPreview.checks.length} checks</p>
+        </section>}
+        <section className={entity ? 'properties' : 'properties empty'}>
+          <div className="section-header"><h3>Properties</h3>
+            {entity && <button onClick={() => setSelected(null)}>Close</button>}
+          </div>
+          {entity ? <>
+            <strong>{'name' in entity ? entity.name : connectionLabel(entity)}</strong>
+            <p>{'name' in entity ? entity.type || 'Component' : 'Connection'} · {selected?.view}</p>
+            {'definition' in entity && entity.definition?.parameters.length
+              ? <pre>{entity.definition.parameters.join('\n')}</pre> : null}
+          </> : <p>Select a component or connection in the diagram.</p>}
+        </section>
+        <div className="run-actions">
+          <button className="primary" onClick={execute} disabled={!!run?.running}>Run simulation</button>
+          <button disabled={!run?.running} onClick={() =>
+            request('run.stop').then(() => setShowOutput(true)).catch(problem => setError(message(problem)))}>Stop</button>
+        </div>
+      </aside>}
     </div>
+    <footer className="status-bar">
+      <span role="status">{status}{run?.path && ` · ${run.path}`}</span>
+      <ProgressStrip />
+      {sourceLine?.path === path && <span>Line {sourceLine.line}, column {sourceLine.column}</span>}
+    </footer>
   </div>;
 }

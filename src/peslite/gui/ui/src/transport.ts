@@ -24,6 +24,8 @@ export type PreviewResponse = {
   model: import('../../preview/types.js').PESModel | null;
   diagnostics: import('../../preview/types.js').Diagnostic[];
   source?: string;
+  /** Native text drawn for a .cir netlist; its diagnostics are reported on the netlist lines. */
+  nativeSource?: string | null;
 };
 export type CsvResponse = {
   columns: string[]; rows: (number | string | null)[][];

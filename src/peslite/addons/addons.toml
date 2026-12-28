@@ -79,6 +79,16 @@ installation = "standard"
 dependencies = ["injection"]
 summary = "Frequency response, recorded identification, port matrices and loop gain."
 
+[spice]
+version = "1.0.0"
+component = false
+control = false
+function = true
+simulation_reader = true
+installation = "standard"
+dependencies = []
+summary = "SPICE-style netlist import and export."
+
 [legacy_yaml]
 version = "1.0.0"
 component = false

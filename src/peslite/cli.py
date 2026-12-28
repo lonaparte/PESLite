@@ -18,8 +18,9 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .assembly.addons import PROJECT_ADDONS
-from .assembly.syntax import Params, _load_case, _unit_items, dumps, to_dict
+from .assembly.addons import PROJECT_ADDONS, simulation_formats
+from .assembly.syntax import (Params, SimulationFileError, _load_case, _unit_items, dumps,
+                              native_text, parse_simulation_text, read_simulation_file, to_dict)
 from .defaults import DEFAULT_OUTPUT_DIRECTORY
 from .solver.model import ConfigError
 from .solver.simulation import Simulation, SimulationResult, json_value, validate_model
@@ -48,7 +49,7 @@ def _example_configs_dir() -> Path:
 
 _EXAMPLE_CONFIGS = _example_configs_dir()
 _RESULTS = Path.cwd() / DEFAULT_OUTPUT_DIRECTORY
-_CONFIG_SUFFIXES = (".pes",)
+CASE_SUFFIXES = (".pes", *simulation_formats())
 
 
 def _config_path(value: str | None) -> Path:
@@ -58,7 +59,7 @@ def _config_path(value: str | None) -> Path:
             return default.resolve()
         configs = sorted(
             p for p in _EXAMPLE_CONFIGS.iterdir()
-            if p.is_file() and p.suffix.lower() in _CONFIG_SUFFIXES
+            if p.is_file() and p.suffix.lower() in CASE_SUFFIXES
         )
         if not configs:
             raise FileNotFoundError("no bundled example configurations available")
@@ -66,11 +67,11 @@ def _config_path(value: str | None) -> Path:
     path = Path(value).expanduser()
     candidates = [path]
     if not path.suffix:
-        candidates += [path.with_suffix(s) for s in _CONFIG_SUFFIXES]
+        candidates += [path.with_suffix(s) for s in CASE_SUFFIXES]
     example = _EXAMPLE_CONFIGS / path
     candidates.append(example)
     if not path.suffix:
-        candidates += [example.with_suffix(s) for s in _CONFIG_SUFFIXES]
+        candidates += [example.with_suffix(s) for s in CASE_SUFFIXES]
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
@@ -379,7 +380,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     """Run a simulation file and save its states, summary and configured signals."""
     ap = _command_parser(
         prog=prog, description=_run_main.__doc__,
-        epilog="commands: run, ls, create, validate, inspect, export, debug; a simulation file without a command implies run",
+        epilog=f"commands: {', '.join(_COMMANDS)}; a simulation file without a command implies run",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_configuration_arguments(ap, optional=True)
@@ -534,14 +535,15 @@ def _open_file(path: Path) -> None:
 def _create_main(argv=None) -> int | _CommandOutcome:
     """Create a simulation file or project add-on from a bundled template."""
     ap = _command_parser(prog="peslite create", description=_create_main.__doc__)
-    ap.add_argument("name", help="file name to create (.pes or .py)")
+    extensions = (*CASE_SUFFIXES, ".py")
+    ap.add_argument("name", help=f"file name to create ({', '.join(extensions)})")
     ap.add_argument("--open", action="store_true",
                     help="open the created file with the configured editor or default application")
     ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
     args = ap.parse_args(argv)
     name = Path(args.name)
-    if name.name != args.name or name.suffix not in {".pes", ".py"}:
-        ap.error("provide a file name ending in .pes or .py in the current directory")
+    if name.name != args.name or name.suffix not in extensions:
+        ap.error(f"provide a file name ending in {', '.join(extensions)} in the current directory")
     target = Path.cwd() / name
     templates = _EXAMPLE_CONFIGS / "templates"
     template = templates / "template.pes"
@@ -560,6 +562,9 @@ def _create_main(argv=None) -> int | _CommandOutcome:
         text = template.read_text(encoding="utf-8")
         for original, replacement in replacements:
             text = text.replace(original, replacement)
+        if module := simulation_formats().get(name.suffix):
+            tree, _ = parse_simulation_text(text, template)
+            text = module.write_simulation(tree, name.stem)
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("x", encoding="utf-8") as stream:
             stream.write(text)
@@ -1122,18 +1127,56 @@ def _json_command(command: str, invoke: Callable[[], int | _CommandOutcome]) -> 
     return outcome.code
 
 
+def _convert_main(argv=None) -> int | _CommandOutcome:
+    """Convert a simulation file to another installed format."""
+    ap = _command_parser(prog="peslite convert", description=_convert_main.__doc__)
+    ap.add_argument("source", help="simulation file to read")
+    ap.add_argument("output", nargs="?", help="destination file (default: the other format)")
+    ap.add_argument("--json", action="store_true", help="write one machine-readable result object")
+    args = ap.parse_args(argv)
+    source = Path(args.source).expanduser()
+    suffix = source.suffix.lower()
+    if suffix not in CASE_SUFFIXES:
+        ap.error(f"expected a source file ending in {', '.join(CASE_SUFFIXES)}")
+    choices = [item for item in CASE_SUFFIXES if item != suffix]
+    if not choices:
+        ap.error("no additional simulation format is installed")
+    if not args.output and len(choices) != 1:
+        ap.error("specify an output file to choose a format")
+    output = Path(args.output).expanduser() if args.output else source.with_suffix(choices[0])
+    if output.suffix.lower() not in choices:
+        ap.error(f"expected an output file ending in {', '.join(choices)}")
+    try:
+        tree, view = read_simulation_file(source)
+    except SimulationFileError as exc:
+        raise ConfigError(str(exc)) from None
+    module = simulation_formats().get(output.suffix.lower())
+    text = module.write_simulation(tree, source.stem) if module else native_text(tree, view)
+    with output.open("x", encoding="utf-8") as stream:
+        stream.write(text)
+    if args.json:
+        return _CommandOutcome(0, _payload("convert", config=source, output={
+            "directory": _absolute(output.parent), "summary": None, "files": [_absolute(output)],
+        }))
+    print("Wrote", output)
+    return 0
+
+
+_COMMANDS = {
+    "run": _run_main, "ls": _ls_main, "create": _create_main, "validate": _validate_main,
+    "inspect": _inspect_main, "export": _export_main, "debug": _debug_main,
+    "convert": _convert_main,
+}
+
+
 def main(argv=None) -> int:
-    """Create, run, list, validate, inspect, export or debug a PESLite simulation."""
+    """Run a PESLite command or a simulation file."""
     values = list(sys.argv[1:] if argv is None else argv)
-    commands = {
-        "run": _run_main, "ls": _ls_main, "create": _create_main, "validate": _validate_main,
-        "inspect": _inspect_main, "export": _export_main, "debug": _debug_main,
-    }
-    explicit = bool(values and values[0] in commands)
+    explicit = bool(values and values[0] in _COMMANDS)
     command = values.pop(0) if explicit else "run"
 
     def invoke():
-        return commands[command](values) if explicit else _run_main(values, prog="peslite")
+        return _COMMANDS[command](values) if explicit else _run_main(values, prog="peslite")
 
     if "--json" in values:
         return _json_command(command, invoke)

@@ -435,53 +435,36 @@ class VSCController(_GraphRuntime):
         self.v_dq = self.i_dq = 0j
         self._in_algebraic_solve = False
         self._algebraic_first = False
-        # the loops the controller itself reads, by role
-        role = {name: node.role for name, node in graph.nodes.items()}
-        def first(r, port=None):
-            return next((name for name, value in role.items()
-                         if value == r and (port is None or port in graph.nodes[name].inputs)), None)
-
         self._duty_sources = (() if self.continuous else
                               tuple(graph.outputs[name] for name in ("d_a", "d_b", "d_c")))
-        self._frame_key = f"{graph.outputs['theta'].partition('.')[0]}.frame"
-        # The DC-voltage loop is observed (ID_REF_LIMIT, summary) only through its limit observer.
-        dc = first("dc_voltage")
+        # Follow the voltage command, or the duty producer when it drives the bridge directly.
+        command = None if self.continuous else graph.connections.get(f"{self._terminal}.u_dq")
+        owner, _, port = (command or graph.outputs[terminal_port]).partition(".")
+        self._command_output = ((owner, port) if self.stage is not None and command
+                                and owner in graph.nodes else None)
+        theta = graph.outputs["theta"]
+        angle = theta.partition(".")[0]
+        frame = f"{angle}.frame"
+        self._frame_path = graph.connections.get(f"{owner}.frame",
+                                                 frame if frame in graph.values else theta)
+        self._id_ref = graph.connections.get(f"{owner}.id_ref", "references.id_ref_pu")
+        dc = self._id_ref.partition(".")[0]
         self._dc = dc if hasattr(graph.nodes.get(dc), "observe_limit") else None
-        self._sync = first("sync")
-        self._frame_cc, self._log_cc = first("current", "frame"), first("current", "id_ref")
-        # dq frame of the logged signals, as a graph path that C++ export lowers unchanged: the
-        # current loop's frame input, else the angle the theta loop used for its latest update.
-        # It is resolved at each read, so a references set event moves it like the loops' inputs.
-        self._frame_path = (graph.connections[f"{self._frame_cc}.frame"] if self._frame_cc is not None
-                            else self._frame_key if self._frame_key in graph.values
-                            else graph.outputs["theta"])
+        feedback = ("p", "q", "v_ref")
+        self._sync = angle if all(f"{angle}.{key}" in graph.values for key in feedback) else None
         self._is_gfl = profile.grid_following
+        mode_log_sources = {}
         if self._is_gfl is True:
-            mode_log_sources = {"id_ref_pu": (
-                graph.connections[f"{self._log_cc}.id_ref"]
-                if self._log_cc is not None else "references.id_ref_pu"
-            )}
+            mode_log_sources["id_ref_pu"] = self._id_ref
         elif self._is_gfl is False:
-            mode_log_sources = (
-                {"p_pu": f"{self._sync}.p", "q_pu": f"{self._sync}.q",
-                 "p_ref_pu": "references.p_ref_pu",
-                 "v_ref_pu": f"{self._sync}.v_ref"}
-                if self._sync is not None else
-                {"p_ref_pu": "references.p_ref_pu",
-                 "v_ref_pu": "references.v_ref_pu"}
-            )
-        else:
-            mode_log_sources = {}
+            mode_log_sources["p_ref_pu"] = graph.connections.get(f"{angle}.p_ref", "references.p_ref_pu")
+            if self._sync is not None:
+                mode_log_sources.update({f"{key}_pu": f"{angle}.{key}" for key in feedback})
+            else:
+                mode_log_sources["v_ref_pu"] = "references.v_ref_pu"
         self._mode_log_sources = MappingProxyType(mode_log_sources)
         self._terminal_limit = None
         self._terminal_limit_scale = None
-        self._command_output = None
-        if self.stage is not None:
-            source = graph.connections.get(f"{self._terminal}.u_dq")
-            if source is not None:
-                owner, _, port = source.partition(".")
-                if owner in graph.nodes:
-                    self._command_output = owner, port
         self._flow_limits = {}
         self._configure_limit(self._dc)
         if self._command_output is not None:
@@ -498,7 +481,7 @@ class VSCController(_GraphRuntime):
         self._flow_limits.pop(name, None)
         node = graph.nodes.get(name)
         if self.continuous and name == self._dc:
-            self._flow_limits[name] = (f"{name}.current_reference", "ID_REF_LIMIT", node)
+            self._flow_limits[name] = (self._id_ref, "ID_REF_LIMIT", node)
         if (not self.continuous and self._command_output is not None
                 and name == self._command_output[0] and self.stage is not None):
             limit = self.stage.command_limit(1.0)
