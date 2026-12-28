@@ -1,5 +1,7 @@
 /site/
 /output/
+/kernel/target/
+/kernel/target-wasm/
 __pycache__/
 build/
 dist/
