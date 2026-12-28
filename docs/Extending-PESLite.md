@@ -61,6 +61,10 @@ loops:
   VoltagePI: {kp: 1.0, ki: 10.0}
 ```
 
+A loop may declare any string as its `role`. Each `ctrl.type` uses the roles it recognizes for
+default wiring. For explicit wiring, omit `ctrl.type` and specify `ctrl.connections` and
+`ctrl.outputs` directly. No role is required.
+
 Repeated uses of one class follow the loop naming rules in
 [Bridge and PWM](Bridge-and-PWM.md#controller-and-loop-periods).
 

@@ -60,6 +60,7 @@ class _AffineFeedback(Loop):
         bias: complex
         period: float | None = field(default=None, metadata={"structural": True})
 
+    role = "feedback"
     type = "test_affine_feedback"
     inputs = {"x": V_DQ}
     outputs = {"y": V_DQ}
@@ -181,6 +182,15 @@ def test_registered_loop_owns_its_schema_and_uses_default_role_wiring(tmp_path):
     )
 
 
+def test_sync_summary_follows_the_angle_output():
+    params = peslite.load(EXAMPLES / "gfm-psc-example.pes", **{
+        "units.vsc.ctrl.outputs": {"theta": "references.theta", "omega": "references.omega"},
+    })
+    ctrl = peslite.Simulation(params).unit().ctrl
+    assert "PSC" in ctrl.graph.nodes
+    assert "law" not in ctrl.summary()
+
+
 def test_sampled_only_active_loops_use_held_commands_with_averaging():
     p = peslite.load(
         EXAMPLES / "gfm-psc-example.pes", **QUIET,
@@ -276,6 +286,28 @@ def test_terminal_loop_retune_preserves_the_configured_output_stage(gfl):
     assert controller.graph.nodes[terminal].stage is stage
     assert (stage.pwm_method, stage.limiter) == (pwm_method, limiter)
     assert (stage.n_updates, stage.n_saturated) == (7, 2)
+
+
+@pytest.mark.parametrize("model", ["averaging", "pwm_averaging"])
+def test_logged_frame_follows_the_loop_driving_the_command(gfl, model):
+    params = gfl(**{"units.vsc.bridge.model": model})
+    tree = to_dict(params)
+    ctrl = tree["units"]["vsc"]["ctrl"]
+    graph = peslite.Simulation(params).unit().ctrl.graph
+    del ctrl["type"]
+    ctrl["outputs"] = graph.outputs
+    ctrl["connections"] = dict(graph.connections)
+    ctrl["references"] = dict(graph.references)
+    ctrl["loops"] = {"CurrentLoop[inner]": ctrl["loops"]["CurrentLoop"], **ctrl["loops"]}
+    for target, source in graph.connections.items():
+        if target.startswith("CurrentLoop."):
+            ctrl["connections"][target.replace("CurrentLoop.", "CurrentLoop[inner].")] = source
+    ctrl["connections"]["CurrentLoop.extra"] = "CurrentLoop[inner].extra"
+    ctrl["connections"]["CurrentLoop.frame"] = "references.theta"
+
+    controller = peslite.Simulation(from_dict(tree)).unit().ctrl
+    assert "CurrentLoop[inner]" in controller.graph.nodes
+    assert controller._frame_path == "references.theta"
 
 
 def test_repeated_loop_class_uses_qualified_names_without_type_fields():
