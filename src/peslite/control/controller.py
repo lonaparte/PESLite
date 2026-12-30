@@ -755,7 +755,7 @@ class VSCController(_GraphRuntime):
         graph = self.graph
         # The frame and terminal commands are consumed after each sampled graph pass.
         reads = [(self._frame_path, 1)]
-        reads.extend((graph.outputs[port], 1) for port in ("d_a", "d_b", "d_c"))
+        reads.extend((source, 1) for source in self._duty_sources)
         if "enable" in graph.outputs:
             reads.append((graph.outputs["enable"], 1))
         # initial_sync() also supplies the bridge before the first graph update.

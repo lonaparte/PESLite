@@ -21,7 +21,7 @@ from typing import Any, Callable, Mapping
 from .assembly.addons import PROJECT_ADDONS, simulation_formats
 from .assembly.syntax import (Params, SimulationFileError, _load_case, _unit_items, dumps,
                               native_text, parse_simulation_text, read_simulation_file, to_dict)
-from .defaults import DEFAULT_OUTPUT_DIRECTORY
+from .defaults import DEFAULT_OUTPUT_DIRECTORY, DEFAULT_REPORT
 from .solver.model import ConfigError
 from .solver.simulation import Simulation, SimulationResult, json_value, validate_model
 
@@ -393,8 +393,8 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     ap.add_argument("--watch", action="append", default=None, metavar="NAME",
                     help="append a state or plant/control value to the progress bar; repeatable, "
                          "or use NAME,NAME")
-    ap.add_argument("--report", action="store_true",
-                    help="generate <simulation name>_report.json using the optional analysis addon")
+    ap.add_argument("--report", action="append", default=[], metavar="NAME[:SELECTION]",
+                    help="write selected report sections (comma-separated or repeated)")
     plots = ap.add_argument_group("IEEE-style PDF plot (after simulation)")
     plots.add_argument("--plot", nargs="+", default=None, metavar="NAME",
                        help="plot these recorded columns against time; all must belong to one result CSV")
@@ -423,7 +423,9 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
         plots.add_argument("--plot-no-grid", dest="grid", action="store_false", help="disable the background grid"),
         plots.add_argument("--plot-no-legend", dest="legend", action="store_false", help="disable the legend"),
     ]
-    args = _parse_run_args(ap, argv)
+    # A bare flag must leave a following positional simulation file untouched.
+    values = sys.argv[1:] if argv is None else argv
+    args = _parse_run_args(ap, [f"--report={DEFAULT_REPORT}" if v == "--report" else v for v in values])
 
     plot_options = {action.dest: getattr(args, action.dest) for action in presentation}
     if args.json and (args.progress is not None or args.watch):
@@ -453,26 +455,24 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
             import_addon("plotting", "function").plot_result  # validate before simulation
         except (ImportError, RuntimeError) as exc:
             ap.error(f"--plot: {exc}")
+    reports = {}
+    if args.report:
+        from .assembly.addons import prepare_reports, run_reports
+        try:
+            reports = prepare_reports(p, args.report)
+        except ValueError as exc:
+            raise ConfigError(f"--report: {exc}") from exc
+        if not p.simulation.output.signals and any(report.signals for report in reports.values()):
+            p = p.replace(**{"simulation.output.signals": True})
     sim = _assemble_command(p, config, args.json, interface_text)
     out = Path(args.out) if args.out else _RESULTS / case_name(config, model)
-    reporter = None
-    if args.report:
-        try:
-            from .assembly.addons import AddonUnavailableError, import_addon
-            reporter = import_addon("online_analysis", "function").small_signal_report
-        except AddonUnavailableError:
-            pass
-        if not callable(reporter):
-            warnings.warn("--report: the online stability analysis addon is unavailable; "
-                          "continuing the simulation without a report", RuntimeWarning, stacklevel=2)
-            reporter = None
-    limits = {name: value for name, value in (("timeout", args.timeout), ("max_rhs", args.max_rhs))
-              if value is not None}
-    if reporter is not None:
-        reporter(sim, out_dir=out, name=config.stem, info={"config": str(config)}, **limits)
+    options = dict(out_dir=out, name=config.stem, info={"config": str(config)},
+                   timeout=args.timeout, max_rhs=args.max_rhs)
+    if reports:
+        run_reports(sim, reports, **options)
         r = sim.result
     else:
-        r = sim.run(out_dir=out, info={"config": str(config)}, name=config.stem, **limits)
+        r = sim.run(**options)
     if args.plot:
         output, plot_options["output"] = plot_options["output"], None
         if output:

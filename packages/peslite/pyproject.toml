@@ -26,6 +26,10 @@ where = ["src"]
 include = ["peslite.addons*"]
 namespaces = true
 
+[tool.setuptools.package-data]
+"peslite.addons.functions" = ["grid_code_defaults.json"]
+"peslite.addons.grid_code" = ["*.json"]
+
 [tool.setuptools.data-files]
 "share/peslite/examples" = ["examples/*.pes", "examples/*.cir"]
 "share/peslite/examples/debug" = ["examples/debug/*.pesdbg"]

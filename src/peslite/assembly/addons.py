@@ -9,14 +9,16 @@ from pathlib import Path
 from pkgutil import iter_modules
 from types import MappingProxyType, ModuleType
 from typing import Callable, Iterable, Mapping
+import json
 import tomllib
+import warnings
 
 
 _CATEGORIES = {"control": "control", "component": "components", "function": "functions"}
 PROJECT_ADDONS = "PESaddons"
 _INSTALLATIONS = frozenset(("standard", "full"))
 _REQUIRED_FIELDS = frozenset(("version", "installation", "dependencies", "summary", *_CATEGORIES))
-_FIELDS = _REQUIRED_FIELDS | {"simulation_reader"}
+_FIELDS = _REQUIRED_FIELDS | {"simulation_reader", "reports"}
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class AddonSpec:
     component: bool = False
     function: bool = False
     simulation_reader: bool = False
+    reports: tuple[str, ...] = ()
 
     def module(self, category: str) -> str | None:
         """Return the convention-based module name for one present category."""
@@ -113,6 +116,9 @@ def _load() -> tuple[Mapping[str, AddonSpec], tuple[str, ...]]:
         dependencies = raw["dependencies"]
         if not isinstance(dependencies, list) or len(set(dependencies)) != len(dependencies):
             raise RuntimeError(f"{name}.dependencies must be a list without duplicates")
+        reports = raw.get("reports", [])
+        if not isinstance(reports, list) or (reports and not categories["function"]):
+            raise RuntimeError(f"{name}.reports must be a list of function addon entry points")
         specs[name] = AddonSpec(
             name=name,
             version=_version(raw["version"], f"{name}.version"),
@@ -122,6 +128,7 @@ def _load() -> tuple[Mapping[str, AddonSpec], tuple[str, ...]]:
             ),
             summary=summary.strip(),
             simulation_reader=simulation_reader,
+            reports=tuple(_identifier(key, f"{name}.reports") for key in reports),
             **categories,
         )
     for spec in specs.values():
@@ -266,3 +273,116 @@ def register_project(simulation_file: str | Path) -> tuple[ModuleType, ...]:
     for package, directory in locations:
         imported.extend(_import_modules(package.__name__, (str(directory),)))
     return tuple(imported)
+
+
+@dataclass
+class Report:
+    """One prepared section of a simulation report."""
+    finish: Callable
+    signals: bool = False
+    observe: Callable | None = None
+    times: Iterable[float] = ()
+    watch: tuple[str, ...] = ()
+
+
+def report_settings(path: Path) -> dict:
+    options = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(options, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return options
+
+
+def prepare_reports(params, requests: Iterable[str]) -> dict[str, Report]:
+    """Resolve named sections without importing unrelated function addons."""
+    providers = {}
+    for spec in ADDONS.values():
+        for key in spec.reports:
+            if key in providers:
+                raise RuntimeError(f"duplicate report provider for {key!r}")
+            providers[key] = spec.name
+    selections = {}
+    for request in (item for group in requests for item in group.split(",")):
+        key, separator, value = request.partition(":")
+        if key not in providers:
+            raise ValueError(f"unknown report {key!r}; available: {', '.join(providers)}")
+        if separator and not value:
+            raise ValueError(f"{key}: empty report selection")
+        selections.setdefault(key, []).append(value or None)
+
+    reports = {}
+    for key, values in selections.items():
+        addon = providers[key]
+        reason = f"{addon} addon is unavailable for {key}"
+        try:
+            provider = getattr(import_addon(addon, "function"), key, None)
+        except AddonUnavailableError:
+            provider = None
+        except ModuleNotFoundError as exc:
+            if not (exc.name and exc.name.startswith("peslite.addons.")
+                    and exc.name.rsplit(".", 1)[-1] in ADDONS[addon].dependencies):
+                raise
+            provider = None
+            reason = f"{key} requires {exc.name}"
+        if not callable(provider):
+            warnings.warn(f"--report: {reason}; skipping this section", RuntimeWarning, stacklevel=2)
+            continue
+        try:
+            reports[key] = provider(params) if values == [None] else provider(params, *values)
+        except (OSError, ValueError, TypeError) as exc:
+            selected = ", ".join(f"{key}:{value}" if value else key for value in values)
+            raise ValueError(f"{selected}: {exc}") from exc
+    return reports
+
+
+def write_report(path: Path, sections: Mapping) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sections, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return path
+
+
+def run_reports(sim, reports: Mapping[str, Report], *, name: str, strict: bool = False, **options):
+    """Share one simulation and isolate errors at the report callback boundary."""
+    observers = {key: report for key, report in reports.items() if report.observe is not None}
+    sections = {}
+
+    def failed(key, exc):
+        if strict:
+            raise exc
+        sections[key] = {"status": "error", "error": str(exc)}
+        warnings.warn(f"--report: {key}: {exc}", RuntimeWarning, stacklevel=2)
+
+    def observe(t, states, read_values, **metadata):
+        upcoming = []
+        for key, report in observers.items():
+            if key in sections:
+                continue
+            try:
+                requested = report.observe(sim, t, states, read_values, **metadata)
+                if requested is not None:
+                    upcoming.append(requested)
+            except Exception as exc:
+                failed(key, exc)
+        return min(upcoming, default=None)
+
+    if observers:
+        watch = tuple(dict.fromkeys(k for r in observers.values() for k in r.watch))
+        if watch and not strict:
+            from ..solver.model import ConfigError
+            try:
+                sim.watch_values(sim.p.simulation.initial.t, {}, names=watch)
+            except ValueError as exc:
+                raise ConfigError(f"--report: {', '.join(observers)}: {exc}") from exc
+        options.update(observe=observe, times={t for r in observers.values() for t in r.times},
+                       observe_values=watch)
+    result = sim.run(name=name, **options)
+    for key, report in reports.items():
+        if key not in sections:
+            try:
+                sections[key] = report.finish(result)
+            except Exception as exc:
+                failed(key, exc)
+    files = ()
+    if result.out_dir is not None:
+        files = (write_report(result.out_dir / f"{name}_report.json", sections),)
+        result.files.extend(files)
+    return sections, files

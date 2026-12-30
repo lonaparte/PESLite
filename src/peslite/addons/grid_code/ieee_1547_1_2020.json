@@ -1,0 +1,35 @@
+{
+  "standard": "IEEE 1547.1-2020",
+  "reference": "https://standards.ieee.org/ieee/1547.1/6039/",
+  "source": "https://github.com/NoClassDefError/codesimpy/blob/177cc2a4c4eeff70bdd754a3cff60ad22099a7cb/core/compliance.py",
+  "checks": {
+    "low_voltage_I": {
+      "clause": "5.4.4.5", "category": "I", "voltage_pu": 0.5, "duration_s": 0.7,
+      "retain_current": 0.8, "no_trip": true
+    },
+    "low_voltage_II": {
+      "clause": "5.4.4.5", "category": "II", "voltage_pu": 0.5, "duration_s": 3.0,
+      "retain_current": 0.8, "no_trip": true
+    },
+    "low_voltage_III": {
+      "clause": "5.4.4.5", "category": "III", "voltage_pu": 0.5, "duration_s": 20.0,
+      "retain_current": 0.8, "no_trip": true
+    },
+    "high_voltage": {
+      "clause": "5.4.7", "category": "I, II", "voltage_pu": 1.2, "duration_s": 0.2,
+      "no_trip": true
+    },
+    "phase_change": {
+      "clause": "5.5.6.4", "phase_change_deg": 20, "no_trip": true,
+      "recover_current": 0.8, "within_s": 0.5
+    },
+    "low_frequency": {
+      "clause": "5.5.3.6", "nominal_hz": 60, "frequency_hz": 57, "duration_s": 299,
+      "no_trip": true
+    },
+    "high_frequency": {
+      "clause": "5.5.4.6", "nominal_hz": 60, "frequency_hz": 61.8, "duration_s": 299,
+      "no_trip": true
+    }
+  }
+}

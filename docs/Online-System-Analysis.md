@@ -30,9 +30,8 @@ Generate a report beside the ordinary simulation output:
 peslite buck-example --report
 ```
 
-The command writes `buck-example_report.json`; the name comes from the input file rather than the
-output directory or bridge preset. If the `online_analysis` addon is unavailable, PESLite warns
-and completes the ordinary simulation. Plotting and reporting may be requested together.
+For custom observations, use `--report=small_signal_stability:settings.json` with
+`{"interval": 0.005, "watch": ["output.u"]}`.
 
 The Python interface exposes the same workflow:
 
