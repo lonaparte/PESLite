@@ -36,7 +36,8 @@
         "examples/*.pes",
         "examples/*.cir",
         "examples/debug/*.pesdbg",
-        "src/peslite/addons/functions/grid_code_defaults.json"
+        "src/peslite/addons/functions/grid_code_defaults.json",
+        "src/peslite/addons/grid_code/*.json"
       ]
     },
     "peslite-gui": {

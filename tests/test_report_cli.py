@@ -182,9 +182,40 @@ def test_grid_report_uses_bundled_limits_unless_a_file_is_named(tmp_path, monkey
     assert peslite.main([*args, "--report=grid_code"]) == 0
     report = json.loads(path.read_text())["grid_code"]
     assert report["unit"] == "vsc"
+    assert "standards" not in report
+    assert report["checks"]["terminal_voltage"]["status"] == "inconclusive"
+    for name in ("all", "grid_code_defaults", "ieee_1547_1_2020"):
+        shutil.copyfile("requirements.json", f"{name}.json")
+    assert peslite.main([*args, "--report=grid_code:all"]) == 0
+    report = json.loads(path.read_text())["grid_code"]
+    assert set(report["standards"]) == {"IEEE 1547.1-2020", "IEEE 2800.2-2026"}
     assert report["checks"]["terminal_voltage"]["status"] == "inconclusive"
     assert peslite.main([*args, "--report=grid_code:requirements.json"]) == 0
-    assert set(json.loads(path.read_text())["grid_code"]["checks"]) == {"voltage"}
+    custom = json.loads(path.read_text())["grid_code"]
+    assert set(custom["checks"]) == {"voltage"}
+    assert "standards" not in custom
+
+
+def test_named_grid_profiles_prefer_user_files_and_combine_in_one_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    args, _ = _grid_args(tmp_path)
+    path = tmp_path / "gfl-example_report.json"
+    first = "--report=grid_code:ieee_1547_1_2020"
+    second = "--report=grid_code:ieee_2800_2_2026.json"
+    assert peslite.main([*args, first, second]) == 0
+    report = json.loads(path.read_text())["grid_code"]
+    assert set(report["standards"]) == {"IEEE 1547.1-2020", "IEEE 2800.2-2026"}
+    assert not report["checks"] and "response" not in report
+
+    shutil.copyfile("requirements.json", "ieee_1547_1_2020.json")
+    assert peslite.main([*args, first, second]) == 0
+    report = json.loads(path.read_text())["grid_code"]
+    assert set(report["standards"]) == {"IEEE 2800.2-2026"}
+    assert set(report["checks"]) == {"voltage"}
+
+    (tmp_path / "ieee_1547_1_2020.json").write_text("invalid")
+    assert peslite.main([*args, first]) == 2
+    assert peslite.main([*args, "--report=grid_code:./ieee_2800_2_2026.json"]) == 2
 
 
 def test_select_sections_in_one_run(tmp_path, monkeypatch, capsys):

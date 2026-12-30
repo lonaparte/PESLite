@@ -285,6 +285,13 @@ class Report:
     watch: tuple[str, ...] = ()
 
 
+def report_settings(path: Path) -> dict:
+    options = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(options, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return options
+
+
 def prepare_reports(params, requests: Iterable[str]) -> dict[str, Report]:
     """Resolve named sections without importing unrelated function addons."""
     providers = {}
@@ -293,13 +300,17 @@ def prepare_reports(params, requests: Iterable[str]) -> dict[str, Report]:
             if key in providers:
                 raise RuntimeError(f"duplicate report provider for {key!r}")
             providers[key] = addon
-    reports = {}
+    selections = {}
     for request in requests:
-        key, separator, path = request.partition(":")
+        key, separator, value = request.partition(":")
         if key not in providers:
             raise ValueError(f"unknown report {key!r}; available: {', '.join(providers)}")
-        if key in reports:
-            raise ValueError(f"duplicate report {key!r}")
+        if separator and not value:
+            raise ValueError(f"{key}: empty report selection")
+        selections.setdefault(key, []).append(value or None)
+
+    reports = {}
+    for key, values in selections.items():
         addon = providers[key]
         try:
             provider = getattr(import_addon(addon, "function"), key, None)
@@ -317,12 +328,10 @@ def prepare_reports(params, requests: Iterable[str]) -> dict[str, Report]:
                           RuntimeWarning, stacklevel=2)
             continue
         try:
-            options = json.loads(Path(path).read_text(encoding="utf-8")) if separator else {}
-            if not isinstance(options, dict):
-                raise ValueError("expected a JSON object")
-            reports[key] = provider(params, **options)
+            reports[key] = provider(params) if values == [None] else provider(params, *values)
         except (OSError, ValueError, TypeError) as exc:
-            raise ValueError(f"{request}: {exc}") from exc
+            selected = ", ".join(f"{key}:{value}" if value else key for value in values)
+            raise ValueError(f"{selected}: {exc}") from exc
     return reports
 
 

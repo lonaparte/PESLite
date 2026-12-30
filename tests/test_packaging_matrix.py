@@ -135,6 +135,7 @@ def test_templates_and_cases_have_distinct_owners():
     assert distributions["peslite"]["files"] == [
         "examples/*.pes", "examples/*.cir", "examples/debug/*.pesdbg",
         "src/peslite/addons/functions/grid_code_defaults.json",
+        "src/peslite/addons/grid_code/*.json",
     ]
 
 

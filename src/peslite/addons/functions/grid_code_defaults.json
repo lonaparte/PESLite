@@ -1,5 +1,18 @@
 {
   "checks": {
     "terminal_voltage": {"signal": "v", "start": 0.9, "end": 1.0, "minimum": 0.9, "maximum": 1.1}
+  },
+  "response": {
+    "hold_s": 2.0,
+    "operating_point": {"p": 0.05, "v": 0.02},
+    "oscillation": {"i": 0.02, "p": 0.05},
+    "window_s": {"i": 0.1, "p": 0.5}
+  },
+  "measurement": {
+    "voltage_tolerance_pu": 0.01,
+    "angle_tolerance_deg": 1.0,
+    "frequency_tolerance_hz": 0.01,
+    "settling_cycles": 2,
+    "minimum_current_pu": 0.05
   }
 }

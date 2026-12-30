@@ -13,7 +13,7 @@ from typing import Any, TYPE_CHECKING
 
 import numpy as np
 
-from ...assembly.addons import Report, run_reports, write_report
+from ...assembly.addons import Report, report_settings, run_reports, write_report
 from ...defaults import (DEFAULT_LINEARIZATION_RELATIVE_STEP,
                          DEFAULT_STABILITY_MULTIPLIER_TOLERANCE,
                          DEFAULT_STABILITY_PERIODIC_TOLERANCE)
@@ -264,7 +264,13 @@ def small_signal_report(sim: Simulation, *, times: Iterable[float] = (),
     return SmallSignalReport(**sections["small_signal_stability"], files=files)
 
 
-def small_signal_stability(params, *, times=(), interval=None, period=None, watch=(),
+def small_signal_stability(params, *files, **options) -> Report:
+    if len(files) > 1 or (files and options):
+        raise ValueError("select a single stability report")
+    return _stability_report(params, **(report_settings(Path(files[0])) if files else options))
+
+
+def _stability_report(params, *, times=(), interval=None, period=None, watch=(),
                            relative_step=DEFAULT_LINEARIZATION_RELATIVE_STEP,
                            periodic_tolerance=DEFAULT_STABILITY_PERIODIC_TOLERANCE,
                            multiplier_tolerance=DEFAULT_STABILITY_MULTIPLIER_TOLERANCE,

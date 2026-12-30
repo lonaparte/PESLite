@@ -6,15 +6,41 @@ thresholds from the grid code applicable to your installation.
 
 ## Check one simulation
 
+| Selection | Checks |
+| --- | --- |
+| `--report=grid_code` | Bundled `grid_code_defaults.json` |
+| `--report=grid_code:all` | Bundled defaults and all installed grid-code profiles |
+| `--report=grid_code:ieee_1547_1_2020` | One named profile |
+| `--report=grid_code:requirements.json` | A file in the current directory |
+
+A name with or without `.json` selects a local file first, then a bundled profile.
+Use an explicit path such as `./requirements.json` to require a local file.
+The bare flag and `:all` always use bundled files.
+
+Repeat the flag to check several profiles in one run. Supply the disturbances in your case.
+For multiple units, include a file containing `{"unit": "vsc"}` to select the unit.
+
 ```bash
-peslite case.pes --report=grid_code
+peslite case.pes --report=grid_code:ieee_1547_1_2020 --report=grid_code:ieee_2800_2_2026
 ```
 
-The addon uses its bundled `grid_code_defaults.json` to check terminal voltage for a single unit.
-The limits are illustrative. For a case with multiple units, specify `unit` in a custom file.
+In `case_report.json`, read the following fields under `grid_code`:
 
-Save the following example as `requirements.json` in the current directory and adjust the
-unit, time windows and limits for your case.
+- `standards` groups selected voltage, frequency and phase-angle ride-through checks by
+  IEEE 1547.1-2020 and IEEE 2800.2-2026. Each entry gives the source, clause, test conditions
+  and observed result or the reason for an inconclusive result.
+- `checks` contains the selected engineering limits. When defaults and standards run together,
+  `response` compares operating points and estimates residual oscillations after the last
+  matched disturbance. `measurement` lists the tolerances used to match disturbances.
+
+The profiles follow [CodeSim's interpretation](https://github.com/NoClassDefError/codesimpy/blob/177cc2a4c4eeff70bdd754a3cff60ad22099a7cb/core/compliance.py)
+of selected clauses. A pass covers the listed checks only and does not certify compliance.
+Unobserved conditions remain `inconclusive`, including 60 Hz frequency tests on a 50 Hz case.
+
+## Supply custom checks
+
+Save the following example
+as `requirements.json` in the current directory and adjust the unit, time windows and limits.
 
 ```json
 {

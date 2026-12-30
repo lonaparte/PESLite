@@ -111,3 +111,84 @@ def test_grid_test_resumes_from_a_confirmed_operating_point(gfl, tmp_path):
     report = run({"dip": dip}, unit="vsc", checks={"power": Limit("p", .84, .9, .25, .35)},
                  out_dir=tmp_path)
     assert report["dip"]["status"] == "pass"
+
+
+def _screened(gfl, *, voltage=1., current=1., phase=0., duration=1.2, trip=None,
+              frequency=None, final=1., ripple=0.):
+    from peslite.addons.functions.grid_code import grid_code
+
+    params = gfl(**{"base.f0": 60.0})
+    t = np.arange(int((duration + 2.3) * 200)) / 200
+    result = SimpleNamespace(params=params, t=t, plant={}, ctrl={}, states={},
+                             summary={"vsc.tripped": 0})
+    disturbed = (t >= .1) & (t < round(.1 + duration, 6))
+    angle = params.base.w0 * t + np.deg2rad(phase) * (t >= .1)
+    if frequency:
+        angle += 2 * np.pi * (frequency - params.base.f0) * np.clip(t - .1, 0, duration)
+    wave = np.exp(1j * angle)
+    for port, level, scale in (("u_g", voltage, params.base.v_phase_peak),
+                               ("i_c", current, params.base.i_phase_peak)):
+        vector = wave * np.where(disturbed, level, 1.) * scale
+        if port == "i_c":
+            vector[t >= .1 + duration] *= (final + ripple * np.sin(2 * np.pi * 20 * t[t >= .1 + duration]))
+        for phase_name, values in zip("abc", phases(vector)):
+            result.plant[f"vsc.{port}_{phase_name}"] = values
+    if trip is not None:
+        result.summary.update({"vsc.tripped": 1, "vsc.trip_time": trip})
+    return grid_code(params, "all").finish(result)
+
+
+def test_nominal_run_is_not_evidence_of_ride_through(gfl):
+    report = _screened(gfl)
+    assert report["checks"]["terminal_voltage"]["status"] == "pass"
+    assert report["status"] == "inconclusive"
+    assert set(report["standards"]) == {"IEEE 1547.1-2020", "IEEE 2800.2-2026"}
+    for profile in report["standards"].values():
+        assert profile["source"] and profile["reference"]
+        for row in profile["checks"].values():
+            assert row["limit"]["clause"]
+            assert row["status"] == "inconclusive" and row["reason"]
+
+
+@pytest.mark.parametrize("current,status", [(.8, "pass"), (.79, "fail")])
+def test_retention_uses_pre_event_current_and_category_duration(gfl, current, status):
+    report = _screened(gfl, voltage=.5, duration=.7, current=current)
+    rows = report["standards"]["IEEE 1547.1-2020"]["checks"]
+    assert rows["low_voltage_I"]["status"] == status
+    assert rows["low_voltage_I"]["minimum_current_ratio"] == pytest.approx(current)
+    assert rows["low_voltage_II"]["status"] == "inconclusive"
+
+
+@pytest.mark.parametrize("duration,trip,status", [(1.2, None, "pass"), (1.2, .5, "fail"),
+                                                  (1.19, None, "inconclusive")])
+def test_observed_voltage_duration_and_trip(gfl, duration, trip, status):
+    report = _screened(gfl, voltage=.25, duration=duration, trip=trip)
+    row = report["standards"]["IEEE 2800.2-2026"]["checks"]["low_voltage"]
+    assert row["status"] == status
+
+
+@pytest.mark.parametrize("angle,current,status", [(-20, .79, "fail"), (20, .8, "pass"),
+                                                   (25, 1., "inconclusive")])
+def test_phase_step_uses_the_matching_angle_and_recovery_limit(gfl, angle, current, status):
+    reports = _screened(gfl, phase=angle, current=current)["standards"]
+    assert reports["IEEE 1547.1-2020"]["checks"]["phase_change"]["status"] == status
+    other = reports["IEEE 2800.2-2026"]["checks"]["phase_change"]
+    assert other["status"] == ("pass" if angle == 25 else "inconclusive")
+
+
+@pytest.mark.parametrize("frequency,name", [(57., "low_frequency"), (61.8, "high_frequency")])
+def test_frequency_hold_times_are_independent(gfl, frequency, name):
+    profiles = _screened(gfl, frequency=frequency, duration=300)["standards"]
+    assert profiles["IEEE 1547.1-2020"]["checks"][name]["status"] == "pass"
+    assert profiles["IEEE 2800.2-2026"]["checks"][name]["status"] == "inconclusive"
+
+
+@pytest.mark.parametrize("final,ripple,failed", [(1., 0., None), (.8, 0., "operating_point"),
+                                                  (1., .15, "oscillation")])
+def test_engineering_checks_never_change_a_standard_verdict(gfl, final, ripple, failed):
+    report = _screened(gfl, voltage=.25, final=final, ripple=ripple)
+    assert report["standards"]["IEEE 2800.2-2026"]["checks"]["low_voltage"]["status"] == "pass"
+    if failed:
+        assert report["response"]["checks"][failed]["status"] == "fail"
+    else:
+        assert report["response"]["status"] == "pass"

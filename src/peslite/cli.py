@@ -393,7 +393,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     ap.add_argument("--watch", action="append", default=None, metavar="NAME",
                     help="append a state or plant/control value to the progress bar; repeatable, "
                          "or use NAME,NAME")
-    ap.add_argument("--report", action="append", default=[], metavar="NAME[:FILE]",
+    ap.add_argument("--report", action="append", default=[], metavar="NAME[:SELECTION]",
                     help="write selected report sections (comma-separated or repeated)")
     plots = ap.add_argument_group("IEEE-style PDF plot (after simulation)")
     plots.add_argument("--plot", nargs="+", default=None, metavar="NAME",
