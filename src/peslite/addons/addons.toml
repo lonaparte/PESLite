@@ -126,3 +126,12 @@ installation = "standard"
 dependencies = []
 summary = "Table, expression, PRBS, multitone and chirp reference signals."
 
+
+[grid_code]
+version = "1.0.0"
+component = false
+control = false
+function = true
+installation = "standard"
+dependencies = ["offline_analysis", "online_analysis"]
+summary = "Grid-code tests of converter terminal response and protection."

@@ -24,6 +24,7 @@ simulation files use their component types and loop classes directly.
 | `mpc` | 1.0.0 | control | standard | — | Continuous- and finite-control-set model predictive control. |
 | `debug` | 1.0.0 | function | standard | `offline_analysis`, `online_analysis`, `reference_signals` | Structured simulation diagnostics and `.pesdbg` execution. |
 | `offline_analysis` | 1.0.0 | function | standard | `injection` | Frequency response, recorded identification, port matrices and loop gain. |
+| `grid_code` | 1.0.0 | function | standard | `offline_analysis`, `online_analysis` | [Grid-code tests](Grid-Code-Testing.md) of converter terminal response and protection. |
 | `spice` | 1.0.0 | function | standard | — | [SPICE-style netlist import and export](SPICE-Support.md). |
 | `legacy_yaml` | 1.0.0 | function | standard | — | Legacy YAML simulation-file compatibility. |
 | `online_analysis` | 1.0.0 | function | standard | — | Online stability, operating-point, response and energy analysis. |
