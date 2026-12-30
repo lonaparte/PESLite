@@ -159,7 +159,7 @@ def test_addon_documentation_tracks_the_manifest():
                              tuple(item.strip().strip("`") for item in cells[4].split(","))),
         }
     addons = _addons()
-    assert set(rows) == set(addons)
+    assert list(rows) == list(addons)
     assert rows == {
         name: {
             "version": addon["version"],
