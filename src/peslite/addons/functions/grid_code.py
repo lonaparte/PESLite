@@ -15,7 +15,7 @@ from ...assembly.syntax import Params
 from ...control.blocks import complex_power
 from ...solver.simulation import Simulation, SimulationResult, json_value
 from ...solver.timing import TIME_EPS
-from .offline_analysis import recorded_signal
+from .offline_analysis import _recording
 from .online_analysis import detect_operating_point, dynamic_performance
 
 
@@ -69,14 +69,8 @@ def settle(params: Params, until: float, *, out_dir: str | Path, **options) -> P
 
 
 def _terminal(result, unit, base):
-    def vector(port):
-        name = f"{unit}.{port}"
-        t, a = recorded_signal(result, name, component="alpha")
-        _, b = recorded_signal(result, name, component="beta")
-        return t, a + 1j * b
-
-    t, voltage = vector("u_g")
-    ti, current = vector("i_c")
+    t, voltage = _recording(result, f"{unit}.u_g", vector=True)
+    ti, current = _recording(result, f"{unit}.i_c", vector=True)
     if not np.array_equal(t, ti):
         raise ValueError("terminal signals have different sampling clocks")
     voltage /= base.v_phase_peak
@@ -96,19 +90,23 @@ def _cycle_mean(t, y, period, at):
     return (integral(at) - integral(at - period)) / period
 
 
+def _inconclusive(reason):
+    return {"status": "inconclusive", "reason": reason}
+
+
 def _check(t, y, period, limit):
     start, end = limit.start, limit.end
     if start - period < t[0] - TIME_EPS or end > t[-1] + TIME_EPS:
-        return {"status": "inconclusive", "reason": "incomplete measurement window"}
+        return _inconclusive("incomplete measurement window")
     left = max(0, np.searchsorted(t, start - period, side="right") - 1)
     right = np.searchsorted(t, end) + 1
     t, y = t[left:right], y[left:right]
     if np.any(np.diff(t) >= period / 2 - TIME_EPS):
-        return {"status": "inconclusive", "reason": "insufficient sampling rate"}
+        return _inconclusive("insufficient sampling rate")
     at = np.r_[start, t[(t > start + TIME_EPS) & (t < end - TIME_EPS)], end]
     values = _cycle_mean(t, y, period, at)
     if not np.all(np.isfinite(values)):
-        return {"status": "inconclusive", "reason": "non-finite cycle mean"}
+        return _inconclusive("non-finite cycle mean")
     failed = np.zeros(len(at), dtype=bool)
     if limit.minimum is not None:
         failed |= values < limit.minimum
@@ -131,7 +129,7 @@ def _status(rows):
 def _stimuli(t, signals, f0, settings):
     """Match measured disturbances, independently of event names and source models."""
     dt = np.diff(t)
-    if not len(dt) or np.any(dt <= 0) or np.any(dt >= 0.5 / f0 - TIME_EPS):
+    if not len(dt) or np.any(dt >= 0.5 / f0 - TIME_EPS):
         raise ValueError("insufficient sampling rate")
     if not all(np.isfinite(y).all() for y in signals.values()):
         raise ValueError("non-finite terminal measurement")
@@ -148,23 +146,22 @@ def _stimuli(t, signals, f0, settings):
 
 def _screen(t, signals, stimuli, f0, settings, rule, trip, stopped):
     """Evaluate every matching interval and retain the worst observed outcome."""
-    def unknown(reason):
-        return {"status": "inconclusive", "reason": reason}
-
     if rule.get("nominal_hz", f0) != f0:
-        return unknown("different nominal frequency")
+        return _inconclusive("different nominal frequency")
     field, = stimuli.keys() & rule.keys()
     values, tolerance = stimuli[field]
     matches = abs(values - rule[field]) <= tolerance
     edges = np.flatnonzero(np.diff(matches, prepend=False, append=False))
     period = 1 / f0
     settling = settings["settling_cycles"] * period
-    outcome = unknown("no complete matching disturbance with a loaded baseline")
+    duration = rule.get("within_s", rule.get("duration_s", settling))
+    outcome = _inconclusive("no complete matching disturbance with a loaded baseline")
     for first, last in edges.reshape(-1, 2):
         onset = t[first + 1] if field == "phase_change_deg" else t[first]
-        until = onset + rule.get("within_s", rule.get("duration_s", settling))
+        until = onset + duration
+        end = t[min(last, len(t) - 1)]
         if (not first or t[first - 1] - period < t[0] - TIME_EPS or until > t[-1] + TIME_EPS
-                or ("duration_s" in rule and t[min(last, len(t) - 1)] < until - TIME_EPS)):
+                or ("duration_s" in rule and end < until - TIME_EPS)):
             continue
         prior_time = t[first - 1]
         baseline = slice(max(0, np.searchsorted(t, prior_time - period, side="right") - 1), first)
@@ -177,7 +174,7 @@ def _screen(t, signals, stimuli, f0, settings, rule, trip, stopped):
         if prior < settings["minimum_current_pu"]:
             continue
         row = {"start_s": onset, "baseline_s": prior_time, "end_s": until, "measured": values[first],
-               "disturbance_end_s": t[min(last, len(t) - 1)], "status": "pass"}
+               "disturbance_end_s": end, "status": "pass"}
         if rule["no_trip"] and trip["tripped"]:
             when = trip["trip_time"]
             if when is None or when < onset - TIME_EPS:
@@ -187,7 +184,7 @@ def _screen(t, signals, stimuli, f0, settings, rule, trip, stopped):
         if "retain_current" in rule:
             left, right = np.searchsorted(t, [onset + settling, until - TIME_EPS])
             if left >= right:
-                return unknown("insufficient current samples")
+                return _inconclusive("insufficient current samples")
             ratio = signals["i"][left:right].min() / prior
             row["minimum_current_ratio"] = ratio
             if ratio < rule["retain_current"] - 1e-12:
@@ -200,7 +197,7 @@ def _screen(t, signals, stimuli, f0, settings, rule, trip, stopped):
         if row["status"] == "fail":
             return row
         if trip["tripped"] is None or stopped:
-            return unknown("missing trip status or interrupted run")
+            return _inconclusive("missing trip status or interrupted run")
         outcome = row
     return outcome
 
@@ -208,12 +205,12 @@ def _screen(t, signals, stimuli, f0, settings, rule, trip, stopped):
 def _response(t, signals, period, events, settings):
     """Engineering checks after the last matched disturbance."""
     if not events:
-        return {"status": "inconclusive", "reason": "no matched disturbance"}
+        return _inconclusive("no matched disturbance")
     event = max(events, key=lambda row: row["disturbance_end_s"])
     start = event["baseline_s"]
     end = event["disturbance_end_s"] + settings["hold_s"]
     if end > t[-1] + TIME_EPS:
-        return {"status": "inconclusive", "reason": "incomplete post-disturbance recording"}
+        return _inconclusive("incomplete post-disturbance recording")
     differences = {}
     for key in settings["operating_point"]:
         initial, final = _cycle_mean(t, signals[key], period, np.array([start, end]))
@@ -223,7 +220,7 @@ def _response(t, signals, period, events, settings):
         left, right = np.searchsorted(t, [end - span, end], side="right")
         times = t[left:right]
         if len(times) < 3 or times[0] - period < t[0]:
-            return {"status": "inconclusive", "reason": "insufficient response samples"}
+            return _inconclusive("insufficient response samples")
         values = signals[key][left:right]
         if key == "i":
             trend = _cycle_mean(t, signals[key], period, times)
@@ -247,33 +244,30 @@ def evaluate(result: SimulationResult, *, unit: str, checks: Mapping[str, Limit]
     trip = {field: result.summary.get(f"{unit}.{field}") for field in
             ("tripped", "trip_time", "trip_cause")}
     stopped = result.summary.get("stop_reason")
+    period = 1 / base.f0
+    report = {"unit": unit, **trip, "stop_reason": stopped, "checks": {}}
+    missing = None
     try:
         t, signals = _terminal(result, unit, base)
     except ValueError as exc:
-        missing = str(exc)
-        rows = {name: {"status": "inconclusive", "reason": missing} for name in checks}
-    else:
-        missing = None
-        rows = {name: _check(t, signals[limit.signal], 1 / base.f0, limit)
-                for name, limit in checks.items()}
-        if standards:
-            try:
-                stimuli = _stimuli(t, signals, base.f0, settings["measurement"])
-            except ValueError as exc:
-                missing = str(exc)
-    report = {"unit": unit, **trip, "stop_reason": stopped,
-              "checks": {name: {"limit": asdict(checks[name]), **row}
-                         for name, row in rows.items()}}
-    outcomes = list(rows.values())
+        missing = _inconclusive(str(exc))
+    for name, limit in checks.items():
+        row = missing or _check(t, signals[limit.signal], period, limit)
+        report["checks"][name] = {"limit": asdict(limit), **row}
+    outcomes = list(report["checks"].values())
     if standards:
-        report["measurement"] = settings["measurement"]
+        measurement = report["measurement"] = settings["measurement"]
+        if not missing:
+            try:
+                stimuli = _stimuli(t, signals, base.f0, measurement)
+            except ValueError as exc:
+                missing = _inconclusive(str(exc))
         events = []
         report["standards"] = {}
         for profile in standards:
             results = {}
             for name, rule in profile["checks"].items():
-                row = ({"status": "inconclusive", "reason": missing} if missing else
-                       _screen(t, signals, stimuli, base.f0, settings["measurement"], rule, trip, stopped))
+                row = missing or _screen(t, signals, stimuli, base.f0, measurement, rule, trip, stopped)
                 if "start_s" in row:
                     events.append(row)
                 results[name] = {"limit": rule, **row}
@@ -281,8 +275,7 @@ def evaluate(result: SimulationResult, *, unit: str, checks: Mapping[str, Limit]
                 **profile, "checks": results, "status": _status(results.values())}
         outcomes.extend(report["standards"].values())
         if "response" in settings:
-            report["response"] = ({"status": "inconclusive", "reason": missing} if missing else
-                                  _response(t, signals, 1 / base.f0, events, settings["response"]))
+            report["response"] = missing or _response(t, signals, period, events, settings["response"])
             outcomes.append(report["response"])
     status = _status(outcomes)
     if trip["tripped"]:
@@ -331,17 +324,17 @@ def grid_code(params: Params, *selections, unit: str | None = None,
             if name in standards:
                 raise ValueError(f"duplicate standard {name!r}")
             standards[name] = profile
-        else:
-            overlap = custom.keys() & entries.keys()
-            if overlap:
-                raise ValueError(f"duplicate checks: {sorted(overlap)}")
-            custom.update(entries)
-            settings.update({k: profile[k] for k in ("measurement", "response") if k in profile})
+            continue
+        overlap = custom.keys() & entries.keys()
+        if overlap:
+            raise ValueError(f"duplicate checks: {sorted(overlap)}")
+        custom.update(entries)
+        settings.update((k, profile[k]) for k in ("measurement", "response") if k in profile)
+    if standards and "measurement" not in settings:
+        settings["measurement"] = report_settings(_DEFAULTS)["measurement"]
     if not custom and not standards:
         custom = report_settings(_DEFAULTS)["checks"]
     limits = {name: Limit(**options) for name, options in custom.items()}
-    if standards and "measurement" not in settings:
-        settings["measurement"] = report_settings(_DEFAULTS)["measurement"]
     if unit is not None and (not isinstance(unit, str) or not unit):
         raise ValueError("provide a unit name")
     params.unit(unit).base.require("v_ll_rms", "f0", where=unit)

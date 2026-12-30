@@ -30,10 +30,8 @@ Generate a report beside the ordinary simulation output:
 peslite buck-example --report
 ```
 
-The command writes the `small_signal_stability` section of `buck-example_report.json`. To
-customize the observations, use `--report=small_signal_stability:settings.json` with a JSON
-object such as `{"interval": 0.005, "watch": ["output.u"]}`. See the
-[CLI reference](CLI-Reference.md#optional-simulation-report) to combine reports.
+For custom observations, use `--report=small_signal_stability:settings.json` with
+`{"interval": 0.005, "watch": ["output.u"]}`.
 
 The Python interface exposes the same workflow:
 

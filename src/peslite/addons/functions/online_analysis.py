@@ -201,9 +201,7 @@ class SmallSignalReport:
 
     def write(self, directory: str | Path, *, name: str = "simulation") -> tuple[Path, ...]:
         """Write this analysis as one section of the simulation's JSON report."""
-        payload = {"checks": self.checks, "evaluations": self.evaluations,
-                   "reused_baselines": self.reused_baselines, "wall_time": self.wall_time,
-                   "changes": self.changes}
+        payload = {key: value for key, value in vars(self).items() if key != "files"}
         self.files = (write_report(Path(directory) / f"{name}_report.json", {"small_signal_stability": payload}),)
         return self.files
 
@@ -252,7 +250,7 @@ def small_signal_report(sim: Simulation, *, times: Iterable[float] = (),
         raise ValueError("small_signal_report runs a fresh Simulation; it must not have run already")
     if not sim._rebuildable:
         raise ValueError("small_signal_report requires rebuildable parts; use factories, not instances")
-    report = small_signal_stability(
+    report = _stability_report(
         sim.p, times=times, interval=interval, period=period, watch=watch,
         relative_step=relative_step, periodic_tolerance=periodic_tolerance,
         multiplier_tolerance=multiplier_tolerance, change_tolerance=change_tolerance,

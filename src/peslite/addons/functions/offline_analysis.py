@@ -386,24 +386,23 @@ def _table(result, name: str):
                      "or simulation.output.states")
 
 
-def _recorded_values(t, table, name, component, frame_frequency):
-    """Project one located recording using its column structure."""
-    if component is None:
-        if name not in table:
-            raise ValueError(f"{name!r} is a three-phase signal; select a component")
-        y = np.asarray(table[name], dtype=float)
-    else:
-        if component not in ("alpha", "beta", "d", "q"):
-            raise ValueError("component must be alpha, beta, d, or q")
+def _recording(result, name, *, vector=None, frame_frequency=0.0):
+    """Read the recorded scalar or full space vector once, on its own clock."""
+    t, table = _table(result, name)
+    if vector is None:
+        vector = name not in table
+    if vector:
         columns = [f"{name}_{phase}" for phase in "abc"]
         if not all(column in table for column in columns):
             raise ValueError(f"{name!r} has no recorded three-phase columns")
         a, b, c = (np.asarray(table[column], dtype=float) for column in columns)
-        vector = (2.0 / 3.0) * (a + np.exp(2j * np.pi / 3) * b
-                                + np.exp(-2j * np.pi / 3) * c)
-        if component in ("d", "q"):
-            vector *= np.exp(-1j * math.tau * frame_frequency * t)
-        y = vector.real if component in ("alpha", "d") else vector.imag
+        y = (2.0 / 3.0) * (a + np.exp(2j * np.pi / 3) * b + np.exp(-2j * np.pi / 3) * c)
+        if frame_frequency:
+            y *= np.exp(-1j * math.tau * frame_frequency * t)
+    else:
+        if name not in table:
+            raise ValueError(f"{name!r} is a three-phase signal; select a component")
+        y = np.asarray(table[name], dtype=float)
     if (t.ndim != 1 or y.ndim != 1 or len(t) != len(y) or not len(t)
             or not np.all(np.isfinite(t)) or not np.all(np.isfinite(y))
             or np.any(np.diff(t) <= 0)):
@@ -424,8 +423,13 @@ def recorded_signal(result, name: str, *, component: str | None = None,
     if (isinstance(frame_frequency, bool) or not isinstance(frame_frequency, (int, float))
             or not math.isfinite(frame_frequency)):
         raise ValueError("frame_frequency must be finite")
-    t, table = _table(result, name)
-    return _recorded_values(t, table, name, component, frame_frequency)
+    if component is None:
+        return _recording(result, name, vector=False)
+    if component not in ("alpha", "beta", "d", "q"):
+        raise ValueError("component must be alpha, beta, d, or q")
+    frequency = frame_frequency if component in ("d", "q") else 0.0
+    t, y = _recording(result, name, vector=True, frame_frequency=frequency)
+    return t, y.real if component in ("alpha", "d") else y.imag
 
 
 def _window(t, y, window):
@@ -551,30 +555,6 @@ def _phasor(t, y, frequency):
     return _fit(t, y, frequency, 1, float(t[0]))[0]
 
 
-def _complex_signal(result, name, *, frame_frequency):
-    t, table = _table(result, name)
-    channels = tuple(_recorded_values(t, table, name, component, frame_frequency)[1]
-                     for component in ("d", "q"))
-    return t, channels
-
-
-def _source_quality(result, name, frequency, window, frame_frequency, options):
-    """Validate the imposed waveform, including an intentional zero cross-coupling."""
-    t, table = _table(result, name)
-    if name in table:
-        channels = (_recorded_values(t, table, name, None, frame_frequency)[1],)
-    else:
-        channels = tuple(_recorded_values(t, table, name, component, frame_frequency)[1]
-                         for component in ("d", "q"))
-    selected = [_window(t, channel, window)[1] for channel in channels]
-    t = _window(t, channels[0], window)[0]
-    strongest = selected[int(np.argmax([abs(_phasor(t, s, frequency))
-                                        for s in selected]))]
-    check = frequency_response(t, strongest, strongest,
-                               frequency=frequency, **options)
-    return t, check
-
-
 def measure_port_matrix(experiments: Mapping[float, Sequence[object]], *,
                         voltage: str, current: str, injection: str,
                         kind: str = "impedance", frame: str = "dq",
@@ -601,6 +581,12 @@ def measure_port_matrix(experiments: Mapping[float, Sequence[object]], *,
     frequencies = np.asarray(sorted(experiments), dtype=float)
     if not np.all(np.isfinite(frequencies)) or np.any(frequencies <= 0):
         raise ValueError("frequencies must be positive finite numbers")
+
+    def channels(result, name, vector=None):
+        clock, y = _recording(result, name, vector=vector, frame_frequency=frame_frequency)
+        times, y = _window(clock, y, window)
+        return times, (y.real, y.imag) if np.iscomplexobj(y) else (y,)
+
     inputs, outputs, valid_runs = [], [], []
     nports = 1 if frame == "scalar" else 2
     for f in frequencies:
@@ -609,20 +595,15 @@ def measure_port_matrix(experiments: Mapping[float, Sequence[object]], *,
             raise ValueError(f"frequency {f:g} has no injection experiments")
         currents, voltages, validity = [], [], []
         for result in group:
-            t, source_check = _source_quality(result, injection, float(f), window,
-                                              frame_frequency, quality_options)
+            t, source = channels(result, injection)
+            strongest = max(source, key=lambda y: abs(_phasor(t, y, float(f))))
+            source_check = frequency_response(t, strongest, strongest, frequency=float(f), **quality_options)
+
             def columns(name):
-                if frame == "scalar":
-                    t_raw, scalar = recorded_signal(result, name)
-                    fields = (scalar,)
-                else:
-                    t_raw, fields = _complex_signal(result, name,
-                                                   frame_frequency=frame_frequency)
-                sliced = [_window(t_raw, field, window)[1] for field in fields]
-                selected_times = _window(t_raw, fields[0], window)[0]
-                if not np.array_equal(t, selected_times):
+                times, fields = channels(result, name, frame != "scalar")
+                if not np.array_equal(t, times):
                     raise ValueError("source, voltage and current must share recorded sample times")
-                return [_phasor(t, field, float(f)) for field in sliced]
+                return [_phasor(t, field, float(f)) for field in fields]
 
             currents.append([current_sign * value for value in columns(current)])
             voltages.append(columns(voltage))

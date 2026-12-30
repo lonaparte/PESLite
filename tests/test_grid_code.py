@@ -7,17 +7,18 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from peslite.addons.functions.grid_code import Limit, evaluate, grid_strength, run, settle
+from peslite.addons.functions.grid_code import Limit, evaluate, grid_code, grid_strength, run, settle
 from peslite.control.blocks import phases
 
 
-def recording(params, t):
-    # A balanced terminal with a linear current ramp and fixed lagging component.
+def recording(params, t, *, voltage=None, current=None):
+    if voltage is None and current is None:
+        rotation = np.exp(1j * params.base.w0 * t)
+        voltage = rotation * params.base.v_phase_peak
+        current = rotation * (10 * t - 0.25j) * params.base.i_phase_peak
     plant = {}
-    rotation = np.exp(1j * params.base.w0 * t)
-    for port, wave in (("u_g", rotation * params.base.v_phase_peak),
-                       ("i_c", rotation * (10 * t - 0.25j) * params.base.i_phase_peak)):
-        for phase, values in zip("abc", zip(*(phases(value) for value in wave))):
+    for port, wave in (("u_g", voltage), ("i_c", current)):
+        for phase, values in zip("abc", phases(wave)):
             plant[f"vsc.{port}_{phase}"] = values
     return SimpleNamespace(params=params, t=t, plant=plant, ctrl={}, states={},
                            summary={"vsc.tripped": 0, "other.tripped": 1})
@@ -115,24 +116,18 @@ def test_grid_test_resumes_from_a_confirmed_operating_point(gfl, tmp_path):
 
 def _screened(gfl, *, voltage=1., current=1., phase=0., duration=1.2, trip=None,
               frequency=None, final=1., ripple=0.):
-    from peslite.addons.functions.grid_code import grid_code
-
     params = gfl(**{"base.f0": 60.0})
     t = np.arange(int((duration + 2.3) * 200)) / 200
-    result = SimpleNamespace(params=params, t=t, plant={}, ctrl={}, states={},
-                             summary={"vsc.tripped": 0})
     disturbed = (t >= .1) & (t < round(.1 + duration, 6))
     angle = params.base.w0 * t + np.deg2rad(phase) * (t >= .1)
     if frequency:
         angle += 2 * np.pi * (frequency - params.base.f0) * np.clip(t - .1, 0, duration)
-    wave = np.exp(1j * angle)
-    for port, level, scale in (("u_g", voltage, params.base.v_phase_peak),
-                               ("i_c", current, params.base.i_phase_peak)):
-        vector = wave * np.where(disturbed, level, 1.) * scale
-        if port == "i_c":
-            vector[t >= .1 + duration] *= (final + ripple * np.sin(2 * np.pi * 20 * t[t >= .1 + duration]))
-        for phase_name, values in zip("abc", phases(vector)):
-            result.plant[f"vsc.{port}_{phase_name}"] = values
+    rotation = np.exp(1j * angle)
+    voltage = rotation * np.where(disturbed, voltage, 1.) * params.base.v_phase_peak
+    current = rotation * np.where(disturbed, current, 1.) * params.base.i_phase_peak
+    after = t >= .1 + duration
+    current[after] *= final + ripple * np.sin(2 * np.pi * 20 * t[after])
+    result = recording(params, t, voltage=voltage, current=current)
     if trip is not None:
         result.summary.update({"vsc.tripped": 1, "vsc.trip_time": trip})
     return grid_code(params, "all").finish(result)

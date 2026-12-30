@@ -459,7 +459,7 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     if args.report:
         from .assembly.addons import prepare_reports, run_reports
         try:
-            reports = prepare_reports(p, (item for group in args.report for item in group.split(",")))
+            reports = prepare_reports(p, args.report)
         except ValueError as exc:
             raise ConfigError(f"--report: {exc}") from exc
         if not p.simulation.output.signals and any(report.signals for report in reports.values()):
@@ -469,12 +469,6 @@ def _run_main(argv=None, *, prog: str = "peslite run") -> int | _CommandOutcome:
     options = dict(out_dir=out, name=config.stem, info={"config": str(config)},
                    timeout=args.timeout, max_rhs=args.max_rhs)
     if reports:
-        for key, report in reports.items():
-            if report.watch:
-                try:
-                    sim.watch_values(p.simulation.initial.t, {}, names=report.watch)
-                except ValueError as exc:
-                    raise ConfigError(f"--report: {key}: {exc}") from exc
         run_reports(sim, reports, **options)
         r = sim.result
     else:

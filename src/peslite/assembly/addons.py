@@ -295,13 +295,13 @@ def report_settings(path: Path) -> dict:
 def prepare_reports(params, requests: Iterable[str]) -> dict[str, Report]:
     """Resolve named sections without importing unrelated function addons."""
     providers = {}
-    for addon, spec in ADDONS.items():
+    for spec in ADDONS.values():
         for key in spec.reports:
             if key in providers:
                 raise RuntimeError(f"duplicate report provider for {key!r}")
-            providers[key] = addon
+            providers[key] = spec.name
     selections = {}
-    for request in requests:
+    for request in (item for group in requests for item in group.split(",")):
         key, separator, value = request.partition(":")
         if key not in providers:
             raise ValueError(f"unknown report {key!r}; available: {', '.join(providers)}")
@@ -312,6 +312,7 @@ def prepare_reports(params, requests: Iterable[str]) -> dict[str, Report]:
     reports = {}
     for key, values in selections.items():
         addon = providers[key]
+        reason = f"{addon} addon is unavailable for {key}"
         try:
             provider = getattr(import_addon(addon, "function"), key, None)
         except AddonUnavailableError:
@@ -320,12 +321,10 @@ def prepare_reports(params, requests: Iterable[str]) -> dict[str, Report]:
             if not (exc.name and exc.name.startswith("peslite.addons.")
                     and exc.name.rsplit(".", 1)[-1] in ADDONS[addon].dependencies):
                 raise
-            warnings.warn(f"--report: {key} requires {exc.name}; skipping this section",
-                          RuntimeWarning, stacklevel=2)
-            continue
+            provider = None
+            reason = f"{key} requires {exc.name}"
         if not callable(provider):
-            warnings.warn(f"--report: {addon} addon is unavailable for {key}; skipping this section",
-                          RuntimeWarning, stacklevel=2)
+            warnings.warn(f"--report: {reason}; skipping this section", RuntimeWarning, stacklevel=2)
             continue
         try:
             reports[key] = provider(params) if values == [None] else provider(params, *values)
@@ -366,8 +365,15 @@ def run_reports(sim, reports: Mapping[str, Report], *, name: str, strict: bool =
         return min(upcoming, default=None)
 
     if observers:
+        watch = tuple(dict.fromkeys(k for r in observers.values() for k in r.watch))
+        if watch and not strict:
+            from ..solver.model import ConfigError
+            try:
+                sim.watch_values(sim.p.simulation.initial.t, {}, names=watch)
+            except ValueError as exc:
+                raise ConfigError(f"--report: {', '.join(observers)}: {exc}") from exc
         options.update(observe=observe, times={t for r in observers.values() for t in r.times},
-                       observe_values=tuple(dict.fromkeys(k for r in observers.values() for k in r.watch)))
+                       observe_values=watch)
     result = sim.run(name=name, **options)
     for key, report in reports.items():
         if key not in sections:

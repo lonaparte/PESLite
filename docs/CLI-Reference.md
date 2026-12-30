@@ -128,20 +128,15 @@ progress is explicitly enabled; see
 
 ```bash
 peslite case.pes --report
-peslite case.pes --report=grid_code
-peslite case.pes --report=grid_code:all
 peslite case.pes --report=small_signal_stability,grid_code:requirements.json
 ```
 
-A bare `--report` selects [small-signal stability](Online-System-Analysis.md#online-simulation-report).
-Use `--report=NAME[:SELECTION]` to select a section and optionally specify a profile or JSON file. Relative paths
-start in the current directory. Repeat the flag or separate sections with commas to share one
-simulation and one `case_report.json`. See [Grid Code Testing](Grid-Code-Testing.md) for a
-requirements file.
+`--report` defaults to [small-signal stability](Online-System-Analysis.md#online-simulation-report).
+Repeat `--report=NAME[:SELECTION]` or separate sections with commas to share one run and
+one `case_report.json`. See [Grid Code Testing](Grid-Code-Testing.md) for profile selection.
 
-An unknown section or invalid configuration stops the command before simulation. A missing
-addon produces a warning and skips its section. An analysis error appears in the affected
-section while the other sections continue.
+Invalid settings stop the run before simulation. Missing addons are skipped with a warning.
+Analysis errors appear in the affected section.
 
 ## Plot recorded waveforms
 

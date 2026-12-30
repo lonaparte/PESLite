@@ -1,4 +1,4 @@
-"""The optional CLI report uses the addon once and produces one named JSON document."""
+"""Selected report sections share one simulation and one JSON document."""
 
 import json
 import shutil
@@ -26,22 +26,27 @@ def _replace_report_resolver(monkeypatch, resolver):
     monkeypatch.setattr(addon_assembly, "import_addon", import_addon)
 
 
-def test_report_runs_the_main_simulation_once_and_preserves_config_metadata(tmp_path, monkeypatch):
-    run, primary = peslite.Simulation.run, []
+@pytest.fixture
+def primary_runs(monkeypatch):
+    run, calls = peslite.Simulation.run, []
 
     def record(self, *args, **kwargs):
         if kwargs.get("info") is not None:
-            primary.append(kwargs["info"])
+            calls.append(kwargs["info"])
         return run(self, *args, **kwargs)
 
     monkeypatch.setattr(peslite.Simulation, "run", record)
+    return calls
+
+
+def test_report_runs_the_main_simulation_once_and_preserves_config_metadata(tmp_path, primary_runs):
     assert peslite.main(_args(tmp_path, "--report")) == 0
     path = tmp_path / "buck-example_report.json"
     payload = json.loads(path.read_text())
     assert set(payload) == {"small_signal_stability"}
     assert payload["small_signal_stability"]["checks"] == 2
     assert payload["small_signal_stability"]["changes"]
-    assert len(primary) == 1
+    assert len(primary_runs) == 1
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["config"] == str((EXAMPLES / "buck-example.pes").resolve())
     assert not list(tmp_path.glob("*.md"))
@@ -65,20 +70,15 @@ def test_report_filename_does_not_change_with_the_bridge_preset(tmp_path, preset
     assert (tmp_path / "buck-example_report.json").is_file()
 
 
-def test_missing_addon_warns_and_continues_the_ordinary_simulation(tmp_path, monkeypatch):
-    def absent(_name):
-        raise addon_assembly.AddonUnavailableError("report provider is unavailable")
+@pytest.mark.parametrize("installed", [False, True])
+def test_unavailable_report_warns_and_continues(tmp_path, monkeypatch, installed):
+    def missing_entry(name):
+        if not installed:
+            raise addon_assembly.AddonUnavailableError(name)
+        return None
 
-    _replace_report_resolver(monkeypatch, absent)
+    _replace_report_resolver(monkeypatch, missing_entry)
     with pytest.warns(RuntimeWarning, match="addon is unavailable.*skipping this section"):
-        assert peslite.main(_args(tmp_path, "--report")) == 0
-    assert (tmp_path / "summary.json").is_file()
-    assert not list(tmp_path.glob("*_report.json"))
-
-
-def test_addon_without_a_report_entry_point_warns_and_continues(tmp_path, monkeypatch):
-    _replace_report_resolver(monkeypatch, lambda _name: None)
-    with pytest.warns(RuntimeWarning, match="addon is unavailable"):
         assert peslite.main(_args(tmp_path, "--report")) == 0
     assert (tmp_path / "summary.json").is_file()
     assert not list(tmp_path.glob("*_report.json"))
@@ -218,23 +218,14 @@ def test_named_grid_profiles_prefer_user_files_and_combine_in_one_run(tmp_path, 
     assert peslite.main([*args, "--report=grid_code:./ieee_2800_2_2026.json"]) == 2
 
 
-def test_select_sections_in_one_run(tmp_path, monkeypatch, capsys):
+def test_select_sections_in_one_run(tmp_path, primary_runs, capsys):
     args, grid = _grid_args(tmp_path)
-    calls = []
-    run = peslite.Simulation.run
-
-    def counted(self, **kwargs):
-        if kwargs.get("info"):
-            calls.append(self)
-        return run(self, **kwargs)
-
-    monkeypatch.setattr(peslite.Simulation, "run", counted)
     assert peslite.main(["--report", *args, f"--report={grid}", "--json"]) == 0
     output = json.loads(capsys.readouterr().out)["output"]
     path = tmp_path / "gfl-example_report.json"
     assert str(path) in output["files"]
     payload = json.loads(path.read_text())
-    assert len(calls) == 1
+    assert len(primary_runs) == 1
     assert payload["small_signal_stability"]["checks"] == 2
     assert payload["grid_code"]["status"] == "fail"
     assert payload["grid_code"]["checks"]["voltage"]["first_violation"] == pytest.approx(.02)
