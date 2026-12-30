@@ -26,7 +26,7 @@ history and then export it afterward.
 | `ctrl.<unit>.csv` | `simulation.output.signals: 1` | Controller signals for one unit. |
 | `energy.csv` | `simulation.output.energy: 1` | Stored energy and power-balance history. |
 | `summary.json` | End of every run | Stop reason, solver counts, protection, peaks and diagnostics. |
-| `<name>_report.json` | Python `--report`, with the `online_analysis` addon available | Optional report sections, including `small_signal_stability`. |
+| `<name>_report.json` | [Report requested](CLI-Reference.md#optional-simulation-report) | Selected analysis sections from available addons. |
 | `simulation.pes` | Always | Complete resolved configuration used for the run. |
 
 `simulation.pes` is not a temporary file. It records defaults and command-line changes and can be

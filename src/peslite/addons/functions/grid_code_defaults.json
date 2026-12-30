@@ -1,0 +1,5 @@
+{
+  "checks": {
+    "terminal_voltage": {"signal": "v", "start": 0.9, "end": 1.0, "minimum": 0.9, "maximum": 1.1}
+  }
+}

@@ -21,7 +21,7 @@ def _args(out, *options):
 def _replace_report_resolver(monkeypatch, resolver):
     def import_addon(name, category):
         assert (name, category) == ("online_analysis", "function")
-        return SimpleNamespace(small_signal_report=resolver("small_signal_report"))
+        return SimpleNamespace(small_signal_stability=resolver("small_signal_stability"))
 
     monkeypatch.setattr(addon_assembly, "import_addon", import_addon)
 
@@ -70,7 +70,7 @@ def test_missing_addon_warns_and_continues_the_ordinary_simulation(tmp_path, mon
         raise addon_assembly.AddonUnavailableError("report provider is unavailable")
 
     _replace_report_resolver(monkeypatch, absent)
-    with pytest.warns(RuntimeWarning, match="addon is unavailable.*without a report"):
+    with pytest.warns(RuntimeWarning, match="addon is unavailable.*skipping this section"):
         assert peslite.main(_args(tmp_path, "--report")) == 0
     assert (tmp_path / "summary.json").is_file()
     assert not list(tmp_path.glob("*_report.json"))
@@ -98,10 +98,14 @@ def test_report_runtime_errors_do_not_fall_back_to_running_the_simulation_again(
     def broken(*args, **kwargs):
         raise ValueError("report implementation failed")
 
-    _replace_report_resolver(monkeypatch, lambda _name: broken)
-    with pytest.raises(ValueError, match="report implementation failed"):
-        peslite.main(_args(tmp_path, "--report"))
-    assert not (tmp_path / "summary.json").exists()
+    _replace_report_resolver(monkeypatch, lambda _name: lambda params: addon_assembly.Report(broken))
+    with pytest.warns(RuntimeWarning, match="report implementation failed"):
+        assert peslite.main(_args(tmp_path, "--report")) == 0
+    payload = json.loads((tmp_path / "buck-example_report.json").read_text())
+    assert payload["small_signal_stability"] == {
+        "status": "error", "error": "report implementation failed",
+    }
+    assert (tmp_path / "summary.json").is_file()
 
 
 def test_without_the_flag_the_addon_is_not_imported(tmp_path, monkeypatch, capsys):
@@ -156,3 +160,140 @@ def test_python_runs_use_the_same_report_file_lifecycle(tmp_path):
     assert path.is_file()
     peslite.Simulation(params).run(name="my-case", out_dir=tmp_path)
     assert not path.exists()
+
+
+def _grid_args(tmp_path, **options):
+    plan = tmp_path / "requirements.json"
+    plan.write_text(json.dumps({
+        "unit": "vsc",
+        "checks": {"voltage": {"signal": "v", "start": .02, "end": .025, "minimum": 1.5}},
+        **options,
+    }))
+    return ["gfl-example", "--out", str(tmp_path), "--set", "simulation.progress.enable=0",
+            "--set", "simulation.t_end=0.025", "--set", "simulation.output.signals=0",
+            "--set", "units.vsc.bridge.model=averaging",
+            "--set", "simulation.energy_check=off"], f"grid_code:{plan}"
+
+
+def test_grid_report_uses_bundled_limits_unless_a_file_is_named(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    args, _ = _grid_args(tmp_path)
+    path = tmp_path / "gfl-example_report.json"
+    assert peslite.main([*args, "--report=grid_code"]) == 0
+    report = json.loads(path.read_text())["grid_code"]
+    assert report["unit"] == "vsc"
+    assert report["checks"]["terminal_voltage"]["status"] == "inconclusive"
+    assert peslite.main([*args, "--report=grid_code:requirements.json"]) == 0
+    assert set(json.loads(path.read_text())["grid_code"]["checks"]) == {"voltage"}
+
+
+def test_select_sections_in_one_run(tmp_path, monkeypatch, capsys):
+    args, grid = _grid_args(tmp_path)
+    calls = []
+    run = peslite.Simulation.run
+
+    def counted(self, **kwargs):
+        if kwargs.get("info"):
+            calls.append(self)
+        return run(self, **kwargs)
+
+    monkeypatch.setattr(peslite.Simulation, "run", counted)
+    assert peslite.main(["--report", *args, f"--report={grid}", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)["output"]
+    path = tmp_path / "gfl-example_report.json"
+    assert str(path) in output["files"]
+    payload = json.loads(path.read_text())
+    assert len(calls) == 1
+    assert payload["small_signal_stability"]["checks"] == 2
+    assert payload["grid_code"]["status"] == "fail"
+    assert payload["grid_code"]["checks"]["voltage"]["first_violation"] == pytest.approx(.02)
+
+
+def test_grid_report_does_not_run_online_analysis(tmp_path, monkeypatch):
+    args, grid = _grid_args(tmp_path)
+    run = peslite.Simulation.run
+
+    def offline(self, **kwargs):
+        assert kwargs.get("observe") is None
+        return run(self, **kwargs)
+
+    monkeypatch.setattr(peslite.Simulation, "run", offline)
+    assert peslite.main([*args, f"--report={grid}"]) == 0
+    assert set(json.loads((tmp_path / "gfl-example_report.json").read_text())) == {"grid_code"}
+
+
+@pytest.mark.parametrize("failure", ["missing", "observe", "finish"])
+def test_one_section_failure_preserves_the_other(tmp_path, monkeypatch, failure):
+    args, grid = _grid_args(tmp_path)
+    original = addon_assembly.import_addon
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("test analysis failure")
+
+    def provider(name, category):
+        if name != "online_analysis":
+            return original(name, category)
+        if failure == "missing":
+            raise addon_assembly.AddonUnavailableError(name)
+        return SimpleNamespace(small_signal_stability=lambda params: addon_assembly.Report(
+            broken, observe=broken if failure == "observe" else None, times=(0.0,)))
+
+    monkeypatch.setattr(addon_assembly, "import_addon", provider)
+    with pytest.warns(RuntimeWarning, match="--report"):
+        assert peslite.main([*args, f"--report=small_signal_stability,{grid}"]) == 0
+    report = json.loads((tmp_path / "gfl-example_report.json").read_text())
+    assert report["grid_code"]["status"] == "fail"
+    if failure == "missing":
+        assert "small_signal_stability" not in report
+    else:
+        assert report["small_signal_stability"]["status"] == "error"
+
+
+@pytest.mark.parametrize("selection", ["unknown", "grid_code:missing.json",
+                                      "small_signal_stability,small_signal_stability"])
+def test_invalid_report_request_stops_before_simulation(tmp_path, selection, capsys):
+    assert peslite.main(_args(tmp_path, "--json", "--report=" + selection)) == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "configuration_error"
+    assert selection.split(",")[0] in error["message"]
+    assert not (tmp_path / "summary.json").exists()
+
+
+@pytest.mark.parametrize("options", [{"unit": "unknown"}, {"checks": {}},
+                                    {"checks": {"test": {"signal": "p", "start": 2,
+                                                         "end": 1, "minimum": 0}}}])
+def test_bad_grid_settings_are_rejected_before_running(tmp_path, options, capsys):
+    args, grid = _grid_args(tmp_path, **options)
+    assert peslite.main([*args, f"--report={grid}", "--json"]) == 2
+    assert "grid_code" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert not (tmp_path / "summary.json").exists()
+
+
+def test_online_settings_and_watch_validation(tmp_path, capsys):
+    settings = tmp_path / "online.json"
+    args = _args(tmp_path, f"--report=small_signal_stability:{settings}", "--json")
+    settings.write_text(json.dumps({"watch": ["unknown.signal"]}))
+    assert peslite.main(args) == 2
+    assert "unknown watch" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert not (tmp_path / "summary.json").exists()
+    settings.write_text(json.dumps({"interval": .0005, "watch": ["output.u"]}))
+    assert peslite.main(args) == 0
+    payload = json.loads((tmp_path / "buck-example_report.json").read_text())
+    assert payload["small_signal_stability"]["checks"] == 3
+
+
+def test_missing_declared_dependency_skips_its_report(tmp_path, monkeypatch):
+    args, grid = _grid_args(tmp_path)
+    original = addon_assembly.import_addon
+
+    def missing(name, category):
+        if name == "grid_code":
+            raise ModuleNotFoundError(name="peslite.addons.functions.offline_analysis")
+        return original(name, category)
+
+    monkeypatch.setattr(addon_assembly, "import_addon", missing)
+    with pytest.warns(RuntimeWarning, match="grid_code requires .*offline_analysis"):
+        assert peslite.main([*args, f"--report={grid}"]) == 0
+    assert (tmp_path / "summary.json").is_file()
+    assert not (tmp_path / "plant.csv").exists()
+    assert not list(tmp_path.glob("*_report.json"))

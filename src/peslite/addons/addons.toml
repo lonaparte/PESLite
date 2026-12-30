@@ -69,6 +69,7 @@ control = false
 function = true
 installation = "standard"
 dependencies = []
+reports = ["small_signal_stability"]
 summary = "Online stability, operating-point, response and energy analysis."
 
 [offline_analysis]
@@ -96,6 +97,7 @@ control = false
 function = true
 installation = "standard"
 dependencies = ["offline_analysis", "online_analysis"]
+reports = ["grid_code"]
 summary = "Grid-code tests of converter terminal response and protection."
 
 [thermal]

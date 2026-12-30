@@ -11,6 +11,7 @@ from typing import Mapping
 import numpy as np
 from scipy.integrate import cumulative_trapezoid
 
+from ...assembly.addons import Report, write_report
 from ...assembly.syntax import Params
 from ...control.blocks import complex_power
 from ...solver.simulation import Simulation, SimulationResult, json_value
@@ -150,6 +151,22 @@ def evaluate(result: SimulationResult, *, unit: str, checks: Mapping[str, Limit]
                                   for name, row in rows.items()}})
 
 
+def grid_code(params: Params, *, unit: str | None = None,
+              checks: Mapping[str, dict] | None = None) -> Report:
+    """Prepare terminal checks for an ordinary simulation report."""
+    if checks is None:
+        checks = json.loads(Path(__file__).with_name("grid_code_defaults.json").read_text(encoding="utf-8"))["checks"]
+    if unit is not None and (not isinstance(unit, str) or not unit):
+        raise ValueError("provide a unit name")
+    params.unit(unit).base.require("v_ll_rms", "f0", where=unit)
+    if unit is None:
+        unit = next(iter(params.units))
+    if not isinstance(checks, Mapping) or not checks:
+        raise ValueError("provide a nonempty checks object")
+    limits = {name: Limit(**options) for name, options in checks.items()}
+    return Report(lambda result: evaluate(result, unit=unit, checks=limits), signals=True)
+
+
 def run(cases: Mapping[str, Params], *, unit: str, checks: Mapping[str, Limit],
         out_dir: str | Path) -> dict:
     """Run named cases sequentially and retain the normal simulation files for each."""
@@ -164,6 +181,5 @@ def run(cases: Mapping[str, Params], *, unit: str, checks: Mapping[str, Limit],
             params = params.replace(**{"simulation.output.signals": True})
         result = Simulation(params).run(out_dir=root / name)
         reports[name] = evaluate(result, unit=unit, checks=checks)
-    (root / "report.json").write_text(json.dumps(reports, indent=2, allow_nan=False) + "\n",
-                                      encoding="utf-8")
+    write_report(root / "report.json", reports)
     return reports

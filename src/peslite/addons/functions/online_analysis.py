@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import heapq
-import json
 import math
 import time
 from collections import deque
@@ -14,6 +13,7 @@ from typing import Any, TYPE_CHECKING
 
 import numpy as np
 
+from ...assembly.addons import Report, run_reports, write_report
 from ...defaults import (DEFAULT_LINEARIZATION_RELATIVE_STEP,
                          DEFAULT_STABILITY_MULTIPLIER_TOLERANCE,
                          DEFAULT_STABILITY_PERIODIC_TOLERANCE)
@@ -201,15 +201,10 @@ class SmallSignalReport:
 
     def write(self, directory: str | Path, *, name: str = "simulation") -> tuple[Path, ...]:
         """Write this analysis as one section of the simulation's JSON report."""
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        data_path = directory / f"{name}_report.json"
         payload = {"checks": self.checks, "evaluations": self.evaluations,
                    "reused_baselines": self.reused_baselines, "wall_time": self.wall_time,
                    "changes": self.changes}
-        data_path.write_text(json.dumps({"small_signal_stability": payload}, indent=2,
-                                        allow_nan=False) + "\n", encoding="utf-8")
-        self.files = (data_path,)
+        self.files = (write_report(Path(directory) / f"{name}_report.json", {"small_signal_stability": payload}),)
         return self.files
 
 
@@ -253,14 +248,32 @@ def small_signal_report(sim: Simulation, *, times: Iterable[float] = (),
     Unchanged parameters do not justify reusing an old transition matrix. Multirate reference
     maps cannot use endpoints from the split main run.
     """
-    _validate_options(relative_step, periodic_tolerance, multiplier_tolerance, period)
-    if not math.isfinite(change_tolerance) or change_tolerance < 0.0:
-        raise ValueError("change_tolerance must be finite and nonnegative")
     if sim.result is not None:
         raise ValueError("small_signal_report runs a fresh Simulation; it must not have run already")
     if not sim._rebuildable:
         raise ValueError("small_signal_report requires rebuildable parts; use factories, not instances")
-    start, end = sim.p.simulation.initial.t, sim.p.simulation.t_end
+    report = small_signal_stability(
+        sim.p, times=times, interval=interval, period=period, watch=watch,
+        relative_step=relative_step, periodic_tolerance=periodic_tolerance,
+        multiplier_tolerance=multiplier_tolerance, change_tolerance=change_tolerance,
+    )
+    sections, files = run_reports(
+        sim, {"small_signal_stability": report}, strict=True, out_dir=out_dir,
+        name=name, info=info, timeout=timeout, max_rhs=max_rhs,
+    )
+    return SmallSignalReport(**sections["small_signal_stability"], files=files)
+
+
+def small_signal_stability(params, *, times=(), interval=None, period=None, watch=(),
+                           relative_step=DEFAULT_LINEARIZATION_RELATIVE_STEP,
+                           periodic_tolerance=DEFAULT_STABILITY_PERIODIC_TOLERANCE,
+                           multiplier_tolerance=DEFAULT_STABILITY_MULTIPLIER_TOLERANCE,
+                           change_tolerance=1e-6) -> Report:
+    """Prepare sparse online observations without starting a simulation."""
+    _validate_options(relative_step, periodic_tolerance, multiplier_tolerance, period)
+    if not math.isfinite(change_tolerance) or change_tolerance < 0.0:
+        raise ValueError("change_tolerance must be finite and nonnegative")
+    start, end = params.simulation.initial.t, params.simulation.t_end
     selected = set(times)
     if interval is not None:
         if not math.isfinite(interval) or interval <= 0.0:
@@ -269,11 +282,13 @@ def small_signal_report(sim: Simulation, *, times: Iterable[float] = (),
                         if start + i * interval < end)
     if any(not math.isfinite(t) or t < start or t > end for t in selected):
         raise ValueError("analysis times must be finite and within the simulation interval")
-    changes = sim.p.changes
+    changes = params.changes
     selected.update(change.t for change in changes if start <= change.t <= end)
     selected.update((start, end))
     targets = deque(sorted(selected))
     watched = tuple(watch)
+    if isinstance(watch, str) or any(not isinstance(key, str) for key in watched):
+        raise ValueError("watch must be a list of signal, state or parameter names")
     if any(name.startswith("analysis.") for name in watched):
         raise ValueError("analysis.* is reserved for report metrics, not watched signal aliases")
     records: dict[float, dict] = {}
@@ -315,7 +330,7 @@ def small_signal_report(sim: Simulation, *, times: Iterable[float] = (),
     def next_endpoint():
         return waiting[0][0] if waiting else None
 
-    def observe(t, states, read_values, *, final, stop_reason):
+    def observe(sim, t, states, read_values, *, final, stop_reason):
         nonlocal was_tripped
         while waiting and (final or waiting[0][0] <= t + TIME_EPS):
             endpoint, _index, point = heapq.heappop(waiting)
@@ -352,30 +367,29 @@ def small_signal_report(sim: Simulation, *, times: Iterable[float] = (),
             analyze(point)
         return None if final else next_endpoint()
 
-    result = sim.run(out_dir=out_dir, name=name, info=info, observe=observe, times=selected,
-                     observe_values=reported, timeout=timeout, max_rhs=max_rhs)
-    previous, timeline = {}, []
-    metric_names = sorted({name for entry in records.values() for name in entry
-                           if name.startswith("analysis.")})
-    for t, entry in sorted(records.items()):
-        # Clear values from a preceding valid check when a later check is unavailable.
-        entry = {**dict.fromkeys(metric_names), **entry}
-        delta = {}
-        for key, raw in entry.items():
-            value = _report_value(raw)
-            old = previous.get(key)
-            equal = value == old
-            if type(value) in (int, float) and type(old) in (int, float):
-                equal = math.isclose(value, old, rel_tol=change_tolerance, abs_tol=change_tolerance)
-            if key not in previous or not equal:
-                delta[key] = value
-                previous[key] = value
-        if delta:
-            timeline.append({"t": t, "changes": delta})
-    report = SmallSignalReport(tuple(timeline), len(records), evaluations, reused, analysis_wall)
-    if result.out_dir is not None:
-        result.files.extend(report.write(result.out_dir, name=name))
-    return report
+    def finish(result):
+        previous, timeline = {}, []
+        metric_names = sorted({name for entry in records.values() for name in entry
+                               if name.startswith("analysis.")})
+        for t, entry in sorted(records.items()):
+            # Clear values from a preceding valid check when a later check is unavailable.
+            entry = {**dict.fromkeys(metric_names), **entry}
+            delta = {}
+            for key, raw in entry.items():
+                value = _report_value(raw)
+                old = previous.get(key)
+                equal = value == old
+                if type(value) in (int, float) and type(old) in (int, float):
+                    equal = math.isclose(value, old, rel_tol=change_tolerance, abs_tol=change_tolerance)
+                if key not in previous or not equal:
+                    delta[key] = value
+                    previous[key] = value
+            if delta:
+                timeline.append({"t": t, "changes": delta})
+        return {"changes": tuple(timeline), "checks": len(records), "evaluations": evaluations,
+                "reused_baselines": reused, "wall_time": analysis_wall}
+
+    return Report(finish, observe=observe, times=selected, watch=reported)
 
 
 # Operating-point classification

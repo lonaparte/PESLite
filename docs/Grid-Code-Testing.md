@@ -4,7 +4,37 @@ The `grid_code` addon checks a three-phase converter against limits you specify.
 requires the selected unit to remain untripped. Choose the disturbances, time windows and
 thresholds from the grid code applicable to your installation.
 
-## Run a voltage dip
+## Check one simulation
+
+```bash
+peslite case.pes --report=grid_code
+```
+
+The addon uses its bundled `grid_code_defaults.json` to check terminal voltage for a single unit.
+The limits are illustrative. For a case with multiple units, specify `unit` in a custom file.
+
+Save the following example as `requirements.json` in the current directory and adjust the
+unit, time windows and limits for your case.
+
+```json
+{
+  "unit": "vsc",
+  "checks": {
+    "terminal_voltage": {"signal": "v", "start": 0.86, "end": 0.89, "minimum": 0.85},
+    "recovered_power": {"signal": "p", "start": 0.93, "end": 0.95, "minimum": 0.25, "maximum": 0.35}
+  }
+}
+```
+
+```bash
+peslite case.pes --report=grid_code:requirements.json
+```
+
+The command records terminal signals and writes the verdict under `grid_code` in
+`case_report.json`. Define disturbances in the simulation file. A failed limit is a test
+result and does not change the simulation exit code.
+
+## Compare a voltage dip with a baseline
 
 Run this example from the PESLite repository root.
 
