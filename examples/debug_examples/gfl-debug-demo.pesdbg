@@ -1,4 +1,4 @@
-model: ../gfl-example.pes
+model: ../demos/gfl-demo.pes
 state_policy: continue
 
 @debug

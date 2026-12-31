@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.solver import (AdaptiveSolver, Bag, DormandPrince45, Empty, FixedStepSolver,
                             Model, MultirateSolver, OutputMethod, SolverCheck, SpectralBound,
                             make_solver)
@@ -229,10 +229,10 @@ def test_stability_reuses_unchanged_strongly_connected_blocks(monkeypatch):
     assert len(solver._block_eigenvalues) == 3
 
 
-@pytest.mark.parametrize("example", ["gfl-example", "wpt-lcc-example"])
-def test_explicit_step_check_and_linearization_share_the_exact_circuit_matrix(example):
+@pytest.mark.parametrize("demo", ["gfl-demo", "wpt-lcc-demo"])
+def test_explicit_step_check_and_linearization_share_the_exact_circuit_matrix(demo):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / f"{example}.pes",
+        DEMOS / f"{demo}.pes",
         **QUIET,
         **{"simulation.solver.circuit_model": "device"},
     ))
@@ -254,7 +254,7 @@ def test_explicit_step_check_and_linearization_share_the_exact_circuit_matrix(ex
 @pytest.mark.parametrize("form", ["device", "statewise", "nodal"])
 def test_linear_blocks_follow_model_state_order(form):
     model = peslite.Simulation(peslite.load(
-        EXAMPLES / "wpt-lcc-example.pes", **QUIET, **{"simulation.solver.circuit_model": form},
+        DEMOS / "wpt-lcc-demo.pes", **QUIET, **{"simulation.solver.circuit_model": form},
     )).system.model
     y = model.get_initial_values()
     model.rhs(0.0, y)
@@ -371,8 +371,8 @@ def test_custom_inner_explicit_method_uses_the_projected_stability_model():
 
 
 @pytest.mark.long
-@pytest.mark.parametrize("path", sorted(EXAMPLES.glob("*-example.pes")), ids=lambda p: p.stem)
-def test_every_bundled_example_runs_with_the_solver(path, tmp_path):
+@pytest.mark.parametrize("path", sorted(DEMOS.glob("*-demo.pes")), ids=lambda p: p.stem)
+def test_every_bundled_demo_runs_with_the_solver(path, tmp_path):
     sim = peslite.Simulation(peslite.load(path, **QUIET, **{"simulation.t_end": 0.002}))
     result = sim.run(out_dir=tmp_path / path.stem)
     assert sim.ph_report.verdict == "port-hamiltonian"
@@ -381,7 +381,7 @@ def test_every_bundled_example_runs_with_the_solver(path, tmp_path):
 
 
 def test_make_solver_builds_the_configured_integrator():
-    params = peslite.load(EXAMPLES / "gfl-example.pes")
+    params = peslite.load(DEMOS / "gfl-demo.pes")
     model = peslite.System(params).model
     settings = params.simulation.solver
     cases = {
@@ -401,7 +401,7 @@ def test_make_solver_builds_the_configured_integrator():
 
 
 def test_multirate_rejects_a_schedule_without_continuous_states():
-    params = peslite.load(EXAMPLES / "gfl-example.pes")
+    params = peslite.load(DEMOS / "gfl-demo.pes")
     model = peslite.System(params).model
     settings = params.simulation.solver
     configured = settings.__class__(**{
@@ -422,7 +422,7 @@ def test_a_stiff_inner_group_can_use_an_implicit_method(method, tmp_path):
         "simulation.t_end": 0.002,
     }
     reference = peslite.Simulation(peslite.load(
-        EXAMPLES / "cable-gfl-example.pes",
+        DEMOS / "cable-gfl-demo.pes",
         **common,
         **{
             "simulation.solver.type": "adaptive",
@@ -432,7 +432,7 @@ def test_a_stiff_inner_group_can_use_an_implicit_method(method, tmp_path):
         },
     )).run(out_dir=tmp_path / "reference").final_states()
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "cable-gfl-example.pes",
+        DEMOS / "cable-gfl-demo.pes",
         **common,
         **{"simulation.solver.subsystems": {
             "cable1": {"step": 1, "method": method},
@@ -452,7 +452,7 @@ def test_a_stiff_inner_group_can_use_an_implicit_method(method, tmp_path):
 
 
 def test_one_inner_group_uses_one_method():
-    params = peslite.load(EXAMPLES / "gfl-example.pes")
+    params = peslite.load(DEMOS / "gfl-demo.pes")
     model = peslite.System(params).model
     with pytest.raises(ValueError, match="share one method"):
         MultirateSolver(
@@ -643,7 +643,7 @@ def test_observational_output_stage_is_pruned_or_promoted_by_rhs_dependencies():
                          ids=["single-rate", "mid-window"])  # 2 ms lies inside a 3 dt window
 def test_a_run_continues_exactly_from_a_saved_state(tmp_path, split):
     def run(t_end, out, **changes):
-        params = peslite.load(EXAMPLES / "gfl-example.pes", **QUIET, **FAST, **split,
+        params = peslite.load(DEMOS / "gfl-demo.pes", **QUIET, **FAST, **split,
                               **{"simulation.t_end": t_end}, **changes)
         return peslite.Simulation(params).run(out_dir=out)
 
@@ -690,7 +690,7 @@ def test_solver_kernel_does_not_import_application_layers():
 
 def test_multistep_methods_report_lightly_damped_circuit_modes(tmp_path):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "gfl-example.pes",
+        DEMOS / "gfl-demo.pes",
         **QUIET,
         **{
             "simulation.t_end": 5e-4,
@@ -707,7 +707,7 @@ def test_multistep_methods_report_lightly_damped_circuit_modes(tmp_path):
 def test_device_equations_follow_commands_changed_at_a_commutation(tmp_path):
     counts = {}
     for circuit_model in ("device", "statewise"):
-        params = peslite.load(EXAMPLES / "wpt-scc-example.pes", **QUIET, **{
+        params = peslite.load(DEMOS / "wpt-scc-demo.pes", **QUIET, **{
             "simulation.solver.circuit_model": circuit_model,
             "simulation.t_end": 1e-4,
             "simulation.solver.subsystems": {},

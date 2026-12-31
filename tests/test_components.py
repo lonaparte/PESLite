@@ -8,7 +8,7 @@ import pytest
 
 import peslite
 import peslite.components.onnx as onnx_component
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly import ADC, MeasurementPorts
 from peslite.components import (
     AveragingModel,
@@ -253,7 +253,7 @@ def test_rlc_constructors_accept_values_in_resistance_inductance_capacitance_ord
 
 def test_unit_delegates_sampling_to_adc_and_actuation_to_bridge():
     p = peslite.load(
-        EXAMPLES / "gfl-example.pes",
+        DEMOS / "gfl-demo.pes",
         **{"units.vsc.bridge.model": "pwm_averaging"},
     )
     unit = peslite.Simulation(p).unit()
@@ -381,7 +381,7 @@ def test_ideal_averaging_bridge_has_no_timer_register_or_delay_state():
 
 def test_duty_register_states_are_owned_by_pwm():
     params = peslite.load(
-        EXAMPLES / "gfl-example.pes",
+        DEMOS / "gfl-demo.pes",
         **{"units.vsc.bridge.model": "switching"},
     )
     names = set(peslite.Simulation(params).state_names())

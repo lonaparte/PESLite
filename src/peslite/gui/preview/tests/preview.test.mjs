@@ -57,10 +57,10 @@ test('shares native syntax acceptance with the Python parser', () => {
 });
 
 test('parses every bundled native simulation file with matching event targets', () => {
-  const examples = fileURLToPath(new URL('../../../../../examples/', import.meta.url));
-  const files = readdirSync(examples).filter(name => name.endsWith('.pes'))
-    .map(name => join(examples, name));
-  files.push(join(examples, 'templates', 'template.pes'));
+  const demos = fileURLToPath(new URL('../../../../../examples/demos/', import.meta.url));
+  const files = readdirSync(demos).filter(name => name.endsWith('.pes'))
+    .map(name => join(demos, name));
+  files.push(join(demos, '..', 'templates', 'template.pes'));
   for (const file of files) {
     const model = parsePES(readFileSync(file, 'utf8'));
     assert.deepEqual(model.diagnostics.filter(item => item.severity === 'error'), [], file);
@@ -398,8 +398,8 @@ test('describes blocks and connections from parser-owned metadata', () => {
 });
 
 test('resolves parameter-domain definitions without a component-domain table', () => {
-  const examples = fileURLToPath(new URL('../../../../../examples/', import.meta.url));
-  const source = readFileSync(join(examples, 'gfl-example.pes'), 'utf8');
+  const demos = fileURLToPath(new URL('../../../../../examples/demos/', import.meta.url));
+  const source = readFileSync(join(demos, 'gfl-demo.pes'), 'utf8');
   const model = parsePES(source);
   const vsc = model.views[0].nodes.find(node => node.id === 'vsc');
   assert.equal(vsc.definition.path, 'units.vsc');

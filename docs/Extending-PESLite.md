@@ -5,15 +5,14 @@ events. Installed modules under `peslite/addons/` and project-local modules unde
 directory beside a simulation file share the same package search paths and registries. Import any
 types kept elsewhere before loading a simulation file that names them.
 
-The root `examples/` directory contains simulation files and a `templates/` directory for
-`peslite create`. Bundled addon implementations live under `peslite.addons`, while test fixtures
+`peslite create` uses the templates in `examples/templates/`. Bundled addon implementations live under `peslite.addons`, while test fixtures
 exercise the same interfaces in the test suite.
 
 Project-local controllers, components and functions can live beside a simulation rather than in
 the installed package. Their exact search rules and their relationship to the output directory are
 defined once in [Project Workspace](Project-Workspace.md).
 
-The bundled `cable-gfl-example` uses the core cable component with either its delayed Bergeron or
+The bundled `cable-gfl-demo` uses the core cable component with either its delayed Bergeron or
 segmented lumped model. Project-local implementations use the same component interface and
 registration mechanism.
 

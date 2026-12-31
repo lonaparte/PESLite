@@ -8,7 +8,7 @@ import pytest
 from scipy.linalg import expm
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.solver import AdaptiveSolver, AutoSolver, ConfigError, DormandPrince45, FixedStepSolver, make_solver
 from peslite.solver.integrators import (ExponentialSolver, ImplicitSolver, LinearSystem, ModeJacobian, Structure,
                                         _Factor, _ShiftFactor, _TABLEAUX, _increment, integrator,
@@ -27,7 +27,7 @@ QUIET = {"simulation.progress.enable": 0, "simulation.solver.linearisations": 0}
 ])
 def test_solver_method_values_are_normalized(solver_type, method, canonical, expected):
     params = peslite.load(
-        EXAMPLES / "gfl-example.pes",
+        DEMOS / "gfl-demo.pes",
         **{"simulation.solver.type": solver_type, "simulation.solver.method": method},
     )
     solver = make_solver(params.simulation.solver, peslite.System(params).model)
@@ -94,7 +94,7 @@ def test_auto_switches_for_stiffness_and_returns_when_the_dynamics_change():
 
 
 def test_auto_uses_exponential_steps_on_a_stiff_cable(tmp_path):
-    params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **QUIET, **{
+    params = peslite.load(DEMOS / "cable-gfl-demo.pes", **QUIET, **{
         "simulation.t_end": 0.002,
         "simulation.energy_check": "off",
         "elements.cable1.sections": 8,
@@ -217,7 +217,7 @@ def test_exact_submatrix_preserves_feedback_outside_the_netlist_block():
 
 @pytest.mark.parametrize("form", ["device", "statewise", "nodal"])
 def test_exact_circuit_block_retains_continuous_control_feedback(form):
-    params = peslite.load(EXAMPLES / "gfl-example.pes", **{
+    params = peslite.load(DEMOS / "gfl-demo.pes", **{
         "units.vsc.bridge.model": "averaging",
         "simulation.solver.circuit_model": form,
         "events.connect_vsc.t": 0.0,
@@ -244,11 +244,11 @@ def test_exact_circuit_block_retains_continuous_control_feedback(form):
     )
 
 
-@pytest.mark.parametrize("example", sorted(path.stem for path in EXAMPLES.glob("*.pes")))
-def test_exact_circuit_blocks_match_the_rhs_jacobian(example):
+@pytest.mark.parametrize("demo", sorted(path.stem for path in DEMOS.glob("*.pes")))
+def test_exact_circuit_blocks_match_the_rhs_jacobian(demo):
     """Netlist matrices are in netlist state order; placement must map them, transforms included.
     Each advertised column covers every row of its circuit."""
-    model = peslite.System(peslite.load(EXAMPLES / f"{example}.pes", **QUIET)).model
+    model = peslite.System(peslite.load(DEMOS / f"{demo}.pes", **QUIET)).model
     for y in (model.get_initial_values(),
               model.get_initial_values() + np.linspace(0.5, 2.0, model.n_states)):
         f0 = model.rhs(0.0, y)
@@ -270,7 +270,7 @@ def test_exact_circuit_blocks_match_the_rhs_jacobian(example):
 
 
 def test_partial_netlist_keeps_the_branch_voltage_derivative():
-    params = peslite.load(EXAMPLES / "buck-example.pes", **{
+    params = peslite.load(DEMOS / "buck-demo.pes", **{
         "units.converter.bridge.model": "averaging",
     })
     model = peslite.System(params).model
@@ -382,7 +382,7 @@ def test_adaptive_jacobian_uses_the_actual_integrated_rhs():
 @pytest.mark.parametrize("form", ["device", "statewise", "nodal"])
 def test_jacobian_includes_state_feedback_inside_a_source(form):
     params = peslite.load(
-        EXAMPLES / "gfl-example.pes",
+        DEMOS / "gfl-demo.pes",
         **{"simulation.solver.circuit_model": form, "units.vsc.dclink.source.k": 10.0},
     )
     system = peslite.System(params)
@@ -399,7 +399,7 @@ def test_jacobian_includes_state_feedback_inside_a_source(form):
 
 
 def test_nodal_group_solve_matches_the_dense_newton_system():
-    model = peslite.System(peslite.load(EXAMPLES / "two-converters-example.pes")).model
+    model = peslite.System(peslite.load(DEMOS / "two-converters-demo.pes")).model
     structure = model.linear_structure()
     assert structure.groups and structure.interface.size
     y = model.get_initial_values() + 1.0
@@ -418,7 +418,7 @@ def test_nodal_group_solve_matches_the_dense_newton_system():
 
 
 def test_assembly_and_solvers_share_one_circuit_structure():
-    system = peslite.System(peslite.load(EXAMPLES / "two-converters-example.pes"))
+    system = peslite.System(peslite.load(DEMOS / "two-converters-demo.pes"))
     model = system.model
     linear = linear_system(model)
 
@@ -432,7 +432,7 @@ def test_assembly_and_solvers_share_one_circuit_structure():
 
 
 def test_make_solver_uses_each_configured_circuit_model():
-    params = peslite.load(EXAMPLES / "two-converters-example.pes")
+    params = peslite.load(DEMOS / "two-converters-demo.pes")
     model = peslite.System(params).model
     settings = params.simulation.solver
 
@@ -467,7 +467,7 @@ def test_circuit_models_preserve_the_same_simulation_equations(method, tmp_path)
     def run(**changes):
         nonlocal runs
         params = peslite.load(
-            EXAMPLES / "gfl-example.pes",
+            DEMOS / "gfl-demo.pes",
             **QUIET,
             **{"simulation.t_end": 0.003, "events.connect_vsc.t": 0.0,
                "events.connect_vsc.ramp": 0.005},
@@ -503,7 +503,7 @@ def test_circuit_models_preserve_the_same_simulation_equations(method, tmp_path)
 ])
 def test_implicit_solver_settings_reject_ineffective_combinations(changes, message):
     with pytest.raises(ConfigError, match=message):
-        peslite.load(EXAMPLES / "gfl-example.pes", **changes)
+        peslite.load(DEMOS / "gfl-demo.pes", **changes)
 
 
 @pytest.mark.parametrize("method", ["trapezoidal", "radau"])

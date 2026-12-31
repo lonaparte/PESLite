@@ -159,7 +159,7 @@ def test_open_loop_startup_ramps_from_the_topology_neutral_duty(bridge, neutral)
 def test_registered_carrier_keeps_its_own_topology_capabilities(monkeypatch):
     from dataclasses import replace
     import peslite
-    from conftest import EXAMPLES
+    from conftest import DEMOS
     from peslite.assembly.control import make_control_modulator
     from peslite.components.bridge import HalfBridge, make_bridge
     from peslite.components.pwm import CarrierComparison, validate_modulator
@@ -169,7 +169,7 @@ def test_registered_carrier_keeps_its_own_topology_capabilities(monkeypatch):
     class CustomCarrier(CarrierComparison):
         pass
 
-    params = peslite.load(EXAMPLES / "buck-example.pes",
+    params = peslite.load(DEMOS / "buck-demo.pes",
                           **{"units.converter.bridge.model": "switching"})
     monkeypatch.setitem(MODULATOR_TYPES, "test_carrier", CustomCarrier)
     profile = replace(CONTROL_TYPES["dc"], modulator="test_carrier")
@@ -190,9 +190,9 @@ def test_control_profiles_declare_one_static_interface_contract():
 
 def test_direct_measured_controller_output_declares_its_input_dependency():
     import peslite
-    from conftest import EXAMPLES
+    from conftest import DEMOS
 
-    params = peslite.load(EXAMPLES / "buck-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-demo.pes").replace(**{
         "units.converter.bridge.model": "averaging",
         "units.converter.ctrl.outputs": {"duty": "meas.duty_feedforward"},
     })
@@ -328,9 +328,9 @@ def test_power_feedback_filters_signed_instantaneous_product_and_restores_state(
 @pytest.mark.parametrize("wired", [False, True])
 def test_declared_power_loop_outside_the_active_graph_is_not_constructed(wired):
     import peslite
-    from conftest import EXAMPLES
+    from conftest import DEMOS
 
-    params = peslite.load(EXAMPLES / "wpt-example.pes").replace(**{
+    params = peslite.load(DEMOS / "wpt-demo.pes").replace(**{
         "units.charger.primary.ctrl.loops.PowerControl": {
             "kp": 0.001, "ki": 0.1, "minimum": 0.0, "maximum": 1.0,
         },
@@ -423,9 +423,9 @@ def test_phase_coordinate_translation_preserves_pi_tracking(mode, reference):
 
 def test_converter_control_entry_points_share_explicit_port_power():
     import peslite
-    from conftest import EXAMPLES
+    from conftest import DEMOS
 
-    params = peslite.load(EXAMPLES / "wpt-ss-example.pes")
+    params = peslite.load(DEMOS / "wpt-ss-demo.pes")
     controllers = [peslite.System(params).units["charger.primary"].ctrl for _ in range(2)]
     buffers = [controller._last_measurement for controller in controllers]
     for controller in controllers:
@@ -447,7 +447,7 @@ def test_converter_control_entry_points_share_explicit_port_power():
         }))
     with pytest.raises(ValueError, match="electrical-port power"):
         controllers[0].sample(0.0, 5.0, 48.0, 24.0)
-    open_loop = peslite.System(peslite.load(EXAMPLES / "wpt-example.pes")).units[
+    open_loop = peslite.System(peslite.load(DEMOS / "wpt-demo.pes")).units[
         "charger.primary"
     ].ctrl
     open_loop(0.0, peslite.ADCSample(t=0.0, values={

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import (DCVoltageLimitParams, FrequencyLimitParams, OvercurrentParams,
                                      ProtectionParams, VoltageLimitParams)
 from peslite.control import Startup
@@ -106,7 +106,7 @@ def test_pwm_start_clears_error_integrators_once(gfl):
 
 def test_presynchronisation_does_not_seed_a_pwm_start_integrator():
     params = peslite.load(
-        EXAMPLES / "gfm-psc-example.pes",
+        DEMOS / "gfm-psc-demo.pes",
         **{"simulation.solver.linearisations": 0, "simulation.progress.enable": 0},
     )
     cfg = params.unit("vsc")
@@ -248,9 +248,9 @@ def test_controller_block_states_use_entity_first_names(gfl):
             controller.set_state({"startup.stpes": 1})
 
 
-@pytest.mark.parametrize("name", ["gfm-psc-example.pes", "gfm-vsg-example.pes"])
+@pytest.mark.parametrize("name", ["gfm-psc-demo.pes", "gfm-vsg-demo.pes"])
 def test_grid_forming_controller_presynchronises_to_terminal_voltage(name, tmp_path):
-    params = peslite.load(EXAMPLES / name, **{
+    params = peslite.load(DEMOS / name, **{
         "simulation.t_end": 0.03,
         "simulation.progress.enable": 0,
         "simulation.solver.linearisations": 0,

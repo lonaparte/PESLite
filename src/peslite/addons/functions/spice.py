@@ -2,7 +2,7 @@
 
 A ``.cir`` file describes the topology and every device with netlist cards::
 
-    gfl-example                                      title (line 1)
+    gfl-demo                                      title (line 1)
     .options sbase=2000000.0 vbase=690.0 freq=50.0   base (CodeSim names)
     Cpcc pcc 0 c_pu=0.02 r_d_pu=0.5                  bus capacitor (C card to 0)
     Lline pcc bus2 x_pu=0.05 r_pu=0.005              series R-L branch (L card)

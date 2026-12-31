@@ -7,7 +7,7 @@ import pytest
 import yaml
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import from_dict, read_initial
 from peslite.components.pwm import (CarrierComparison, _DeadTimeSequence, PulseSequence,
                                     SwitchingSequence, SynchronousCarrier)
@@ -91,7 +91,7 @@ def test_synchronous_carrier_uses_the_selected_alignment(alignment):
 
 
 def test_alignment_uses_the_existing_modulator_configuration_boundary():
-    params = peslite.load(EXAMPLES / "buck-open-loop-example.pes")
+    params = peslite.load(DEMOS / "buck-open-loop-demo.pes")
     assert params.units["converter"].pwm.alignment == "center"
     assert CarrierComparison(100e3).alignment == "center"
     assert SynchronousCarrier(1).alignment == "center"
@@ -181,11 +181,11 @@ def test_pwm_register_layout_rejects_state_collisions(registers, modulator, matc
             switching_state=topology.switching_state)
 
 
-@pytest.mark.parametrize("example", ["gfl", "buck", "wpt"])
+@pytest.mark.parametrize("demo", ["gfl", "buck", "wpt"])
 @pytest.mark.parametrize("mode", ["switching", "pwm_averaging", "averaging"])
-def test_explicit_default_does_not_add_policy_or_state(example, mode):
+def test_explicit_default_does_not_add_policy_or_state(demo, mode):
     from peslite.assembly.syntax import read_tree
-    tree = read_tree(EXAMPLES / f"{example}-example.pes")
+    tree = read_tree(DEMOS / f"{demo}-demo.pes")
     from peslite.assembly.syntax import _unit_items
     initial = from_dict(tree)
     changes = {f"units.{name}.bridge.model": mode for name, _ in _unit_items(initial.units)}
@@ -202,10 +202,10 @@ def test_explicit_default_does_not_add_policy_or_state(example, mode):
                 assert unit.bridge._sequence is unit.bridge.modulator
 
 
-@pytest.mark.parametrize("example", ["gfl", "buck", "wpt"])
+@pytest.mark.parametrize("demo", ["gfl", "buck", "wpt"])
 @pytest.mark.long
-def test_default_configuration_generates_identical_cpp(example, tmp_path):
-    params = _case(example, "switching")
+def test_default_configuration_generates_identical_cpp(demo, tmp_path):
+    params = _case(demo, "switching")
     explicit = _with_explicit_pwm_defaults(params)
     for name, config in (("omitted", params), ("explicit", explicit)):
         peslite.Simulation(config).export("cpp", tmp_path / name, name="equivalent", variables=("common",))
@@ -246,7 +246,7 @@ def test_switching_continuation_restores_the_applied_waveform(
     assert np.max(np.abs(error) / scale) < 1e-9
 
 
-@pytest.mark.parametrize("example, synchronous, update, control_offset", [
+@pytest.mark.parametrize("demo, synchronous, update, control_offset", [
     ("gfl", False, "pulse", None), ("gfl", True, "pulse", None),
     ("buck", False, "pulse", None), ("wpt", False, "pulse", None),
     ("gfl", True, "interval", None), ("gfl", True, "interval", 10e-6),
@@ -254,12 +254,12 @@ def test_switching_continuation_restores_the_applied_waveform(
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("variables", [("common",), ("all",)])
 @pytest.mark.long
-def test_native_carrier_pulse_updates_match_python(example, synchronous, update, control_offset, restart,
+def test_native_carrier_pulse_updates_match_python(demo, synchronous, update, control_offset, restart,
                                                    variables, tmp_path):
-    params = _case(example, "switching")
+    params = _case(demo, "switching")
     from peslite.assembly.syntax import _unit_items
     changes = {f"units.{name}.pwm.pattern_sync": update for name, _ in _unit_items(params.units)}
-    changes["simulation.t_end"] = 80e-6 if example == "wpt" else .001
+    changes["simulation.t_end"] = 80e-6 if demo == "wpt" else .001
     if synchronous:
         changes["units.vsc.pwm.sync"] = "synchronous"
     if control_offset is not None:  # the control clock differs from the PWM load clock

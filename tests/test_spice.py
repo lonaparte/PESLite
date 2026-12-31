@@ -7,26 +7,26 @@ import math
 from pathlib import Path
 
 import pytest
-from conftest import EXAMPLES
+from conftest import DEMOS
 
 from peslite.addons.functions.spice import read_simulation, write_simulation
 from peslite.assembly.syntax import SimulationFileError, dump, load, read_initial, read_simulation_file, to_dict
 from peslite.cli import main
 from peslite.solver.model import ConfigError
 
-EXAMPLE_FILES = sorted(EXAMPLES.glob("*-example.pes"))
+DEMO_FILES = sorted(DEMOS.glob("*-demo.pes"))
 FIXTURE = Path(__file__).parent / "fixtures" / "codesim_passive.cir"
 
 
-def _cir(tmp_path: Path, example: str) -> Path:
-    source = EXAMPLES / f"{example}.pes"
-    target = tmp_path / f"{example}.cir"
+def _cir(tmp_path: Path, demo: str) -> Path:
+    source = DEMOS / f"{demo}.pes"
+    target = tmp_path / f"{demo}.cir"
     assert main(["convert", str(source), str(target)]) == 0
     return target
 
 
-@pytest.mark.parametrize("source", EXAMPLE_FILES, ids=lambda path: path.stem)
-def test_every_example_converts_to_an_equivalent_netlist(tmp_path, source):
+@pytest.mark.parametrize("source", DEMO_FILES, ids=lambda path: path.stem)
+def test_every_demo_converts_to_an_equivalent_netlist(tmp_path, source):
     target = _cir(tmp_path, source.stem)
     text = target.read_text(encoding="utf-8")
     assert not any(line.startswith(("@", "base:", "units:")) for line in text.splitlines())
@@ -35,13 +35,13 @@ def test_every_example_converts_to_an_equivalent_netlist(tmp_path, source):
     assert to_dict(load(target)) == to_dict(load(source)) == to_dict(load(back))
 
 
-def test_netlist_example_is_the_grid_following_case():
-    assert to_dict(load(EXAMPLES / "gfl-example2.cir")) == to_dict(load(EXAMPLES / "gfl-example.pes"))
+def test_netlist_demo_is_the_grid_following_case():
+    assert to_dict(load(DEMOS / "gfl-demo.cir")) == to_dict(load(DEMOS / "gfl-demo.pes"))
 
 
 def test_netlist_cards_describe_topology_and_devices(tmp_path):
-    lines = _cir(tmp_path, "gfl-example").read_text(encoding="utf-8").splitlines()
-    assert lines[0] == "gfl-example"
+    lines = _cir(tmp_path, "gfl-demo").read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "gfl-demo"
     assert ".options sbase=2.0e6 vbase=690.0 freq=50.0 units=si" in lines
     assert "Cpcc pcc 0 c_pu=0.02 r_d_pu=0.5" in lines
     assert "Xgrid pcc 0 source x_pu=0.4 r_pu=0.04" in lines
@@ -49,7 +49,7 @@ def test_netlist_cards_describe_topology_and_devices(tmp_path):
     assert any("ctrl.loops.SRFPLL.kp_pu=20.0" in line for line in lines)
     assert ".event connect_vsc type=connect target=vsc t=0.2 ramp=1.0" in lines
     assert lines[-2:] == [".tran 2.5e-05 3.0", ".end"]
-    _, interface = read_simulation_file(tmp_path / "gfl-example.cir")
+    _, interface = read_simulation_file(tmp_path / "gfl-demo.cir")
     assert interface == "@circuit\ngrid -- pcc\nvsc -- pcc\n"
 
 
@@ -69,7 +69,7 @@ def test_written_netlist_reads_back_to_the_same_mapping():
     assert tree_back == tree
 
 
-@pytest.mark.parametrize("source", EXAMPLE_FILES, ids=lambda path: path.stem)
+@pytest.mark.parametrize("source", DEMO_FILES, ids=lambda path: path.stem)
 def test_dump_writes_a_netlist_that_loads_back(tmp_path, source):
     p = load(source)
     dump(p, tmp_path / "case.cir")
@@ -95,7 +95,7 @@ def test_errors_report_the_netlist_line(tmp_path):
 
 def test_convert_command_writes_both_formats(tmp_path):
     source = tmp_path / "case.pes"
-    source.write_text((EXAMPLES / "buck-example.pes").read_text(encoding="utf-8"), encoding="utf-8")
+    source.write_text((DEMOS / "buck-demo.pes").read_text(encoding="utf-8"), encoding="utf-8")
     assert main(["convert", str(source)]) == 0
     assert main(["convert", str(tmp_path / "case.cir"), str(tmp_path / "back.pes")]) == 0
     assert to_dict(load(tmp_path / "back.pes")) == to_dict(load(source))

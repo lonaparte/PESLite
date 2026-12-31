@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly import Event, Scenario, register_event_type
 from peslite.assembly.events import EVENT_TYPES, SourceScenario, events_for, switching_schedule
 from peslite.assembly.syntax import ConfigError, dumps, from_dict, read_tree
@@ -17,7 +17,7 @@ from peslite.control import Startup
 
 
 def _gfl():
-    return peslite.load(EXAMPLES / "gfl-example.pes")
+    return peslite.load(DEMOS / "gfl-demo.pes")
 
 
 def _event(name, **entry):
@@ -86,7 +86,7 @@ def test_event_entries_reject_unknown_missing_and_nonfinite_values(entry, messag
 
 
 def test_cross_section_names_are_scoped_and_ambiguous_event_targets_are_rejected():
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["sources"]["vsc"] = tree["sources"].pop("grid")
     tree["events"] = {}
     params = from_dict(tree)
@@ -96,7 +96,7 @@ def test_cross_section_names_are_scoped_and_ambiguous_event_targets_are_rejected
     with pytest.raises(ValueError, match="ambiguous.*sources.*units"):
         system.switch("vsc", False, 0.0)
 
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["sources"]["vsc"] = tree["sources"].pop("grid")
     with pytest.raises(ConfigError, match="target.*ambiguous.*sources.*units"):
         from_dict(tree)
@@ -179,9 +179,9 @@ def test_set_paths_use_si_pu_rules_and_detect_same_time_conflicts():
     with pytest.raises(ConfigError, match="pwm.f_sw cannot change during a run"):
         _gfl().replace(**_set("bad", 1.0, **{"units.vsc.pwm.f_sw": 10_000.0}))
     # Loop fields declared structural (type, period, state-defining switches) are rejected.
-    psc = peslite.load(EXAMPLES / "gfm-psc-example.pes").replace(
+    psc = peslite.load(DEMOS / "gfm-psc-demo.pes").replace(
         **{"units.vsc.ctrl.loops.PSC.power_filter.bandwidth": 5.0})
-    wpt = peslite.load(EXAMPLES / "wpt-load-example.pes")
+    wpt = peslite.load(DEMOS / "wpt-load-demo.pes")
     for params, path, value in (
             (_gfl(), "units.vsc.ctrl.loops.SRFPLL.normalisation", "amplitude"),
             (_gfl(), "units.vsc.ctrl.loops.SRFPLL.period", 1e-4),
@@ -262,7 +262,7 @@ def test_variable_binding_detects_mixed_syntax_connection_conflicts():
 
 
 def test_scoped_connection_variables_do_not_confuse_equal_names_in_different_sections():
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["sources"]["vsc"] = tree["sources"].pop("grid")
     tree["events"] = {"stop": {"type": "set", "t": 0.1, "set": {
         "sources.vsc.connected": False, "units.vsc.connected": False,
@@ -275,7 +275,7 @@ def test_scoped_connection_variables_do_not_confuse_equal_names_in_different_sec
 
 
 def test_custom_event_scope_is_determined_by_its_variable_paths():
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["sources"]["vsc"] = tree["sources"].pop("grid")
     tree["events"] = {"mark": {"type": "test_mark", "target": "vsc", "t": 0.1, "level_pu": 0.2}}
     p = from_dict(tree)

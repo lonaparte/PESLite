@@ -11,7 +11,7 @@ from scipy.integrate import quad
 
 import peslite
 from peslite import register_loop_type
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.control.loops import SRFPLL
 from peslite.addons.functions.online_analysis import energy_closure, small_signal
 from peslite.addons.functions.plotting import plot_result
@@ -135,9 +135,9 @@ def test_buck_mpc_tracks_current_and_load_change_with_bounded_duty(mode, tmp_pat
 
 
 @pytest.mark.parametrize("mode", ["pwm_averaging", "averaging"])
-def test_vsc_mpc_example_tracks_its_mean_current_with_each_actuation_timing(
-        examples, mode, tmp_path):
-    params = peslite.load(examples / "mpc-vsc-example.pes", **{
+def test_vsc_mpc_demo_tracks_its_mean_current_with_each_actuation_timing(
+        demos, mode, tmp_path):
+    params = peslite.load(demos / "mpc-vsc-demo.pes", **{
         "simulation.progress.enable": False,
         "simulation.t_end": 0.01,
         "units.vsc.bridge.model": mode,
@@ -150,8 +150,8 @@ def test_vsc_mpc_example_tracks_its_mean_current_with_each_actuation_timing(
 
 
 @pytest.mark.parametrize("mode", ["switching", "pwm_averaging", "averaging"])
-def test_vsc_mpc_full_matrix_example_runs_through_each_bridge_model(examples, mode, tmp_path):
-    params = peslite.load(examples / "mpc-vsc-matrices-example.pes", **{
+def test_vsc_mpc_full_matrix_demo_runs_through_each_bridge_model(demos, mode, tmp_path):
+    params = peslite.load(demos / "mpc-vsc-matrices-demo.pes", **{
         "simulation.progress.enable": False,
         "simulation.t_end": 0.006,
         "units.vsc.bridge.model": mode,
@@ -173,8 +173,8 @@ def test_vsc_mpc_full_matrix_example_runs_through_each_bridge_model(examples, mo
     assert controller.fallback_count == 0
 
 
-def test_vsc_mpc_full_matrix_example_tracks_its_reference_event(examples, tmp_path):
-    params = peslite.load(examples / "mpc-vsc-matrices-example.pes", **{
+def test_vsc_mpc_full_matrix_demo_tracks_its_reference_event(demos, tmp_path):
+    params = peslite.load(demos / "mpc-vsc-matrices-demo.pes", **{
         "simulation.progress.enable": False,
         "simulation.t_end": 0.016,
     })
@@ -663,8 +663,8 @@ def test_custom_mpc_loop_requires_an_explicit_native_adapter(tmp_path):
         peslite.export(params, "cpp", tmp_path)
 
 
-def test_mpc_composes_with_control_and_component_addons(examples, tmp_path):
-    params = peslite.load(examples / "cable-gfl-example.pes", **{
+def test_mpc_composes_with_control_and_component_addons(demos, tmp_path):
+    params = peslite.load(demos / "cable-gfl-demo.pes", **{
         "simulation.t_end": 0.001,
         "simulation.progress.enable": 0,
         "simulation.solver.linearisations": 0,
@@ -735,12 +735,12 @@ def test_mpc_export_uses_the_shared_native_control_backend(format, filename, tmp
 
 
 @pytest.mark.static
-@pytest.mark.parametrize("example", [
-    "mpc-buck-example.pes",
-    "mpc-vsc-matrices-example.pes",
+@pytest.mark.parametrize("demo", [
+    "mpc-buck-demo.pes",
+    "mpc-vsc-matrices-demo.pes",
 ])
-def test_mpc_cpp_export_accepts_runtime_parameters(example, tmp_path):
-    params = peslite.load(EXAMPLES / example)
+def test_mpc_cpp_export_accepts_runtime_parameters(demo, tmp_path):
+    params = peslite.load(DEMOS / demo)
     peslite.export(params, "cpp", tmp_path, variables=("all",))
     assert (tmp_path / "peslite.cpp").is_file()
 
@@ -762,33 +762,33 @@ def _assert_native_mpc_result(actual_dir, expected_dir):
 
 
 @pytest.mark.long
-@pytest.mark.parametrize("example, duration", [
-    ("mpc-buck-example.pes", 1e-4),
-    ("mpc-vsc-example.pes", 1e-4),
-    ("mpc-vsc-matrices-example.pes", 0.02),
+@pytest.mark.parametrize("demo, duration", [
+    ("mpc-buck-demo.pes", 1e-4),
+    ("mpc-vsc-demo.pes", 1e-4),
+    ("mpc-vsc-matrices-demo.pes", 0.02),
 ])
 @pytest.mark.parametrize("variables", [(), ("all",)])
 def test_generated_cpp_mpc_matches_python_plant_and_controller(
-        example, duration, variables, tmp_path):
+        demo, duration, variables, tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
-    params = peslite.load(EXAMPLES / example).replace(**{
+    params = peslite.load(DEMOS / demo).replace(**{
         "simulation.t_end": duration,
         "simulation.output.precision": 17,
     })
-    if example == "mpc-buck-example.pes" and variables == ("all",):
+    if demo == "mpc-buck-demo.pes" and variables == ("all",):
         params = params.replace(**{
             "units.converter.ctrl.loops.PredictiveCurrentControl.fallback_input": [0.4],
             "units.converter.ctrl.loops.PredictiveCurrentControl.current_min": -100.0,
             "units.converter.ctrl.loops.PredictiveCurrentControl.current_max": 100.0,
         })
-    project = tmp_path / Path(example).stem
+    project = tmp_path / Path(demo).stem
     _source, native, python = _run_generated(
         params, project, compiler, variables=variables,
     )
     _assert_native_mpc_result(native, python)
-    if example == "mpc-buck-example.pes" and variables == ("all",):
+    if demo == "mpc-buck-demo.pes" and variables == ("all",):
         changes = {
             "units.converter.ctrl.loops.PredictiveCurrentControl.tracking_weight": 2.5,
             "units.converter.ctrl.loops.PredictiveCurrentControl.rate_weight": 0.03,

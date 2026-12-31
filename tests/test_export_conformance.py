@@ -1,10 +1,10 @@
-"""Compare the exported backends with the same Python trajectory for each bundled example."""
+"""Compare the exported backends with the same Python trajectory for each bundled demo."""
 
 import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from test_cpp_export import _compiler
 from test_cpp_parameters import _table
 from test_native_cache import require_wasm
@@ -12,7 +12,7 @@ from test_native_cache import require_wasm
 pytestmark = [pytest.mark.long, pytest.mark.serial]
 
 
-@pytest.fixture(scope="module", params=sorted(EXAMPLES.glob("*.pes")), ids=lambda path: path.stem)
+@pytest.fixture(scope="module", params=sorted(DEMOS.glob("*.pes")), ids=lambda path: path.stem)
 def trajectory(request, tmp_path_factory):
     params = peslite.load(request.param)
     end = params.simulation.t_end

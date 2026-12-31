@@ -104,7 +104,7 @@ def test_temperature_dependent_resistor_is_memoryless_in_a_complete_circuit(tmp_
     import peslite
 
     params = peslite.load(
-        Path(__file__).resolve().parents[1] / "examples" / "buck-open-loop-example.pes",
+        Path(__file__).resolve().parents[1] / "examples" / "demos" / "buck-open-loop-demo.pes",
         **{
             "simulation.t_end": 2.0e-4,
             "simulation.output.period": 1.0e-5,

@@ -2,7 +2,7 @@
 
 The scenarios have constant commands after a 50 ms connection ramp. GFL injects 0.3 pu DC
 power, PSC requests 0.5 pu, VSG requests 0.2 pu, and the shared-bus pair requests 0.3 pu per
-converter. These are specified test operating points, not claims that every example settles
+converter. These are specified test operating points, not claims that every demo settles
 under arbitrary loading. The original 20 kHz PWM, computation delay and electrical network
 are retained; no separate small-signal plant is constructed.
 """
@@ -16,7 +16,7 @@ import peslite
 import pytest
 from scipy.optimize import linear_sum_assignment
 
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.addons.functions.online_analysis import small_signal, small_signal_report
 from peslite.assembly.syntax import from_dict, to_dict
 from peslite.solver.linearization import (active_coordinates, coordinate_difference, coordinate_width,
@@ -36,12 +36,12 @@ def ac_parameters():
         "units.vsc.bridge.model": "pwm_averaging",
     }
     specifications = {
-        "gfl": ("gfl-example.pes", {"units.vsc.dclink.source.i_pu": 0.3,
+        "gfl": ("gfl-demo.pes", {"units.vsc.dclink.source.i_pu": 0.3,
                                     "units.vsc.ctrl.loops.DCVoltageControl.feedforward": 0.3}),
-        "psc": ("gfm-psc-example.pes", {}),
-        "vsg": ("gfm-vsg-example.pes", {"units.vsc.ctrl.references.p_ref_pu": 0.2}),
+        "psc": ("gfm-psc-demo.pes", {}),
+        "vsg": ("gfm-vsg-demo.pes", {"units.vsc.ctrl.references.p_ref_pu": 0.2}),
     }
-    trees = {name: to_dict(peslite.load(EXAMPLES / filename, **{**common, **changes}))
+    trees = {name: to_dict(peslite.load(DEMOS / filename, **{**common, **changes}))
              for name, (filename, changes) in specifications.items()}
     mixed = copy.deepcopy(trees["gfl"])
     mixed["units"] = {"gfl": mixed["units"]["vsc"],

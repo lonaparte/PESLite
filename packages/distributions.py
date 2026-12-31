@@ -251,8 +251,8 @@ def check(directory: str | Path = "dist") -> None:
             "share/peslite/examples/templates/template.pes",
         ],
         "peslite": [
-            "share/peslite/examples/gfl-example.pes",
-            "share/peslite/examples/debug/gfl-debug-example.pesdbg",
+            "share/peslite/examples/demos/gfl-demo.pes",
+            "share/peslite/examples/debug_examples/gfl-debug-demo.pesdbg",
         ],
         "peslite-gui": [
             "peslite/gui/legacy_yaml.py",

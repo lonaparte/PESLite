@@ -11,7 +11,7 @@ import numpy as np
 import peslite
 import pytest
 
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.addons.functions.online_analysis import energy_closure, small_signal_report
 from peslite.solver.linearization import linearize_loop
 from peslite.solver.model import Empty, Model
@@ -21,7 +21,7 @@ pytestmark = pytest.mark.long
 
 
 def _params(**overrides):
-    return peslite.load(EXAMPLES / "buck-example.pes", **{
+    return peslite.load(DEMOS / "buck-demo.pes", **{
         "simulation.t_end": 0.002, "simulation.energy_check": "off",
         "simulation.output.states": False, "simulation.output.signals": False,
         "simulation.output.energy": False, "simulation.output.period": 0.0001,
@@ -177,14 +177,14 @@ def test_event_parameters_and_watches_keep_canonical_names_and_same_time_merge(t
     })
     sim = peslite.Simulation(params)
     report = small_signal_report(sim, times=[0.002037], watch=["output.u", "elements.load.r"],
-                                 out_dir=tmp_path, name="buck-example")
+                                 out_dir=tmp_path, name="buck-demo")
     path = "units.converter.ctrl.references.voltage"
     assert _values(report, path) == [(0.0, 24.0), (0.001237, 18.0)]
     assert _values(report, "elements.load.r") == [(0.0, 6.0), (0.001237, 8.0)]
     assert any(entry["t"] == 0.002037 for entry in report.changes)
     assert sum(entry["t"] == 0.001237 for entry in report.changes) == 1
     assert "output.u" in report.changes[0]["changes"]
-    assert report.files == (tmp_path / "buck-example_report.json",)
+    assert report.files == (tmp_path / "buck-demo_report.json",)
     saved = json.loads(report.files[0].read_text())
     assert set(saved) == {"small_signal_stability"}
     assert saved["small_signal_stability"]["changes"] == list(report.changes)

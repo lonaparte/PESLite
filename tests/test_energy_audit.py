@@ -5,11 +5,11 @@ import pytest
 import peslite
 from peslite.addons.functions.online_analysis import energy_closure
 from peslite.assembly.syntax import read_initial
-from conftest import EXAMPLES
+from conftest import DEMOS
 
 
 def test_energy_probes_restore_held_inputs_before_rectifier_startup(tmp_path):
-    sim = peslite.Simulation(peslite.load(EXAMPLES / "wpt-load-example.pes", **{
+    sim = peslite.Simulation(peslite.load(DEMOS / "wpt-load-demo.pes", **{
         "simulation.t_end": 1e-6, "simulation.output.period": 1e-7,
     }))
     primary = sim.unit("charger.primary")
@@ -18,10 +18,10 @@ def test_energy_probes_restore_held_inputs_before_rectifier_startup(tmp_path):
     assert result.plant["charger.secondary.u_g"][0] == pytest.approx(0.0)
 
 
-@pytest.mark.parametrize("example", ["buck", "buck-boost"])
+@pytest.mark.parametrize("demo", ["buck", "buck-boost"])
 @pytest.mark.parametrize("model", ["device", "statewise", "nodal"])
-def test_restart_during_freewheeling_is_independent_of_energy_probes(example, model, tmp_path):
-    params = peslite.load(EXAMPLES / f"{example}-example.pes", **{
+def test_restart_during_freewheeling_is_independent_of_energy_probes(demo, model, tmp_path):
+    params = peslite.load(DEMOS / f"{demo}-demo.pes", **{
         "units.converter.bridge.model": "switching",
         "units.converter.pwm.pattern_sync": "pulse",
         "simulation.solver.circuit_model": model,
@@ -39,7 +39,7 @@ def test_restart_during_freewheeling_is_independent_of_energy_probes(example, mo
 
 
 def test_energy_probe_restores_nonzero_command_on_failure(monkeypatch):
-    sim = peslite.Simulation(peslite.load(EXAMPLES / "buck-example.pes"))
+    sim = peslite.Simulation(peslite.load(DEMOS / "buck-demo.pes"))
     model = sim.system.model
     unit = sim.unit()
     model.set_zoh_input(unit.zoh, 0.25)
@@ -55,7 +55,7 @@ def test_energy_probe_restores_nonzero_command_on_failure(monkeypatch):
 
 
 def test_energy_closure_of_open_loop_buck(tmp_path):
-    params = peslite.load(EXAMPLES / "buck-open-loop-example.pes", **{
+    params = peslite.load(DEMOS / "buck-open-loop-demo.pes", **{
         "simulation.t_end": 2.0e-3,
         "simulation.output.energy": True,
         "simulation.solver.phs_check_step": 1,
@@ -69,7 +69,7 @@ def test_energy_closure_of_open_loop_buck(tmp_path):
 
 
 def test_energy_closure_uses_accepted_steps_instead_of_rounded_csv_rows(tmp_path):
-    params = peslite.load(EXAMPLES / "buck-open-loop-example.pes", **{
+    params = peslite.load(DEMOS / "buck-open-loop-demo.pes", **{
         "simulation.t_end": 5.0e-4,
         "simulation.output.energy": True,
         "simulation.output.period": 2.0e-4,

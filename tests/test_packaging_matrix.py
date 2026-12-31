@@ -133,7 +133,7 @@ def test_templates_and_cases_have_distinct_owners():
         distributions = json.load(handle)["distributions"]
     assert distributions["peslite-core"]["files"] == ["examples/templates/*"]
     assert distributions["peslite"]["files"] == [
-        "examples/*.pes", "examples/*.cir", "examples/debug/*.pesdbg",
+        "examples/demos/*.pes", "examples/demos/*.cir", "examples/debug_examples/*.pesdbg",
         "src/peslite/addons/functions/grid_code_defaults.json",
         "src/peslite/addons/grid_code/*.json",
     ]

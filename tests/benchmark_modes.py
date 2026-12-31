@@ -2,7 +2,7 @@
 
 This is deliberately not a pytest module: a full run takes minutes and wall-clock performance is
 machine dependent.  It has no pass/fail threshold.  Run it from the repository root with
-``python -B tests/benchmark_modes.py``; the unmodified ``gfl-example.pes`` is used except for the
+``python -B tests/benchmark_modes.py``; the unmodified ``gfl-demo.pes`` is used except for the
 bridge-model selection and the adaptive averaging case's solver settings.
 """
 
@@ -32,14 +32,14 @@ def main() -> int:
     parser.add_argument("--repeats", type=int, default=1,
                         help="complete runs per mode; the order rotates between repeats")
     parser.add_argument("--t-end", type=float, default=None,
-                        help="optional shorter stop time for profiling; default: use the example")
+                        help="optional shorter stop time for profiling; default: use the demo")
     parser.add_argument("--case", action="append", choices=CASES,
                         help="benchmark only this case; repeat to select more than one")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
 
-    config = ROOT / "examples" / "gfl-example.pes"
+    config = ROOT / "examples" / "demos" / "gfl-demo.pes"
     base = load(config)
     cases = tuple(dict.fromkeys(args.case)) if args.case else CASES
     samples = {case: [] for case in cases}

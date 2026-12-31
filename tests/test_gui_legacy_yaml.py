@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import parse_native_text
 from peslite.addons.functions.legacy_yaml import read_simulation
 from peslite.gui.legacy_yaml import preview as legacy_yaml_preview
@@ -20,9 +20,9 @@ def _legacy_source(path: Path) -> str:
     return source.splitlines()[0] + '\n' + yaml.safe_dump(tree, sort_keys=False)
 
 
-@pytest.mark.parametrize('case', ['buck-example', 'two-converters-example', 'wpt-example'])
+@pytest.mark.parametrize('case', ['buck-demo', 'two-converters-demo', 'wpt-demo'])
 def test_legacy_samples_normalize_without_rewriting(case):
-    path = EXAMPLES / f'{case}.pes'
+    path = DEMOS / f'{case}.pes'
     text = _legacy_source(path)
     response = legacy_yaml_preview(text, path)
     assert response['diagnostics'] == []
@@ -34,7 +34,7 @@ def test_legacy_samples_normalize_without_rewriting(case):
 
 
 def test_legacy_controller_scoping_and_event_boundaries():
-    path = EXAMPLES / 'two-converters-example.pes'
+    path = DEMOS / 'two-converters-demo.pes'
     response = legacy_yaml_preview(_legacy_source(path), path)
     assert response['diagnostics'] == []
     views = {view['name']: view for view in response['model']['views']}

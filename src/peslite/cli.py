@@ -27,8 +27,8 @@ from .solver.simulation import Simulation, SimulationResult, json_value, validat
 
 # --------------------------------------------------------- command-line entry
 
-def _example_configs_dir() -> Path:
-    """Return the root examples directory, from a checkout or an installed wheel."""
+def _examples_dir() -> Path:
+    """Return the examples directory, from a checkout or an installed wheel."""
     source = Path(__file__).resolve().parents[2] / "examples"
     if source.is_dir():
         return source
@@ -47,31 +47,32 @@ def _example_configs_dir() -> Path:
     return source
 
 
-_EXAMPLE_CONFIGS = _example_configs_dir()
+_EXAMPLES = _examples_dir()
+_DEMO_CONFIGS = _EXAMPLES / "demos"
 _RESULTS = Path.cwd() / DEFAULT_OUTPUT_DIRECTORY
 CASE_SUFFIXES = (".pes", *simulation_formats())
 
 
 def _config_path(value: str | None) -> Path:
     if value is None:
-        default = _EXAMPLE_CONFIGS / "gfl-example.pes"
+        default = _DEMO_CONFIGS / "gfl-demo.pes"
         if default.is_file():
             return default.resolve()
         configs = sorted(
-            p for p in _EXAMPLE_CONFIGS.iterdir()
+            p for p in _DEMO_CONFIGS.glob("*")
             if p.is_file() and p.suffix.lower() in CASE_SUFFIXES
         )
         if not configs:
-            raise FileNotFoundError("no bundled example configurations available")
+            raise FileNotFoundError("no bundled demo configurations available")
         return configs[0]
     path = Path(value).expanduser()
     candidates = [path]
     if not path.suffix:
         candidates += [path.with_suffix(s) for s in CASE_SUFFIXES]
-    example = _EXAMPLE_CONFIGS / path
-    candidates.append(example)
+    demo = _DEMO_CONFIGS / path
+    candidates.append(demo)
     if not path.suffix:
-        candidates += [example.with_suffix(s) for s in CASE_SUFFIXES]
+        candidates += [demo.with_suffix(s) for s in CASE_SUFFIXES]
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
@@ -281,8 +282,8 @@ def _command_parser(*args, **kwargs) -> argparse.ArgumentParser:
 
 def _add_configuration_arguments(ap: argparse.ArgumentParser, *, optional: bool = False) -> None:
     ap.add_argument("config", nargs="?" if optional else None,
-                    help="simulation file path or bundled example name"
-                         + ("; default: gfl-example" if optional else ""))
+                    help="simulation file path or bundled demo name"
+                         + ("; default: gfl-demo" if optional else ""))
     ap.add_argument("--set", action="append", default=[], type=parse_override, metavar="PATH=VALUE",
                     help="override a dotted parameter path (repeatable)")
     ap.add_argument("--initial", default=None, metavar="FILE",
@@ -545,7 +546,7 @@ def _create_main(argv=None) -> int | _CommandOutcome:
     if name.name != args.name or name.suffix not in extensions:
         ap.error(f"provide a file name ending in {', '.join(extensions)} in the current directory")
     target = Path.cwd() / name
-    templates = _EXAMPLE_CONFIGS / "templates"
+    templates = _EXAMPLES / "templates"
     template = templates / "template.pes"
     replacements = ()
     if name.suffix == ".py":
@@ -955,7 +956,7 @@ def _debug_main(argv=None) -> int | _CommandOutcome:
         ap = _command_parser(prog=f"peslite debug {history_command}",
                              description=f"{'List' if history_command == 'ls' else 'Remove'} "
                                          "debug runs for a case in the current output directory.")
-        ap.add_argument("config", help="simulation file path or bundled example name")
+        ap.add_argument("config", help="simulation file path or bundled demo name")
         if history_command == "rm":
             ap.add_argument("runs", nargs="*", metavar="RUN_ID", help="run ID printed by debug ls")
             ap.add_argument("--all", action="store_true", help="remove every run for this case")

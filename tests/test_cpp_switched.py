@@ -9,7 +9,7 @@ import pytest
 
 import peslite
 from peslite.assembly.syntax import from_dict
-from conftest import EXAMPLES
+from conftest import DEMOS
 from test_cpp_parameters import _compile, _compiler
 
 pytestmark = pytest.mark.long
@@ -160,17 +160,17 @@ def test_native_exponential_steps_match_the_python_run(tmp_path, diode, method):
         np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12, err_msg=name)
 
 
-@pytest.mark.parametrize("example, method, t_end", [
-    ("wpt-example", "exponential", 0.0002),  # a phase-shift ratio held per interval
-    ("buck-example", "auto", 0.01),  # an averaged branch with an equation of its own
+@pytest.mark.parametrize("demo, method, t_end", [
+    ("wpt-demo", "exponential", 0.0002),  # a phase-shift ratio held per interval
+    ("buck-demo", "auto", 0.01),  # an averaged branch with an equation of its own
 ])
-def test_native_exponential_steps_measure_the_same_jacobian_as_python(tmp_path, example, method, t_end):
+def test_native_exponential_steps_measure_the_same_jacobian_as_python(tmp_path, demo, method, t_end):
     """Both runs take every Jacobian column from the right-hand side they integrate and key
     it by the discrete mode alone: they evaluate it equally often and agree to rounding."""
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / f"{example}.pes", **{
+    params = peslite.load(DEMOS / f"{demo}.pes", **{
         "simulation.solver.type": "adaptive", "simulation.solver.method": method,
         "simulation.solver.rtol": 1e-6, "simulation.solver.atol": 1e-9,
         "simulation.solver.linearisations": 0, "simulation.progress.enable": 0,

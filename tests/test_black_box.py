@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite import BlackBoxSubsystem, Simulation
 from peslite.assembly.syntax import from_dict
 from peslite.assembly.elements import Element
@@ -209,7 +209,7 @@ def test_stateless_black_box_needs_only_input_and_output_callables(tmp_path):
     assert all(isinstance(record, Bag) for record in (block.input, block.output, block.state))
 
     def bus_voltage(load):
-        params = peslite.load(EXAMPLES / "buck-example.pes").replace(**{
+        params = peslite.load(DEMOS / "buck-demo.pes").replace(**{
             "units.converter.bridge.model": "switching",
             "simulation.t_end": 2.0e-3,
             "simulation.energy_check": "strict",
@@ -454,7 +454,7 @@ def test_coincident_discrete_updates_sample_before_any_state_is_committed(tmp_pa
     assert result.states["pair.first.hidden"][-1] == pytest.approx(10.0)
     assert result.states["pair.second.hidden"][-1] == pytest.approx(1.0)
 
-    params = peslite.load(EXAMPLES / "buck-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-demo.pes").replace(**{
         "elements.block": {"type": "test_black_box_counter", "period": 5.0e-5},
         "units.converter.meas.sources": {"voltage": "block.y"},
         "simulation.t_end": 3.01e-4,

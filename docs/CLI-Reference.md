@@ -43,7 +43,7 @@ system's default application for the file type.
 
 ## Select a simulation
 
-With no argument, `peslite` runs the bundled `gfl-example`:
+With no argument, `peslite` runs the bundled `gfl-demo`:
 
 ```bash
 peslite
@@ -52,12 +52,12 @@ peslite
 Pass a bundled case name or a file path:
 
 ```bash
-peslite gfl-example
+peslite gfl-demo
 peslite case.pes
 peslite ./cases/my-converter.pes
 ```
 
-The `.pes` suffix may be omitted. PESLite checks the supplied path before checking bundled examples.
+The `.pes` suffix may be omitted. PESLite checks the supplied path before checking bundled demos.
 The default result directory is
 `output/<name>/`.
 
@@ -283,5 +283,5 @@ peslite case.pes --averaging
 Create an editable, fully resolved starting file:
 
 ```bash
-peslite inspect gfl-example --resolved > case.pes
+peslite inspect gfl-demo --resolved > case.pes
 ```

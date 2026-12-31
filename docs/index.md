@@ -34,10 +34,10 @@ PESLite requires Python 3.11.0 or newer.
 
 ## Quick start
 
-Run a bundled example:
+Run a bundled demo:
 
 ```bash
-peslite gfl-example
+peslite gfl-demo
 ```
 
 To run a file named `case.pes` in the current directory:
@@ -46,7 +46,7 @@ To run a file named `case.pes` in the current directory:
 peslite case.pes
 ```
 
-Results are written to `output/<case-name>/`; these commands use `output/gfl-example/` and
+Results are written to `output/<case-name>/`; these commands use `output/gfl-demo/` and
 `output/case/`, respectively.
 
 See [Getting Started](Getting-Started.md) to create a case and inspect its results.
@@ -82,7 +82,7 @@ See [Getting Started](Getting-Started.md) to create a case and inspect its resul
 
 ## Project links
 
-- [Examples](https://github.com/lonaparte/PESLite/tree/main/examples)
+- [Demos](https://github.com/lonaparte/PESLite/tree/main/examples/demos)
 - [GitHub repository](https://github.com/lonaparte/PESLite)
 - [PyPI](https://pypi.org/project/peslite/)
 - [Issue tracker](https://github.com/lonaparte/PESLite/issues)

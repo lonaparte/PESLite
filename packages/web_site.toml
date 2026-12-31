@@ -30,8 +30,8 @@ on-demand = ["matplotlib"]
 # the page's settings; downloaded files stay in the browser's own HTTP cache. Clearing this
 # site's data and cached files in the browser removes all of it.
 database = "peslite"
-# The example a first visit opens.
-open-first = "buck-example.pes"
+# The demo a first visit opens.
+open-first = "demos/buck-demo.pes"
 # Compiled programs kept for reuse. Beyond this size the least recently used go first.
 compiled-programs-mib = 256
 # How often a running simulation's results reach the page, in milliseconds.

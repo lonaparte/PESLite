@@ -26,13 +26,13 @@ PESLite requires Python 3.11.0 or newer.
 
 ## Run the first case
 
-### Bundled example
+### Bundled demo
 
 ```bash
-peslite gfl-example
+peslite gfl-demo
 ```
 
-`gfl-example` is included with PESLite, so it is available without cloning the repository.
+`gfl-demo` is included with PESLite, so it is available without cloning the repository.
 
 ### Your own case
 
@@ -69,13 +69,13 @@ values, presets and command-line overrides.
 Print the resolved configuration without running:
 
 ```bash
-peslite inspect gfl-example --resolved
+peslite inspect gfl-demo --resolved
 ```
 
 Override a value by dotted path and choose an output directory:
 
 ```bash
-peslite gfl-example \
+peslite gfl-demo \
   --set simulation.t_end=1.0 \
   --set units.vsc.ctrl.references.p_ref_pu=0.4 \
   --out output/short-run
@@ -88,7 +88,7 @@ Interactive runs show a progress bar. Use `--progress` to enable it explicitly a
 to include a state or output value:
 
 ```bash
-peslite gfl-example --progress --watch vsc.vdc_pu
+peslite gfl-demo --progress --watch vsc.vdc_pu
 ```
 
 ## Create a simulation file
@@ -99,10 +99,10 @@ Create a simulation file from the built-in template:
 peslite create my-case.pes
 ```
 
-You can also use a resolved bundled example as the starting point:
+You can also use a resolved bundled demo as the starting point:
 
 ```bash
-peslite inspect gfl-example --resolved > my-case.pes
+peslite inspect gfl-demo --resolved > my-case.pes
 ```
 
 Edit `my-case.pes`, then run it with `peslite my-case.pes`; its sections are listed in

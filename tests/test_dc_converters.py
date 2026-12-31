@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.elements import Circuit
 from peslite.assembly.system import ConverterRuntime
 from peslite.assembly.syntax import ConfigError, from_dict, to_dict
@@ -112,7 +112,7 @@ def test_explicit_dc_graph_uses_the_same_assembly_and_runtime_as_a_default_profi
 ])
 def test_scalar_power_uses_the_external_port_not_control_feedback(
         mode, case, voltage, current, expected):
-    params = peslite.load(EXAMPLES / f"{case}-example.pes").replace(**{
+    params = peslite.load(DEMOS / f"{case}-demo.pes").replace(**{
         "units.converter.bridge.model": mode,
         "units.converter.meas.average": ["power"],
     })
@@ -133,7 +133,7 @@ def test_scalar_power_uses_the_external_port_not_control_feedback(
 
 @pytest.mark.parametrize("mode", ["switching", "pwm_averaging", "averaging"])
 def test_scalar_feedback_binds_the_same_terminal_power_for_sampled_and_continuous_modes(mode):
-    params = peslite.load(EXAMPLES / "boost-example.pes").replace(**{
+    params = peslite.load(DEMOS / "boost-demo.pes").replace(**{
         "units.converter.bridge.model": mode,
         "units.converter.ctrl": {
             "type": "resonant",
@@ -321,7 +321,7 @@ def test_half_bridge_device_placement_controls_unilateral_current():
 
 
 def test_buck_boost_uses_the_three_physical_half_bridge_ports():
-    params = peslite.load(EXAMPLES / "buck-boost-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-boost-demo.pes").replace(**{
         "units.converter.bridge.model": "switching",
     })
     simulation = peslite.Simulation(params)
@@ -358,7 +358,7 @@ def test_buck_boost_switching_matches_an_independent_circuit_reference(
     inductance, capacitance = 200.0e-6, 100.0e-6
     switching_period = 50.0e-6
     duration, solver_step = 0.03, 0.5e-6
-    params = peslite.load(EXAMPLES / "buck-boost-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-boost-demo.pes").replace(**{
         "units.converter.filter.l_f": inductance,
         "units.converter.filter.r_f": 0.0,
         "units.converter.bridge.model": "switching",
@@ -457,7 +457,7 @@ def test_averaged_bridge_currents_follow_the_connected_converter_state(model, tm
 @pytest.mark.parametrize("circuit_model", ["device", "statewise", "nodal"])
 def test_reverse_averaged_bridge_is_a_lossless_two_port(
         model, circuit_model, tmp_path):
-    params = peslite.load(EXAMPLES / "boost-example.pes").replace(**{
+    params = peslite.load(DEMOS / "boost-demo.pes").replace(**{
         "units.converter.bridge.model": model,
         "simulation.solver.circuit_model": circuit_model,
         "simulation.t_end": 2e-4,
@@ -474,7 +474,7 @@ def test_reverse_averaged_bridge_is_a_lossless_two_port(
 
 
 def test_averaged_boost_regulates_its_output(tmp_path):
-    params = peslite.load(EXAMPLES / "boost-example.pes").replace(**{
+    params = peslite.load(DEMOS / "boost-demo.pes").replace(**{
         "simulation.t_end": 0.02,
         "simulation.progress.enable": 0,
         "simulation.output.signals": 0,
@@ -510,7 +510,7 @@ def test_switching_diode_guard_is_derived_from_the_inductor_state():
 
 def test_switching_boost_uses_the_existing_implicit_solver_for_its_stiff_startup():
     """A diode Boost must start an empty, nearly ideal output without commutation chatter."""
-    base = peslite.load(EXAMPLES / "boost-example.pes")
+    base = peslite.load(DEMOS / "boost-demo.pes")
     final = []
     for circuit_model in ("device", "statewise", "nodal"):
         params = base.replace(**{
@@ -558,7 +558,7 @@ def test_switching_boost_uses_the_existing_implicit_solver_for_its_stiff_startup
 
 
 def test_switching_boost_keeps_explicit_integration_for_its_ordinary_modes():
-    params = peslite.load(EXAMPLES / "boost-example.pes").replace(**{
+    params = peslite.load(DEMOS / "boost-demo.pes").replace(**{
         "units.converter.bridge.model": "switching",
         "simulation.t_end": 1e-4,
         "simulation.progress.enable": 0,
@@ -603,7 +603,7 @@ def test_control_feedforward_depends_on_bridge_structure_not_an_application_name
 
 
 def test_explicit_half_bridge_orientation_sets_the_named_bus_and_boost_feedforward():
-    params = peslite.load(EXAMPLES / "boost-example.pes")
+    params = peslite.load(DEMOS / "boost-demo.pes")
     unit = peslite.Simulation(params).unit()
 
     assert unit.bridge.topology.reverse_port
@@ -721,7 +721,7 @@ def test_scalar_bus_rating_is_inherited_from_its_connected_unit_port():
     storage = buck.system.buses["output"].storage[0]
     assert buck._ratings()("output", storage) == pytest.approx((48.0, 500.0 / 48.0))
 
-    buck_boost = peslite.Simulation(peslite.load(EXAMPLES / "buck-boost-example.pes"))
+    buck_boost = peslite.Simulation(peslite.load(DEMOS / "buck-boost-demo.pes"))
     storage = buck_boost.system.buses["output"].storage[0]
     assert buck_boost._ratings()("output", storage) == pytest.approx((24.0, 500.0 / 24.0))
 

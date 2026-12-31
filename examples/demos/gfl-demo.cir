@@ -1,4 +1,4 @@
-gfl-example2
+gfl-demo
 * PESLite 0.6.0 netlist. X cards are PESLite device models
 * (source, unit and element types); dotted keys set nested parameters.
 .options sbase=2.0e6 vbase=690.0 freq=50.0 units=si

@@ -7,7 +7,7 @@ import numpy as np
 import peslite
 import pytest
 
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite import register_loop_type
 from peslite.assembly.syntax import from_dict, to_dict
 from peslite.assembly.control import ControlGraph
@@ -22,7 +22,7 @@ pytestmark = pytest.mark.long
 
 
 def _simulation(**changes):
-    params = peslite.load(EXAMPLES / "buck-example.pes", **{
+    params = peslite.load(DEMOS / "buck-demo.pes", **{
         "simulation.t_end": 0.003, "simulation.energy_check": "off",
         "simulation.output.states": False, "simulation.output.signals": False,
         "simulation.output.energy": False, "simulation.progress.enable": False,
@@ -139,7 +139,7 @@ def test_ordinary_simulation_does_not_run_the_proof_analysis(monkeypatch):
 
 
 def test_nested_wpt_with_independent_full_bridges_matches_exhaustive_maps(exhaustive_loop):
-    params = peslite.load(EXAMPLES / "wpt-example.pes", **{
+    params = peslite.load(DEMOS / "wpt-demo.pes", **{
         "simulation.energy_check": "off", "simulation.output.states": False,
         "simulation.output.signals": False, "simulation.output.energy": False,
         "simulation.progress.enable": False,

@@ -10,7 +10,7 @@ import pytest
 from scipy.linalg import expm
 
 import peslite
-from conftest import EXAMPLES, QUIET
+from conftest import DEMOS, QUIET
 from peslite.assembly.elements import (Circuit, NetlistBuilder, NetworkView, _live_statements,
                                       _ModeStructure, bind_device, compile_network)
 from peslite.assembly.syntax import from_dict
@@ -284,7 +284,7 @@ def test_selected_netlist_outputs_match_the_full_equations(form):
 
 def test_grouped_nodal_selected_outputs_reuse_the_network_factorization():
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "two-converters-example.pes",
+        DEMOS / "two-converters-demo.pes",
         **QUIET,
         **{"simulation.solver.circuit_model": "nodal"},
     ))
@@ -303,7 +303,7 @@ def test_grouped_nodal_selected_outputs_reuse_the_network_factorization():
 
 def test_a_small_nodal_network_is_factorized_whole():
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "wpt-ss-example.pes",
+        DEMOS / "wpt-ss-demo.pes",
         **QUIET,
         **{"simulation.solver.circuit_model": "nodal"},
     ))
@@ -372,7 +372,7 @@ def test_large_numeric_stage_dependencies_follow_the_network_structure(
 
     monkeypatch.setattr(nl, "_symbolic_solve", counted)
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "cable-gfl-example.pes",
+        DEMOS / "cable-gfl-demo.pes",
         **QUIET,
         **{
             "elements.cable1.sections": 24,
@@ -583,7 +583,7 @@ def test_diode_state_relation_is_proved_from_compiled_network_equations():
 def test_circuit_freezes_only_when_its_runtime_has_not_bound_the_topology(
         circuit_model, frozen):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "buck-example.pes",
+        DEMOS / "buck-demo.pes",
         **QUIET,
         **{
             "simulation.solver.circuit_model": circuit_model,
@@ -598,10 +598,10 @@ def test_circuit_freezes_only_when_its_runtime_has_not_bound_the_topology(
     circuit.release_topology()
 
 
-def _final(example: str, changes: dict, circuit_model: str,
+def _final(demo: str, changes: dict, circuit_model: str,
            out_dir: Path) -> tuple[peslite.Simulation, dict]:
     params = peslite.load(
-        EXAMPLES / f"{example}.pes",
+        DEMOS / f"{demo}.pes",
         **QUIET,
         **{"simulation.t_end": 2e-4, "simulation.solver.circuit_model": circuit_model},
     )
@@ -617,25 +617,25 @@ def _final(example: str, changes: dict, circuit_model: str,
 _SWITCHING = {"simulation.t_end": 1e-3, "simulation.solver.subsystems": {}}
 
 
-@pytest.mark.parametrize("example, changes", [
-    ("gfl-example", {}), ("buck-open-loop-example", {}), ("boost-example", {}),
-    ("buck-boost-example", {}), ("wpt-example", {}), ("wpt-scc-example", {}),
-    ("cable-gfl-example", {}), ("two-converters-example", {}), ("gfm-vsg-example", {}),
-    ("boost-example", {**_SWITCHING, "units.converter.bridge.model": "switching"}),
-    ("buck-example", {**_SWITCHING, "simulation.t_end": 2e-3, "elements.load.r": 200.0,
+@pytest.mark.parametrize("demo, changes", [
+    ("gfl-demo", {}), ("buck-open-loop-demo", {}), ("boost-demo", {}),
+    ("buck-boost-demo", {}), ("wpt-demo", {}), ("wpt-scc-demo", {}),
+    ("cable-gfl-demo", {}), ("two-converters-demo", {}), ("gfm-vsg-demo", {}),
+    ("boost-demo", {**_SWITCHING, "units.converter.bridge.model": "switching"}),
+    ("buck-demo", {**_SWITCHING, "simulation.t_end": 2e-3, "elements.load.r": 200.0,
                       "units.converter.bridge.model": "switching"}),
-    ("gfl-example", {**_SWITCHING, "units.vsc.bridge.model": "switching"}),
-    ("two-converters-example", {**_SWITCHING, "simulation.t_end": 5e-4,
+    ("gfl-demo", {**_SWITCHING, "units.vsc.bridge.model": "switching"}),
+    ("two-converters-demo", {**_SWITCHING, "simulation.t_end": 5e-4,
                                 "units.vsc_1.bridge.model": "switching",
                                 "units.vsc_2.bridge.model": "switching"}),
 ], ids=lambda value: value if isinstance(value, str) else
        "-".join(sorted({str(v) for k, v in value.items() if k.endswith("bridge.model")})) or "default")
-def test_rk4_netlist_circuit_models_match_device_equations(example, changes, tmp_path):
-    reference_sim, reference = _final(example, changes, "device", tmp_path / "device")
+def test_rk4_netlist_circuit_models_match_device_equations(demo, changes, tmp_path):
+    reference_sim, reference = _final(demo, changes, "device", tmp_path / "device")
     expected = np.asarray(list(reference.values()), dtype=float)
     scale = np.maximum(np.abs(expected), max(np.max(np.abs(expected)), 1.0) * 1e-12)
     for circuit_model in CIRCUIT_MODELS:
-        simulation, result = _final(example, changes, circuit_model, tmp_path / circuit_model)
+        simulation, result = _final(demo, changes, circuit_model, tmp_path / circuit_model)
         np.testing.assert_array_equal(simulation.system.model.state_labels(),
                                       reference_sim.system.model.state_labels())
         actual = np.asarray(list(result.values()), dtype=float)
@@ -644,7 +644,7 @@ def test_rk4_netlist_circuit_models_match_device_equations(example, changes, tmp
 
 def test_device_netlist_equations_are_inlined_into_the_model_program():
     params = peslite.load(
-        EXAMPLES / "gfl-example.pes", **QUIET,
+        DEMOS / "gfl-demo.pes", **QUIET,
         **{"events.connect_vsc.t": 0.0, "events.connect_vsc.ramp": 5e-3},
     )
     source = peslite.Simulation(params).system.model.compiled_source
@@ -657,7 +657,7 @@ def test_device_netlist_equations_are_inlined_into_the_model_program():
 @pytest.mark.parametrize("circuit_model", CIRCUIT_MODELS)
 def test_numeric_circuit_stages_keep_the_declared_equation_dependencies(circuit_model):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "buck-example.pes",
+        DEMOS / "buck-demo.pes",
         **QUIET,
         **{"simulation.solver.circuit_model": circuit_model},
     ))
@@ -668,12 +668,12 @@ def test_numeric_circuit_stages_keep_the_declared_equation_dependencies(circuit_
     assert "_circuit_numeric_output" not in simulation.system.model.compiled_source
 
 
-@pytest.mark.parametrize("example", [
-    "buck-example", "boost-example", "buck-boost-example",
+@pytest.mark.parametrize("demo", [
+    "buck-demo", "boost-demo", "buck-boost-demo",
 ])
-def test_continuously_varying_device_ratios_do_not_create_algebraic_loops(example):
+def test_continuously_varying_device_ratios_do_not_create_algebraic_loops(demo):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / f"{example}.pes", **QUIET,
+        DEMOS / f"{demo}.pes", **QUIET,
     ))
 
     assert not simulation.system.model.algebraic_loops
@@ -757,7 +757,7 @@ def test_singular_diode_recovery_preserves_the_gated_device():
 
 def test_export_planning_covers_default_device_circuits_and_diode_modes():
     direct = peslite.Simulation(peslite.load(
-        EXAMPLES / "gfl-example.pes", **QUIET,
+        DEMOS / "gfl-demo.pes", **QUIET,
         **{"units.vsc.bridge.model": "pwm_averaging"},
     ))
     direct.system.plan_export()
@@ -771,7 +771,7 @@ def test_export_planning_covers_default_device_circuits_and_diode_modes():
     assert switch.closed.record is direct.system.units["vsc"].branch_f
 
     diode = peslite.Simulation(peslite.load(
-        EXAMPLES / "buck-example.pes", **QUIET,
+        DEMOS / "buck-demo.pes", **QUIET,
         **{"units.converter.bridge.model": "switching"},
     ))
     diode.system.plan_export()
@@ -784,7 +784,7 @@ def test_export_planning_covers_default_device_circuits_and_diode_modes():
     assert set(solve.inputs) == set(circuit.inputs)
 
     numeric = peslite.Simulation(peslite.load(
-        EXAMPLES / "buck-example.pes", **QUIET,
+        DEMOS / "buck-demo.pes", **QUIET,
         **{
             "units.converter.bridge.model": "switching",
             "simulation.solver.circuit_model": "statewise",
@@ -807,7 +807,7 @@ def test_device_ratio_spectral_bound_avoids_exact_mode_spectra(
         original(self, *args, **kwargs)
 
     monkeypatch.setattr(nl._DenseSolve, "__init__", counting)
-    params = peslite.load(EXAMPLES / "gfl-example.pes", **QUIET, **{
+    params = peslite.load(DEMOS / "gfl-demo.pes", **QUIET, **{
         "events.connect_vsc.t": 0.0,
         "events.connect_vsc.ramp": 1e-3,
         "simulation.t_end": 0.002,
@@ -830,7 +830,7 @@ def test_device_ratio_spectral_bound_avoids_exact_mode_spectra(
 
 def test_transformer_ratio_range_bound_covers_the_full_declared_box():
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "gfl-example.pes", **QUIET, **{
+        DEMOS / "gfl-demo.pes", **QUIET, **{
             "simulation.solver.circuit_model": "device",
         },
     ))
@@ -856,7 +856,7 @@ def test_transformer_ratio_range_bound_covers_the_full_declared_box():
 def test_symmetrizing_scale_bounds_a_stiff_cable_by_its_spectral_radius():
     """Balancing keeps the cable's rigorous matrix-norm bound close to its spectral radius."""
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "cable-gfl-example.pes", **QUIET, **{
+        DEMOS / "cable-gfl-demo.pes", **QUIET, **{
             "simulation.solver.circuit_model": "device",
         },
     ))
@@ -882,7 +882,7 @@ def test_cable_ratio_modes_are_certified_without_spectra(circuit_model, monkeypa
         return eigvals(matrix)
 
     monkeypatch.setattr(np.linalg, "eigvals", counting)
-    params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **QUIET, **{
+    params = peslite.load(DEMOS / "cable-gfl-demo.pes", **QUIET, **{
         "simulation.t_end": 0.005,
         "simulation.solver.circuit_model": circuit_model,
     })
@@ -901,7 +901,7 @@ def test_cable_ratio_modes_are_certified_without_spectra(circuit_model, monkeypa
 
 def test_transformer_ratio_outside_the_declared_box_uses_its_exact_mode():
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "gfl-example.pes", **QUIET, **{
+        DEMOS / "gfl-demo.pes", **QUIET, **{
             "simulation.solver.circuit_model": "device",
         },
     ))
@@ -920,12 +920,12 @@ def test_transformer_ratio_outside_the_declared_box_uses_its_exact_mode():
     assert bound[0] == outside.state_matrix_key()
 
 
-@pytest.mark.parametrize("example", [
-    "gfl-example", "buck-example", "wpt-scc-example",
+@pytest.mark.parametrize("demo", [
+    "gfl-demo", "buck-demo", "wpt-scc-demo",
 ])
-def test_device_stability_matrix_matches_the_current_netlist_mode(example):
+def test_device_stability_matrix_matches_the_current_netlist_mode(demo):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / f"{example}.pes", **QUIET,
+        DEMOS / f"{demo}.pes", **QUIET,
     ))
     for circuit in simulation.system.circuits:
         circuit.receive()
@@ -939,7 +939,7 @@ def test_device_stability_matrix_matches_the_current_netlist_mode(example):
 @pytest.mark.long
 def test_transformed_device_runtime_is_stable_at_grazing_commutations(tmp_path):
     params = peslite.load(
-        EXAMPLES / "wpt-phase-shift-example.pes",
+        DEMOS / "wpt-phase-shift-demo.pes",
         **QUIET,
         **{"simulation.t_end": 6e-4},
     )
@@ -948,11 +948,11 @@ def test_transformed_device_runtime_is_stable_at_grazing_commutations(tmp_path):
 
 
 @pytest.mark.long
-@pytest.mark.parametrize("example", ["wpt-phase-shift-example", "wpt-scc-example"])
-def test_switching_wpt_netlists_match_device_equations(example, tmp_path):
+@pytest.mark.parametrize("demo", ["wpt-phase-shift-demo", "wpt-scc-demo"])
+def test_switching_wpt_netlists_match_device_equations(demo, tmp_path):
     def run(circuit_model):
         params = peslite.load(
-            EXAMPLES / f"{example}.pes",
+            DEMOS / f"{demo}.pes",
             **QUIET,
             **{"simulation.t_end": 1e-4,
                "simulation.solver.circuit_model": circuit_model},
@@ -978,10 +978,10 @@ def test_switching_bridge_with_device_capacitance_is_native(circuit_model, tmp_p
         "units.vsc.bridge.diode_resistance": 0.01,
     }
     reference = peslite.Simulation(peslite.load(
-        EXAMPLES / "gfl-example.pes", **changes
+        DEMOS / "gfl-demo.pes", **changes
     )).run(out_dir=tmp_path / "device").final_states()
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "gfl-example.pes",
+        DEMOS / "gfl-demo.pes",
         **changes,
         **{"simulation.solver.circuit_model": circuit_model},
     ))
@@ -1011,7 +1011,7 @@ def test_averaged_bridge_mixture_publishes_the_same_outputs(circuit_model, tmp_p
 
     def run(form):
         simulation = peslite.Simulation(peslite.load(
-            EXAMPLES / "gfl-example.pes",
+            DEMOS / "gfl-demo.pes",
             **changes,
             **{"simulation.solver.circuit_model": form},
         ))
@@ -1027,7 +1027,7 @@ def test_averaged_bridge_mixture_publishes_the_same_outputs(circuit_model, tmp_p
 @pytest.mark.parametrize("circuit_model", CIRCUIT_MODELS)
 def test_assembled_netlist_preserves_component_views(circuit_model):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "two-converters-example.pes",
+        DEMOS / "two-converters-demo.pes",
         **QUIET,
         **{"simulation.solver.circuit_model": circuit_model},
     ))
@@ -1076,7 +1076,7 @@ def test_resistive_bridge_power_follows_switching_without_storage(form, tmp_path
 
 def test_energy_audit_evaluates_device_circuit_power_once(monkeypatch):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / "gfl-example.pes", **QUIET,
+        DEMOS / "gfl-demo.pes", **QUIET,
         **{"simulation.solver.circuit_model": "device"},
     ))
     model = simulation.system.model
@@ -1096,10 +1096,10 @@ def test_energy_audit_evaluates_device_circuit_power_once(monkeypatch):
 
 
 @pytest.mark.parametrize("circuit_model", CIRCUIT_MODELS)
-@pytest.mark.parametrize("example", [path.stem for path in sorted(EXAMPLES.glob("*.pes"))])
-def test_every_example_builds_with_an_electrical_netlist(example, circuit_model):
+@pytest.mark.parametrize("demo", [path.stem for path in sorted(DEMOS.glob("*.pes"))])
+def test_every_demo_builds_with_an_electrical_netlist(demo, circuit_model):
     simulation = peslite.Simulation(peslite.load(
-        EXAMPLES / f"{example}.pes",
+        DEMOS / f"{demo}.pes",
         **QUIET,
         **{"simulation.solver.circuit_model": circuit_model},
     ))
@@ -1108,7 +1108,7 @@ def test_every_example_builds_with_an_electrical_netlist(example, circuit_model)
 
 def test_device_outputs_evaluate_each_published_value_once():
     """A node voltage published to the circuit and to every port at that node is one value."""
-    simulation = peslite.Simulation(peslite.load(EXAMPLES / "gfl-example.pes", **QUIET))
+    simulation = peslite.Simulation(peslite.load(DEMOS / "gfl-demo.pes", **QUIET))
     source = simulation.system.model.compiled_source
     outputs = source[source.index("def _outputs("):source.index("def _zoh_outputs(")]
     values = [line.split(" = ", 1)[1].split("  #")[0] for line in outputs.splitlines()

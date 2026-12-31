@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.addons.control.mpc import PredictiveCurrentControl, ThreePhasePredictiveCurrentControl
 from test_export_conformance import assert_exported_trajectory
 
@@ -180,7 +180,7 @@ def _check_decisions(loop, steps, problems):
      {"switching", "current_min", "current_max"}),
 ], ids=["buck", "buck-limit", "matrix", "held-limit", "finite", "finite-limit"])
 def test_mpc_decisions(name, overrides, end, required, tmp_path, monkeypatch, record_property):
-    params = peslite.load(EXAMPLES / f"mpc-{name}-example.pes")
+    params = peslite.load(DEMOS / f"mpc-{name}-demo.pes")
     (label, unit), = params.units.items()
     types = (PredictiveCurrentControl.Params, ThreePhasePredictiveCurrentControl.Params)
     control, = (key for key, cfg in unit.ctrl.loops.items() if isinstance(cfg, types))
@@ -206,6 +206,6 @@ def test_mpc_decisions(name, overrides, end, required, tmp_path, monkeypatch, re
     record_property("max_prediction_error", float(relative.max()))
     assert relative.max() <= 0.01
 
-    # Unmodified examples already run in the export conformance suite.
+    # Unmodified demos already run in the export conformance suite.
     if changes:
         assert_exported_trajectory(case, tmp_path, tmp_path / "exported")

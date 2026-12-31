@@ -118,7 +118,7 @@ class _LinearPlant:
         return -omega * self.state.y, omega * self.state.x
 
 
-def _completed_simulation(examples, frequency):
+def _completed_simulation(demos, frequency):
     def factory(_params):
         plant = _LinearPlant(frequency)
         model = Model({"plant": plant}, {})
@@ -128,7 +128,7 @@ def _completed_simulation(examples, frequency):
         )
 
     period = 0.01 if frequency else 0.02
-    params = peslite.load(examples / "buck-example.pes", **{
+    params = peslite.load(demos / "buck-demo.pes", **{
         "simulation.t_end": period * 2,
         "simulation.energy_check": "off",
         "simulation.solver.dt": period / 100,
@@ -145,8 +145,8 @@ def _completed_simulation(examples, frequency):
 
 
 @pytest.mark.parametrize("frequency, expected", [(0.0, "dc"), (100.0, "periodic")])
-def test_completed_simulation_uses_the_real_system_loop(examples, frequency, expected):
-    simulation, period = _completed_simulation(examples, frequency)
+def test_completed_simulation_uses_the_real_system_loop(demos, frequency, expected):
+    simulation, period = _completed_simulation(demos, frequency)
     result = detect_operating_point(simulation, period=period, tolerance=1e-4)
     assert result.kind == expected, result.diagnostics
     assert result.valid

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import from_dict, read_tree, runtime_changeable, to_dict
 from peslite.assembly.control import CONTROL_INTERFACE, LOOP_TYPES, register_loop_type
 from peslite.control import (ANGLE, DUTY_RATIO, FREQUENCY, I, I_AB, I_DQ,
@@ -157,7 +157,7 @@ def test_terminal_actuator_loop_replaces_current_control_and_modulation(gfl):
 def test_registered_loop_owns_its_schema_and_uses_default_role_wiring(tmp_path):
     period = 5e-5
     p = peslite.load(
-        EXAMPLES / "gfm-psc-example.pes",
+        DEMOS / "gfm-psc-demo.pes",
         **QUIET,
         **FAST,
         **{"simulation.t_end": 0.01},
@@ -183,7 +183,7 @@ def test_registered_loop_owns_its_schema_and_uses_default_role_wiring(tmp_path):
 
 
 def test_sync_summary_follows_the_angle_output():
-    params = peslite.load(EXAMPLES / "gfm-psc-example.pes", **{
+    params = peslite.load(DEMOS / "gfm-psc-demo.pes", **{
         "units.vsc.ctrl.outputs": {"theta": "references.theta", "omega": "references.omega"},
     })
     ctrl = peslite.Simulation(params).unit().ctrl
@@ -193,7 +193,7 @@ def test_sync_summary_follows_the_angle_output():
 
 def test_sampled_only_active_loops_use_held_commands_with_averaging():
     p = peslite.load(
-        EXAMPLES / "gfm-psc-example.pes", **QUIET,
+        DEMOS / "gfm-psc-demo.pes", **QUIET,
         **{"units.vsc.bridge.model": "averaging"},
     )
     loops = dict(p.unit().ctrl.loops)
@@ -205,7 +205,7 @@ def test_sampled_only_active_loops_use_held_commands_with_averaging():
     assert "_SampledFixedFrequency" in simulation.unit().ctrl.graph.nodes
 
     # The same graph capability selection applies to scalar converters.
-    tree = read_tree(EXAMPLES / "buck-open-loop-example.pes")
+    tree = read_tree(DEMOS / "buck-open-loop-demo.pes")
     tree["units"]["converter"]["bridge"] = {"model": "averaging"}
     tree["units"]["converter"]["ctrl"]["loops"] = {"_SampledDuty": {}}
     tree["events"] = {}
@@ -216,7 +216,7 @@ def test_sampled_only_active_loops_use_held_commands_with_averaging():
 
 def test_continuous_control_graph_automatically_solves_feedback_between_loops():
     p = peslite.load(
-        EXAMPLES / "gfl-example.pes", **QUIET,
+        DEMOS / "gfl-demo.pes", **QUIET,
         **{"units.vsc.bridge.model": "averaging"},
     )
     unit = peslite.Simulation(p).unit().cfg
@@ -311,7 +311,7 @@ def test_logged_frame_follows_the_loop_driving_the_command(gfl, model):
 
 
 def test_repeated_loop_class_uses_qualified_names_without_type_fields():
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     unit = tree["units"]["vsc"]
     unit["bridge"] = {"model": "averaging"}
     unit["ctrl"] = {
@@ -344,7 +344,7 @@ def test_repeated_loop_class_uses_qualified_names_without_type_fields():
 
 
 def test_a_declared_loop_outside_the_output_dependency_graph_is_not_constructed():
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["units"]["vsc"]["ctrl"]["loops"]["_AffineFeedback[unused]"] = {
         "gain": 0.0,
         "bias": 0.0,
@@ -369,7 +369,7 @@ def test_power_and_delay_are_functions_with_caller_owned_state():
 def test_enabled_sync_power_filter_requires_a_bandwidth():
     with pytest.raises(ConfigError, match="bandwidth: required when enable is 1"):
         peslite.load(
-            EXAMPLES / "gfm-psc-example.pes",
+            DEMOS / "gfm-psc-demo.pes",
             **{"units.vsc.ctrl.loops.PSC.power_filter.enable": 1},
         )
 
@@ -382,12 +382,12 @@ def test_loop_registration_and_loop_owned_validation():
         register_loop_type(NoParams)
     with pytest.raises(ValueError):
         register_loop_type(LOOP_TYPES["psc"])
-    params = peslite.load(EXAMPLES / "gfm-psc-example.pes")
+    params = peslite.load(DEMOS / "gfm-psc-demo.pes")
     with pytest.raises(ConfigError, match="loops.vi.x_v_pu: must be > 0"):
         params.replace(**{"units.vsc.ctrl.loops.vi": {
             "type": "virtual_admittance", "x_v_pu": 0.0,
         }})
-    matching = peslite.load(EXAMPLES / "gfm-matching-example.pes")
+    matching = peslite.load(DEMOS / "gfm-matching-demo.pes")
     for changes, message in [
         ({"units.vsc.dclink.capacitor": None,
           "units.vsc.dclink.source": {"type": "voltage"}},
@@ -593,7 +593,7 @@ def _consistent_input(signal, rng):
     return float(rng.uniform(0.3, 1.0))
 
 
-@pytest.mark.parametrize("example,name,changes", [
+@pytest.mark.parametrize("demo,name,changes", [
     ("gfl", "SRFPLL", {"kp_pu": None, "ki_pu": None, "bandwidth": 20.0,
                         "normalisation": "amplitude"}),
     ("gfl", "CurrentLoop", {}),
@@ -611,8 +611,8 @@ def _consistent_input(signal, rng):
                                        "current_limit": {"enable": 1, "limit_pu": 2.0}}),
 ])
 def test_equation_blocks_match_sampled_state_steps_to_continuous_derivatives(
-        example, name, changes):
-    params = peslite.load(EXAMPLES / f"{example}-example.pes")
+        demo, name, changes):
+    params = peslite.load(DEMOS / f"{demo}-demo.pes")
     if name not in params.unit("vsc").ctrl.loops:
         params = params.replace(**{f"units.vsc.ctrl.loops.{name}": changes})
     else:
@@ -651,7 +651,7 @@ def test_equation_blocks_match_sampled_state_steps_to_continuous_derivatives(
 
 
 def test_continuous_sync_law_holds_its_own_states_before_startup():
-    params = peslite.load(EXAMPLES / "gfm-vsg-example.pes", **{
+    params = peslite.load(DEMOS / "gfm-vsg-demo.pes", **{
         "units.vsc.bridge.model": "averaging",
         "units.vsc.ctrl.loops.VSG.power_filter.enable": 1,
         "units.vsc.ctrl.loops.VSG.power_filter.bandwidth": 10.0,

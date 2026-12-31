@@ -46,21 +46,21 @@ async function persist() {
 
 const exists = (path) => pyodide.FS.analyzePath(`${ROOT}/${path}`).exists;
 
-/** Refresh the read-only examples when this site changes. */
+/** Refresh the read-only demos when this site changes. */
 async function seed() {
-  progress("workspace", "Copying the examples into your workspace");
-  const examples = (path) => new URL(path, new URL(config.examples, import.meta.url)).href;
-  const manifest = await (await fetch(examples("manifest.json"), { cache: "no-cache" })).json();
+  progress("workspace", "Copying the demos into your workspace");
+  const demos = (path) => new URL(path, new URL(config.demos, import.meta.url)).href;
+  const manifest = await (await fetch(demos("manifest.json"), { cache: "no-cache" })).json();
   const wanted = manifest.files;
   // All at once: on a distant host one request after another costs a round trip each.
   const contents = await Promise.all(wanted.map(async (path) => {
-    const response = await fetch(examples(path));
-    if (!response.ok) throw new Error(`example ${path}: HTTP ${response.status}`);
+    const response = await fetch(demos(path));
+    if (!response.ok) throw new Error(`demo ${path}: HTTP ${response.status}`);
     return new Uint8Array(await response.arrayBuffer());
   }));
   const { FS } = pyodide;
   const keep = new Set(wanted);
-  // Outside the results directory, simulation files and debug plans are read-only examples.
+  // Outside the results directory, simulation files and debug plans are read-only demos.
   for (const [file] of walk(FS, ROOT)) {
     const path = file.slice(ROOT.length + 1);
     if (!path.startsWith(`${config.results}/`) && /\.(pes|cir|pesdbg)$/.test(path) && !keep.has(path))
@@ -101,7 +101,7 @@ function result(path) {
 /** Requests answered here rather than by Python: what this browser keeps, and run results. */
 async function local(method, params) {
   if (method === "workspace.active") {
-    // The file open last, or the example a first visit starts with, if it is still there.
+    // The file open last, or the demo a first visit starts with, if it is still there.
     const { file, engine } = await readSettings().catch(() => ({}));
     return { path: [file, config.openFirst].find((name) => name && exists(name)) ?? "", engine };
   }

@@ -59,7 +59,7 @@ Use `evaluate` on a recorded result or `run` to compare cases in `output/grid/re
 import peslite
 from peslite.addons.functions.grid_code import Limit, run
 
-baseline = peslite.load("examples/gfl-example.pes")
+baseline = peslite.load("examples/demos/gfl-demo.pes")
 dip = baseline.replace(**{
     "events.dip": {"type": "set", "t": 1.84, "set": {"sources.grid.v_pu": 0.95}},
     "events.restore": {"type": "set", "t": 1.89, "set": {"sources.grid.v_pu": 1.0}},

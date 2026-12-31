@@ -2,7 +2,7 @@
 
 Run from a checkout, for example::
 
-    python -B tests/benchmark_small_signal.py examples/buck-example.pes \
+    python -B tests/benchmark_small_signal.py examples/demos/buck-demo.pes \
         --set simulation.t_end=0.05
 
 The input must reach a periodic operating state. Histories, progress and energy audits are

@@ -11,14 +11,14 @@ import pytest
 
 import peslite
 from peslite.assembly.syntax import _written_out
-from conftest import EXAMPLES
+from conftest import DEMOS
 from test_cpp_export import _compiler
 
 pytestmark = pytest.mark.long
 
 
 def _case(name, mode):
-    p = peslite.load(EXAMPLES / f"{name}-example.pes")
+    p = peslite.load(DEMOS / f"{name}-demo.pes")
     from peslite.assembly.syntax import _unit_items
 
     values = {f"units.{unit}.bridge.model": mode for unit, _ in _unit_items(p.units)}
@@ -49,7 +49,7 @@ def _compile(p, directory, variables=("all",)):
 
 
 def test_native_config_replays_resolved_parameters(tmp_path):
-    params = peslite.load(EXAMPLES / "gfl-example.pes", **{"simulation.t_end": 2e-3})
+    params = peslite.load(DEMOS / "gfl-demo.pes", **{"simulation.t_end": 2e-3})
     binary = _compile(params, tmp_path / "model")
     first, replay = tmp_path / "first", tmp_path / "replay"
     subprocess.run([binary, "--out", first], check=True)
@@ -109,7 +109,7 @@ def test_changed_network_coefficient_rechecks_explicit_step(scheduled, expanded,
 
     if not expanded:
         monkeypatch.setattr(cpp, "_NETWORK_INLINE_BUDGET", 0)
-    p = peslite.load(EXAMPLES / "gfl-example.pes", **{
+    p = peslite.load(DEMOS / "gfl-demo.pes", **{
         "units.vsc.bridge.model": "switching",
         "simulation.t_end": 2e-4,
         "simulation.energy_check": "off",

@@ -115,15 +115,15 @@ def test_explicit_voltage_inlet_handles_arbitrary_connection_nodes():
     {"tone_amplitudes": [2.0]}, {"kind": "load"},
     {"kind": "voltage", "inlet": "pcc"},
 ])
-def test_bad_physical_injections_fail_during_construction(change, examples):
-    tree = read_tree(examples / "buck-open-loop-example.pes")
+def test_bad_physical_injections_fail_during_construction(change, demos):
+    tree = read_tree(demos / "buck-open-loop-demo.pes")
     tree["elements"]["injection"] = {"type": "port_injection", "bus": "output", **change}
     with pytest.raises(ConfigError):
         peslite.Simulation(from_dict(tree))
 
 
-def test_shunt_current_run_exports_negative_port_current_and_injected_current(examples, tmp_path):
-    tree = read_tree(examples / "buck-open-loop-example.pes")
+def test_shunt_current_run_exports_negative_port_current_and_injected_current(demos, tmp_path):
+    tree = read_tree(demos / "buck-open-loop-demo.pes")
     tree["events"] = {}
     tree["elements"]["injection"] = {
         "type": "port_injection", "kind": "current", "bus": "output",
@@ -163,8 +163,8 @@ def test_series_voltage_source_across_two_named_ports_changes_physical_voltage(t
         result.plant["series.source_current"][-1])
 
 
-def test_injection_accepts_named_converter_electrical_ports(examples):
-    tree = read_tree(examples / "buck-open-loop-example.pes")
+def test_injection_accepts_named_converter_electrical_ports(demos):
+    tree = read_tree(demos / "buck-open-loop-demo.pes")
     tree["elements"]["port_stimulus"] = {
         "type": "port_injection", "kind": "current",
         "bus": "converter.power", "amplitude": 0.01, "frequency": 100.0,

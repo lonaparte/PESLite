@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLES = ROOT / "examples"
+DEMOS = ROOT / "examples" / "demos"
 sys.path.insert(0, str(ROOT / "src"))
 
 import peslite  # noqa: E402
@@ -157,8 +157,8 @@ def _bound_heavy_test_processes(request):
 
 
 @pytest.fixture
-def examples():
-    return EXAMPLES
+def demos():
+    return DEMOS
 
 
 @pytest.fixture
@@ -168,10 +168,10 @@ def case():
 
 @pytest.fixture
 def gfl():
-    """A short averaged run based on the annotated bundled GFL example."""
+    """A short averaged run based on the annotated bundled GFL demo."""
     def make(**over):
         return peslite.load(
-            EXAMPLES / "gfl-example.pes",
+            DEMOS / "gfl-demo.pes",
             **{**QUIET, "simulation.t_end": 0.004, "units.vsc.bridge.model": "pwm_averaging",
                "events.connect_vsc.t": 0.0, **over},
         )

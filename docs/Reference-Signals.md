@@ -105,4 +105,4 @@ and select a stationary single-tone window after the run has settled; see
 Python and standalone C++ evaluate tables at absolute simulation time, including after a restart.
 Standalone C++ embeds table data at export. Imperix export requires constant references.
 
-See `reference-signal-example` for a complete simulation file.
+See `reference-signal-demo` for a complete simulation file.

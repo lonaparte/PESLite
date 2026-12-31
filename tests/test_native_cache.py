@@ -15,7 +15,7 @@ from peslite.assembly import cpp
 from peslite.assembly.cpp import _compiler, _CppExport, _RuntimeParameter, compile_source
 from peslite.assembly.syntax import from_dict
 from peslite.cli import _export_main
-from conftest import EXAMPLES
+from conftest import DEMOS
 
 
 pytestmark = [pytest.mark.long, pytest.mark.serial]
@@ -148,7 +148,7 @@ def test_large_parameter_sets_keep_the_same_build_identity(tmp_path):
 
 
 def test_common_cache_distinguishes_controller_gains_from_compiled_inputs(tmp_path):
-    p = peslite.load(EXAMPLES / "gfl-example.pes", **{"units.vsc.bridge.model": "switching"})
+    p = peslite.load(DEMOS / "gfl-demo.pes", **{"units.vsc.bridge.model": "switching"})
     gain = "units.vsc.ctrl.loops.CurrentLoop.bandwidth"
 
     def inputs(name="run", **changes):

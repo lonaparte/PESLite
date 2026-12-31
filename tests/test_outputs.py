@@ -20,8 +20,8 @@ UNIT_SUFFIX = re.compile(r"_(s|hz|hz_s|J|rad)$")
 
 
 def test_multi_unit_output_columns_follow_configuration_order():
-    from conftest import EXAMPLES
-    params = peslite.load(EXAMPLES / 'wpt-example.pes')
+    from conftest import DEMOS
+    params = peslite.load(DEMOS / 'wpt-demo.pes')
     signals = {'charger.primary.u_dc': 400., 'charger.primary.i_dc': 2.,
                'charger.secondary.u_dc': 200., 'charger.secondary.i_dc': 3.}
     row = _plant_output_row(params, 0., signals, {})
@@ -170,10 +170,10 @@ def test_state_control_and_summary_names_have_no_unit_suffix(gfl, tmp_path):
     assert [name for name in names if UNIT_SUFFIX.search(name)] == []
 
 
-def test_controller_states_in_pu_are_named_as_pu(examples):
-    gfl_names = peslite.Simulation(peslite.load(examples / "gfl-example.pes")).state_names()
+def test_controller_states_in_pu_are_named_as_pu(demos):
+    gfl_names = peslite.Simulation(peslite.load(demos / "gfl-demo.pes")).state_names()
     psc_names = peslite.Simulation(peslite.load(
-        examples / "gfm-psc-example.pes",
+        demos / "gfm-psc-demo.pes",
         **{"units.vsc.ctrl.loops.PSC.power_filter.enable": 1,
            "units.vsc.ctrl.loops.PSC.power_filter.bandwidth": 5.0},
     )).state_names()
@@ -197,10 +197,10 @@ def test_controller_states_in_pu_are_named_as_pu(examples):
                    for name in gfl_names + psc_names)
 
 
-def test_grid_following_and_grid_forming_logs_share_names(gfl, examples, tmp_path):
+def test_grid_following_and_grid_forming_logs_share_names(gfl, demos, tmp_path):
     result_gfl = _run(gfl(**{"simulation.output.signals": 1}), tmp_path / "gfl")
     result_gfm = _run(peslite.load(
-        examples / "gfm-psc-example.pes",
+        demos / "gfm-psc-demo.pes",
         **{"simulation.t_end": 0.004, "events.connect_vsc.t": 0.0,
            "simulation.solver.linearisations": 0, "simulation.output.signals": 1},
     ), tmp_path / "gfm")

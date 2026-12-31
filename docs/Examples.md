@@ -1,70 +1,60 @@
 # Examples
 
+## Demo Examples
+
 PESLite ships bundled simulation files with the Python wheel. They can be run by name from any
 directory, so cloning the repository is not required.
 
 ```bash
-peslite gfl-example
+peslite gfl-demo
 ```
 
-Each example is a plain-text simulation file. Use it directly, print its fully resolved
+Each demo is a plain-text simulation file. Use it directly, print its fully resolved
 configuration, or copy that resolved form as the starting point for another case.
 
 ```bash
-peslite inspect gfl-example --resolved > case.pes
+peslite inspect gfl-demo --resolved > case.pes
 peslite case.pes
 ```
 
-## Bundled cases
+### Bundled cases
 
 | Name | System and control purpose |
 |---|---|
-| `buck-example` | A closed-loop 48 V to 24 V Buck unit using the half bridge's controlled-device/diode placement, an L-C output network, native DCM and the shared scalar control graph. |
-| `buck-open-loop-example` | An open-loop synchronous Buck whose duty-ratio reference changes through an ordinary event. |
-| `boost-example` | A closed-loop 24 V to 48 V Boost application using the same DCConverter with the lower device controlled, the upper diode active and the external scalar bus as its input port. |
-| `buck-boost-example` | A closed-loop single-inductor Buck-Boost built from one DCConverter, with the half bridge's lower rail connected to the negative output bus. |
-| `cable-gfl-example` | A grid-following converter connected through the cable add-on's segmented lumped R-L/G-C model. |
-| `gfl-example` | One grid-following converter with PLL, dc-voltage control, current control and unit protection. This is the most extensively annotated configuration. |
-| `gfm-psc-example` | Grid-forming power-synchronization control with virtual impedance and active damping. |
-| `gfm-vsg-example` | Grid-forming virtual synchronous generator control. |
-| `gfm-dvoc-example` | Grid-forming dispatchable virtual oscillator control. |
-| `gfm-matching-example` | Matching control coupled to a dynamic dc link and current source. |
-| `mpc-buck-example` | CCS-MPC inductor-current control of a synchronous Buck, with current-reference and load changes. |
-| `mpc-vsc-example` | FCS-MPC three-phase current control with a reference change and the existing bridge actuation timing. |
-| `mpc-vsc-matrices-example` | CCS-MPC three-phase current control with full Q, R and S weight matrices. |
-| `reference-signal-example` | Open-loop Buck driven by a repeating inline duty-ratio table on the existing controller schedule. |
-| `two-converters-example` | A GFM and a GFL unit on separate buses, with different ratings and switching frequencies. |
-| `cigre-14-example` | CIGRE MV 14-node feeder represented by its electrical buses, pi-line shunts, loads and one grid-forming converter. |
-| `magcomponent-wpt-example` | Series-series WPT assembled from a `MagComponent` and ordinary compensation components. |
-| `wpt-example` | A composite series-series compensated WPT unit whose independently clocked full-bridge primary and secondary are assembled from its single nested unit tree. |
-| `wpt-ss-example` | SS WPT with local primary-side power feedback controlling modulation amplitude, including a 1200 to 1800 W reference step. |
-| `wpt-lcc-example` | LCC-LCC WPT with local secondary-side power feedback controlling phase, including a -500 to -800 W reference step. |
-| `wpt-load-example` | Rectified DC load with explicitly routed load-power feedback, a 5 to 8 ohm load step and primary-side RMS overcurrent protection. |
-| `wpt-phase-shift-example` | Phase-shift WPT with power-controlled pulse width and a diode full-bridge secondary. |
-| `wpt-scc-example` | Square-wave WPT with primary power feedback commanding an SCC conduction angle. |
+| `buck-demo` | A closed-loop 48 V to 24 V Buck unit using the half bridge's controlled-device/diode placement, an L-C output network, native DCM and the shared scalar control graph. |
+| `buck-open-loop-demo` | An open-loop synchronous Buck whose duty-ratio reference changes through an ordinary event. |
+| `boost-demo` | A closed-loop 24 V to 48 V Boost application using the same DCConverter with the lower device controlled, the upper diode active and the external scalar bus as its input port. |
+| `buck-boost-demo` | A closed-loop single-inductor Buck-Boost built from one DCConverter, with the half bridge's lower rail connected to the negative output bus. |
+| `cable-gfl-demo` | A grid-following converter connected through the cable add-on's segmented lumped R-L/G-C model. |
+| `gfl-demo` | One grid-following converter with PLL, dc-voltage control, current control and unit protection. This is the most extensively annotated configuration. |
+| `gfm-psc-demo` | Grid-forming power-synchronization control with virtual impedance and active damping. |
+| `gfm-vsg-demo` | Grid-forming virtual synchronous generator control. |
+| `gfm-dvoc-demo` | Grid-forming dispatchable virtual oscillator control. |
+| `gfm-matching-demo` | Matching control coupled to a dynamic dc link and current source. |
+| `mpc-buck-demo` | CCS-MPC inductor-current control of a synchronous Buck, with current-reference and load changes. |
+| `mpc-vsc-demo` | FCS-MPC three-phase current control with a reference change and the existing bridge actuation timing. |
+| `mpc-vsc-matrices-demo` | CCS-MPC three-phase current control with full Q, R and S weight matrices. |
+| `reference-signal-demo` | Open-loop Buck driven by a repeating inline duty-ratio table on the existing controller schedule. |
+| `two-converters-demo` | A GFM and a GFL unit on separate buses, with different ratings and switching frequencies. |
+| `cigre-14-demo` | CIGRE MV 14-node feeder represented by its electrical buses, pi-line shunts, loads and one grid-forming converter. |
+| `magcomponent-wpt-demo` | Series-series WPT assembled from a `MagComponent` and ordinary compensation components. |
+| `wpt-demo` | A composite series-series compensated WPT unit whose independently clocked full-bridge primary and secondary are assembled from its single nested unit tree. |
+| `wpt-ss-demo` | SS WPT with local primary-side power feedback controlling modulation amplitude, including a 1200 to 1800 W reference step. |
+| `wpt-lcc-demo` | LCC-LCC WPT with local secondary-side power feedback controlling phase, including a -500 to -800 W reference step. |
+| `wpt-load-demo` | Rectified DC load with explicitly routed load-power feedback, a 5 to 8 ohm load step and primary-side RMS overcurrent protection. |
+| `wpt-phase-shift-demo` | Phase-shift WPT with power-controlled pulse width and a diode full-bridge secondary. |
+| `wpt-scc-demo` | Square-wave WPT with primary power feedback commanding an SCC conduction angle. |
 
-The files are also available in the repository's
-[`examples/`](https://github.com/lonaparte/PESLite/tree/main/examples) directory. Its root contains
-plain-text simulation files, while related plain-text resources use named subdirectories; it does
-not contain Python example programs.
+Browse the [demo files](https://github.com/lonaparte/PESLite/tree/main/examples/demos).
 
-`gfl-debug-example.pesdbg` demonstrates a control-loop bypass, an injected source, probes, a
-frequency-response measurement and a quantitative check. Run it with:
-
-```bash
-peslite debug gfl-example --plan examples/debug/gfl-debug-example.pesdbg
-```
-
-`buck-control-injection-example.pesdbg` applies the same mechanism to a scalar duty command.
-
-## Compare bridge models
+### Compare bridge models
 
 The same case can be run under each bridge/solver preset without editing its configuration:
 
 ```bash
-peslite gfl-example --switching
-peslite gfl-example --pwm-averaging
-peslite gfl-example --averaging
+peslite gfl-demo --switching
+peslite gfl-demo --pwm-averaging
+peslite gfl-demo --averaging
 ```
 
 The default output directories receive a mode suffix, so these runs do not overwrite one another.
@@ -72,20 +62,20 @@ They represent different model fidelity and timing semantics; compare quantities
 bandwidth rather than expecting identical switching-scale waveforms. See
 [Bridge and PWM](Bridge-and-PWM.md).
 
-The MPC examples support `--switching`, `--pwm-averaging` and `--averaging`. Their controller
+The MPC demos support `--switching`, `--pwm-averaging` and `--averaging`. Their controller
 models, constraints, delay compensation and extension API are described in
 [Model Predictive Control](Model-Predictive-Control.md).
 
-## WPT power feedback
+### WPT power feedback
 
-Keep `wpt-example` for open-loop operation. The two feedback cases use the same `DCConverter`,
+Keep `wpt-demo` for open-loop operation. The two feedback cases use the same `DCConverter`,
 `GraphController`, magnetic-link components and `ResonantModulation`; neither creates a WPT-specific
 controller, solver or measurement exchange between sides.
 
 ```bash
-peslite wpt-ss-example --switching
-peslite wpt-ss-example --pwm-averaging
-peslite wpt-lcc-example --averaging
+peslite wpt-ss-demo --switching
+peslite wpt-ss-demo --pwm-averaging
+peslite wpt-lcc-demo --averaging
 ```
 
 `PowerControl` produces a modulation amplitude and `PhasePowerControl` a phase in radians through
@@ -96,27 +86,27 @@ The power channel uses the paired voltage and current of the converter's externa
 including its direction and power convention, independently of control feedback coordinates. In
 these unfiltered full bridges that is the local magnetic-link port. Positive power leaves the
 converter, so negative
-secondary power means power is delivered to its ideal DC voltage source. These examples demonstrate
+secondary power means power is delivered to its ideal DC voltage source. These demos show
 power-transfer regulation between stiff DC rails, not battery dynamics or output-voltage regulation.
 
 Sampled power feedback averages `power` itself with `meas.average: [power]`
 ([ADC sampling](Bridge-and-PWM.md#adc-sampling)); its optional filter removes the remaining
 excitation ripple. Ideal `averaging` uses the instantaneous product and the same filter.
 
-The controller CSV files record each example's command, filtered power and power reference. The
+The controller CSV files record each demo's command, filtered power and power reference. The
 reference changes at 3 ms; compare settled, time-averaged power, not individual ripple samples or
 decimated switching waveforms. Reduce `simulation.output.period` when inspecting switching-scale
 voltage/current.
 
-## Independent loads and measurement selection
+### Independent loads and measurement selection
 
-`wpt-load-example` connects a resistor across the capacitor behind the secondary diode full bridge,
+`wpt-load-demo` connects a resistor across the capacitor behind the secondary diode full bridge,
 feeds `load.power` to `PowerControl`, and changes the resistance from 5 to 8 ohms with a `set` event.
 
 An element's `bus` may name a configured bus, a Unit's default port (`charger` or
 `charger.secondary`), or a named port (`charger.secondary.dc` or `charger.secondary.power`).
 Nested Units resolve through the same declared default-port contract.
-Element per-unit inputs use the system base. This example specifies the load resistance directly
+Element per-unit inputs use the system base. This demo specifies the load resistance directly
 in ohms.
 
 ```yaml
@@ -140,12 +130,12 @@ Either side may enable RMS protection independently
 It is a held trip, not current regulation. Changing `elements.load.r` uses the
 ordinary `set` event and preserves electrical and controller state in Python and C++.
 
-## Short exploratory runs
+### Short exploratory runs
 
 Use `--set` to shorten a bundled case or change a reference without maintaining another file:
 
 ```bash
-peslite gfm-psc-example \
+peslite gfm-psc-demo \
   --set simulation.t_end=1.0 \
   --set units.vsc.ctrl.references.p_ref_pu=0.3 \
   --out output/psc-short
@@ -154,7 +144,7 @@ peslite gfm-psc-example \
 For a progress bar with selected live values:
 
 ```bash
-peslite two-converters-example \
+peslite two-converters-demo \
   --progress \
   --watch vsc_1.vdc_pu,vsc_2.vdc_pu
 ```
@@ -162,33 +152,44 @@ peslite two-converters-example \
 Device names keep otherwise similar values unambiguous. `vsc_1.vdc_pu` and `vsc_2.vdc_pu`
 therefore refer to different converters.
 
-## Inspect before running
+### Inspect before running
 
 ```bash
-peslite inspect gfl-example
-peslite inspect gfl-example --states
-peslite inspect gfl-example --ph-report --resolved
+peslite inspect gfl-demo
+peslite inspect gfl-demo --states
+peslite inspect gfl-demo --ph-report --resolved
 ```
 
 These commands use the same configuration resolution and accept `--set` overrides.
 
-## Export an example to C++
+### Export a demo to C++
 
 ```bash
-peslite export gfl-example all
-c++ -O3 -DNDEBUG -std=c++17 export/gfl-example/peslite.cpp \
-  -o export/gfl-example/peslite
-export/gfl-example/peslite --list-params
+peslite export gfl-demo all
+c++ -O3 -DNDEBUG -std=c++17 export/gfl-demo/peslite.cpp \
+  -o export/gfl-demo/peslite
+export/gfl-demo/peslite --list-params
 ```
 
 See [C++ Export](Cpp-Export.md) for variable selection, runtime configuration and backend limits.
 
-## Build a new case
+### Build a new case
 
-Start with `gfl-example` when learning the full configuration surface; its comments describe the
+Start with `gfl-demo` when learning the full configuration surface; its comments describe the
 available network, converter, timing, protection, event, solver and output options. Start with the
 closest compact GFM case when changing only the synchronization law. For a network with more than
-one independently named unit, use `two-converters-example`.
+one independently named unit, use `two-converters-demo`.
 
 Continue with [Getting Started](Getting-Started.md) and
-[Simulation Files](Simulation-Files.md) when turning an example into a maintained case.
+[Simulation Files](Simulation-Files.md) when turning a demo into a maintained case.
+
+## Debug Examples
+
+`gfl-debug-demo.pesdbg` demonstrates a control-loop bypass, an injected source, probes, a
+frequency-response measurement and a quantitative check. Run it with:
+
+```bash
+peslite debug gfl-demo --plan examples/debug_examples/gfl-debug-demo.pesdbg
+```
+
+`buck-control-injection-demo.pesdbg` applies the same mechanism to a scalar duty command.

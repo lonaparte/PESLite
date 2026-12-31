@@ -81,7 +81,7 @@ def test_shared_plant_refreshes_same_time_held_changes_and_discontinuous_states(
     assert calls == ["sync", "sync_zoh", "sync"]
 
 
-T = 5e-5  # carrier period of examples/gfl-example.pes (20 kHz)
+T = 5e-5  # carrier period of examples/demos/gfl-demo.pes (20 kHz)
 
 
 def test_clock_offsets_are_canonical_within_one_period():

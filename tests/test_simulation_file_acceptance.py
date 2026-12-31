@@ -1,4 +1,4 @@
-"""Published example and simulation-file acceptance tests."""
+"""Published demo and simulation-file acceptance tests."""
 
 import copy
 import dataclasses
@@ -13,28 +13,28 @@ import yaml
 from packaging.version import Version
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.addons import register_installed
 from peslite.assembly.control import LOOP_TYPES
 from peslite.assembly.syntax import ConfigError, dumps, from_dict, read_tree, to_dict
 from peslite.assembly.syntax import parse_native_text
 
 
-BUNDLED = sorted(path.name for path in EXAMPLES.glob("*-example.pes"))
+BUNDLED = sorted(path.name for path in DEMOS.glob("*-demo.pes"))
 
 
 @pytest.mark.static
 @pytest.mark.parametrize("name", BUNDLED)
-def test_bundled_examples_declare_the_current_interface_version(name):
-    first_line = (EXAMPLES / name).read_text(encoding="utf-8").splitlines()[0]
+def test_bundled_demos_declare_the_current_interface_version(name):
+    first_line = (DEMOS / name).read_text(encoding="utf-8").splitlines()[0]
     assert first_line == f"# PESLite {Version(peslite.__version__).base_version}"
 
 
 @pytest.mark.static
 @pytest.mark.parametrize("name", BUNDLED)
-def test_bundled_examples_use_control_loop_classes_directly(name):
+def test_bundled_demos_use_control_loop_classes_directly(name):
     register_installed()
-    tree = read_tree(EXAMPLES / name)
+    tree = read_tree(DEMOS / name)
     class_names = {cls.__name__ for cls in LOOP_TYPES.values()}
 
     def units(values):
@@ -68,8 +68,8 @@ def _without(tree, path):
 
 @pytest.mark.static
 @pytest.mark.parametrize("name", BUNDLED)
-def test_bundled_examples_restate_no_defaults(name):
-    tree = read_tree(EXAMPLES / name)
+def test_bundled_demos_restate_no_defaults(name):
+    tree = read_tree(DEMOS / name)
     reference = to_dict(from_dict(tree))
     restated = []
     for path in _leaves(tree):
@@ -79,7 +79,7 @@ def test_bundled_examples_restate_no_defaults(name):
             continue
         if to_dict(reduced) == reference:
             if len(path) == 3 and path[0] == "units" and path[2] == "type":
-                continue  # keep explicit unit discriminators in published examples
+                continue  # keep explicit unit discriminators in published demos
             restated.append(".".join(map(str, path)))
     assert restated == []
 
@@ -143,7 +143,7 @@ def test_resolved_cli_prints_a_loadable_complete_file():
     stream = io.StringIO()
     with redirect_stdout(stream):
         assert peslite.main([
-            "inspect", "gfl-example", "--resolved",
+            "inspect", "gfl-demo", "--resolved",
             "--set", "simulation.t_end=0.5",
             "--set", "units.vsc.pwm.f_sw=10000",
         ]) == 0
@@ -173,5 +173,5 @@ def test_saved_simulation_file_repeats_the_run(gfl, tmp_path):
 @pytest.mark.parametrize("suffix", [".yaml", ".yml"])
 def test_native_document_can_be_loaded_from_an_explicit_yaml_path(tmp_path, suffix):
     copied = tmp_path / f"gfl{suffix}"
-    shutil.copy(EXAMPLES / "gfl-example.pes", copied)
-    assert to_dict(peslite.load(copied)) == to_dict(peslite.load(EXAMPLES / "gfl-example.pes"))
+    shutil.copy(DEMOS / "gfl-demo.pes", copied)
+    assert to_dict(peslite.load(copied)) == to_dict(peslite.load(DEMOS / "gfl-demo.pes"))

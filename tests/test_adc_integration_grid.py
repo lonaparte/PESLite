@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 
 
 def _power(output_period, tmp_path, **changes):
@@ -20,7 +20,7 @@ def _power(output_period, tmp_path, **changes):
         "units.charger.secondary.bridge.model": "pwm_averaging",
         **changes,
     }
-    params = peslite.load(EXAMPLES / "wpt-ss-example.pes", **settings)
+    params = peslite.load(DEMOS / "wpt-ss-demo.pes", **settings)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         result = peslite.Simulation(params).run(out_dir=tmp_path / f"output-{output_period}")

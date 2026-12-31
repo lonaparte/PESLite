@@ -7,12 +7,12 @@ from types import SimpleNamespace
 import peslite
 import pytest
 
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly import addons as addon_assembly
 
 
 def _args(out, *options):
-    return ["buck-example", "--out", str(out),
+    return ["buck-demo", "--out", str(out),
             "--set", "simulation.t_end=0.001",
             "--set", "simulation.energy_check=off",
             "--set", "simulation.progress.enable=0", *options]
@@ -41,21 +41,21 @@ def primary_runs(monkeypatch):
 
 def test_report_runs_the_main_simulation_once_and_preserves_config_metadata(tmp_path, primary_runs):
     assert peslite.main(_args(tmp_path, "--report")) == 0
-    path = tmp_path / "buck-example_report.json"
+    path = tmp_path / "buck-demo_report.json"
     payload = json.loads(path.read_text())
     assert set(payload) == {"small_signal_stability"}
     assert payload["small_signal_stability"]["checks"] == 2
     assert payload["small_signal_stability"]["changes"]
     assert len(primary_runs) == 1
     summary = json.loads((tmp_path / "summary.json").read_text())
-    assert summary["config"] == str((EXAMPLES / "buck-example.pes").resolve())
+    assert summary["config"] == str((DEMOS / "buck-demo.pes").resolve())
     assert not list(tmp_path.glob("*.md"))
     assert list(tmp_path.glob("*_report.json")) == [path]
 
 
 def test_report_name_comes_from_the_input_file_not_the_output_directory(tmp_path):
     source = tmp_path / "my-converter.v2.pes"
-    shutil.copyfile(EXAMPLES / "buck-example.pes", source)
+    shutil.copyfile(DEMOS / "buck-demo.pes", source)
     out = tmp_path / "different-output-name"
     args = _args(out, "--report")
     args[0] = str(source)
@@ -67,7 +67,7 @@ def test_report_name_comes_from_the_input_file_not_the_output_directory(tmp_path
 @pytest.mark.parametrize("preset", ["--switching", "--pwm-averaging", "--averaging"])
 def test_report_filename_does_not_change_with_the_bridge_preset(tmp_path, preset):
     assert peslite.main(_args(tmp_path, preset, "--report")) == 0
-    assert (tmp_path / "buck-example_report.json").is_file()
+    assert (tmp_path / "buck-demo_report.json").is_file()
 
 
 @pytest.mark.parametrize("installed", [False, True])
@@ -101,7 +101,7 @@ def test_report_runtime_errors_do_not_fall_back_to_running_the_simulation_again(
     _replace_report_resolver(monkeypatch, lambda _name: lambda params: addon_assembly.Report(broken))
     with pytest.warns(RuntimeWarning, match="report implementation failed"):
         assert peslite.main(_args(tmp_path, "--report")) == 0
-    payload = json.loads((tmp_path / "buck-example_report.json").read_text())
+    payload = json.loads((tmp_path / "buck-demo_report.json").read_text())
     assert payload["small_signal_stability"] == {
         "status": "error", "error": "report implementation failed",
     }
@@ -118,7 +118,7 @@ def test_without_the_flag_the_addon_is_not_imported(tmp_path, monkeypatch, capsy
     assert "ph_verdict" not in json.loads((tmp_path / "summary.json").read_text())
 
     capsys.readouterr()
-    assert peslite.main(["inspect", "buck-example", "--ph-report",
+    assert peslite.main(["inspect", "buck-demo", "--ph-report",
                          "--set", "simulation.energy_check=off"]) == 0
     assert "port-hamiltonian" in capsys.readouterr().out.lower()
 
@@ -128,14 +128,14 @@ def test_report_can_be_combined_with_the_existing_plot_workflow(tmp_path, monkey
     monkeypatch.setattr(peslite.SimulationResult, "plot", lambda self, *args, **kwargs: plotted.append(args))
     assert peslite.main(_args(tmp_path, "--report", "--plot", "output.u_C")) == 0
     assert plotted == [(["output.u_C"],)]
-    assert (tmp_path / "buck-example_report.json").is_file()
+    assert (tmp_path / "buck-demo_report.json").is_file()
 
 
 @pytest.mark.parametrize("missing_addon", [False, True])
 def test_a_new_run_clears_its_previous_report_but_preserves_unrelated_files(tmp_path, monkeypatch,
                                                                           missing_addon):
     assert peslite.main(_args(tmp_path, "--report")) == 0
-    report = tmp_path / "buck-example_report.json"
+    report = tmp_path / "buck-demo_report.json"
     assert report.is_file()
     unrelated = tmp_path / "other-case_report.json"
     unrelated.write_text('{"other": true}\n', encoding="utf-8")
@@ -152,7 +152,7 @@ def test_a_new_run_clears_its_previous_report_but_preserves_unrelated_files(tmp_
 def test_python_runs_use_the_same_report_file_lifecycle(tmp_path):
     from peslite.addons.functions.online_analysis import small_signal_report
 
-    params = peslite.load(EXAMPLES / "buck-example.pes", **{
+    params = peslite.load(DEMOS / "buck-demo.pes", **{
         "simulation.t_end": 0.001, "simulation.energy_check": "off",
     })
     small_signal_report(peslite.Simulation(params), name="my-case", out_dir=tmp_path)
@@ -169,7 +169,7 @@ def _grid_args(tmp_path, **options):
         "checks": {"voltage": {"signal": "v", "start": .02, "end": .025, "minimum": 1.5}},
         **options,
     }))
-    return ["gfl-example", "--out", str(tmp_path), "--set", "simulation.progress.enable=0",
+    return ["gfl-demo", "--out", str(tmp_path), "--set", "simulation.progress.enable=0",
             "--set", "simulation.t_end=0.025", "--set", "simulation.output.signals=0",
             "--set", "units.vsc.bridge.model=averaging",
             "--set", "simulation.energy_check=off"], f"grid_code:{plan}"
@@ -178,7 +178,7 @@ def _grid_args(tmp_path, **options):
 def test_grid_report_uses_bundled_limits_unless_a_file_is_named(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     args, _ = _grid_args(tmp_path)
-    path = tmp_path / "gfl-example_report.json"
+    path = tmp_path / "gfl-demo_report.json"
     assert peslite.main([*args, "--report=grid_code"]) == 0
     report = json.loads(path.read_text())["grid_code"]
     assert report["unit"] == "vsc"
@@ -199,7 +199,7 @@ def test_grid_report_uses_bundled_limits_unless_a_file_is_named(tmp_path, monkey
 def test_named_grid_profiles_prefer_user_files_and_combine_in_one_run(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     args, _ = _grid_args(tmp_path)
-    path = tmp_path / "gfl-example_report.json"
+    path = tmp_path / "gfl-demo_report.json"
     first = "--report=grid_code:ieee_1547_1_2020"
     second = "--report=grid_code:ieee_2800_2_2026.json"
     assert peslite.main([*args, first, second]) == 0
@@ -222,7 +222,7 @@ def test_select_sections_in_one_run(tmp_path, primary_runs, capsys):
     args, grid = _grid_args(tmp_path)
     assert peslite.main(["--report", *args, f"--report={grid}", "--json"]) == 0
     output = json.loads(capsys.readouterr().out)["output"]
-    path = tmp_path / "gfl-example_report.json"
+    path = tmp_path / "gfl-demo_report.json"
     assert str(path) in output["files"]
     payload = json.loads(path.read_text())
     assert len(primary_runs) == 1
@@ -241,7 +241,7 @@ def test_grid_report_does_not_run_online_analysis(tmp_path, monkeypatch):
 
     monkeypatch.setattr(peslite.Simulation, "run", offline)
     assert peslite.main([*args, f"--report={grid}"]) == 0
-    assert set(json.loads((tmp_path / "gfl-example_report.json").read_text())) == {"grid_code"}
+    assert set(json.loads((tmp_path / "gfl-demo_report.json").read_text())) == {"grid_code"}
 
 
 @pytest.mark.parametrize("failure", ["missing", "observe", "finish"])
@@ -263,7 +263,7 @@ def test_one_section_failure_preserves_the_other(tmp_path, monkeypatch, failure)
     monkeypatch.setattr(addon_assembly, "import_addon", provider)
     with pytest.warns(RuntimeWarning, match="--report"):
         assert peslite.main([*args, f"--report=small_signal_stability,{grid}"]) == 0
-    report = json.loads((tmp_path / "gfl-example_report.json").read_text())
+    report = json.loads((tmp_path / "gfl-demo_report.json").read_text())
     assert report["grid_code"]["status"] == "fail"
     if failure == "missing":
         assert "small_signal_stability" not in report
@@ -300,7 +300,7 @@ def test_online_settings_and_watch_validation(tmp_path, capsys):
     assert not (tmp_path / "summary.json").exists()
     settings.write_text(json.dumps({"interval": .0005, "watch": ["output.u"]}))
     assert peslite.main(args) == 0
-    payload = json.loads((tmp_path / "buck-example_report.json").read_text())
+    payload = json.loads((tmp_path / "buck-demo_report.json").read_text())
     assert payload["small_signal_stability"]["checks"] == 3
 
 
