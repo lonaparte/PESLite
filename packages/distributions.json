@@ -2,6 +2,7 @@
   "file-groups": {
     "all": [
       "src/peslite/**/*.py",
+      "src/peslite/assembly/*.cpp",
       "src/peslite/addons/addons.toml",
       "src/peslite/gui/preview/*",
       "src/peslite/gui/preview/tests/*",

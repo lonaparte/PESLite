@@ -284,4 +284,3 @@ def test_a_center_carrier_switches_through_every_period_of_a_long_interval():
     assert levels.tolist() == [1.0, 0.0] * periods + [1.0]
     assert sum(sequence.dt) == pytest.approx(periods / frequency, rel=1e-12)
     assert max(sequence.dt[1:-1:2]) == pytest.approx((1.0 - duty) / frequency, rel=1e-9)
-

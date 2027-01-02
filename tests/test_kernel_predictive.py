@@ -18,12 +18,13 @@ import sys
 
 import pytest
 
-from test_kernel_runtime import (BUILD_TIMEOUT, EXAMPLES, KERNEL, _agree, _columns, _kernel, _python_tables, _run, _simulation,
+from conftest import DEMOS
+from test_kernel_runtime import (BUILD_TIMEOUT, KERNEL, _agree, _columns, _kernel, _python_tables, _run, _simulation,
                                  _tables, _translated)
 
 pytestmark = pytest.mark.long
 
-PREDICTIVE = ("mpc-buck-example", "mpc-vsc-example", "mpc-vsc-matrices-example")
+PREDICTIVE = ("mpc-buck-demo", "mpc-vsc-demo", "mpc-vsc-matrices-demo")
 # What the optimizers count of their own work: another optimizer (the Python engine's) counts other steps.
 COUNTS = (".iterations", ".evaluations")
 
@@ -68,7 +69,7 @@ def test_the_routine_is_the_exports(library, tmp_path, name):
         pytest.skip("no C++ compiler")
     _routine(library, name, tmp_path)
     import peslite
-    peslite.export(peslite.load(str(EXAMPLES / f"{name}.pes"), **{"simulation.output.precision": 17, "simulation.progress.enable": 0}),
+    peslite.export(peslite.load(str(DEMOS / f"{name}.pes"), **{"simulation.output.precision": 17, "simulation.progress.enable": 0}),
                    "cpp", tmp_path / "export", name="case")
     executable = tmp_path / "export" / "case"
     _run([compiler, "-O3", "-DNDEBUG", "-std=c++17", tmp_path / "export" / "peslite.cpp", "-o", executable])
@@ -122,7 +123,7 @@ def test_a_loop_that_raises_ends_the_run_and_the_exception_comes_back(library, t
     the caller; the process goes on, and so does the next run."""
     from peslite.assembly import kernel_host
     host = kernel_host.Kernel(library)
-    simulation = _simulation("mpc-buck-example")[0]
+    simulation = _simulation("mpc-buck-demo")[0]
     model, layouts, _ = kernel_host.translate(simulation, lambda node: not node.cpp_export)
     calls = []
 
@@ -134,4 +135,4 @@ def test_a_loop_that_raises_ends_the_run_and_the_exception_comes_back(library, t
     with pytest.raises(ValueError, match="the loop failed"):
         host.run_model(kernel_host.translator.encode_binary(model), failing, None)
     assert len(calls) == 3, "the loop is not called again after it failed"
-    assert _called_back(library, "mpc-buck-example", tmp_path / "again", 1) > 0
+    assert _called_back(library, "mpc-buck-demo", tmp_path / "again", 1) > 0

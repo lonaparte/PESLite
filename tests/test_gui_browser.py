@@ -353,6 +353,8 @@ def test_the_site_builder_writes_a_static_site_that_downloads_the_rest(builder, 
     app = site / info["app"]
     assert {path.name for path in app.glob("*.mjs")} == {
         "config.mjs", *(path.name for path in WEB.glob("*.mjs"))}
+    for asset in (WEB / "kernel").iterdir():
+        assert (app / "kernel" / asset.name).read_bytes() == asset.read_bytes()
     # The settings reach the workers as constants; a worker resolves what its build serves.
     config = dict(line.removeprefix("export const ").removesuffix(";").split(" = ", 1)
                   for line in (app / "config.mjs").read_text("utf-8").splitlines()[1:])

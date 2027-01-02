@@ -241,8 +241,12 @@ def build(out: Path, settings: dict, peslite: str = "source") -> dict:
         # browser from mixing cached files of two builds.
         staging = Path(temporary) / "app"
         staging.mkdir()
-        for path in sorted(WEB.glob("*.mjs")):
-            shutil.copy2(path, staging)
+        for source in distributions.selections()["peslite-gui"]:
+            path = ROOT / source
+            if path.is_relative_to(WEB) and path.suffix in {".mjs", ".wasm", ".bin"}:
+                target = staging / path.relative_to(WEB)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
         install = requirements(settings, peslite, chain, staging)
         demos = _demos(chain, staging / "examples")
         if browser["open-first"] not in demos:

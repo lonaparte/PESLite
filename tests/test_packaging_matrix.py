@@ -82,6 +82,7 @@ def test_code_distributions_own_disjoint_source_files():
     assert Path("src/peslite/addons/components/coupled_coils.py") not in set().union(
         *owned.values()
     )
+    assert Path("src/peslite/assembly/switch_schedule.cpp") in owned["peslite-core"]
     assert Path("src/peslite/components/cable.py") in owned["peslite-core"]
     assert Path("src/peslite/gui/legacy_yaml.py") in owned["peslite-gui"]
     assert Path("src/peslite/gui/service.py") in owned["peslite-gui"]
