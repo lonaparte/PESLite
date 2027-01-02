@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use PESLite, please cite it as below."
+type: software
+title: "PESLite: an instant simulator for power electronics"
+abstract: >-
+  PESLite is a deterministic, lightweight and extensible simulator for power
+  electronics, written in Python and driven by plain-text simulation files.
+  It combines switching, PWM-period-averaged and continuously averaged
+  models with fixed-step, adaptive and multirate solvers that handle events
+  at exact boundaries. It covers AC and DC converter networks, including
+  grid-connected and wireless power transfer systems, with configurable
+  grid-following, grid-forming and DC converter control, sampled control,
+  sensing and protection. Custom control loops, circuit elements, events and
+  solvers can be added through a Python extension API, and models can be
+  exported to standalone C++17. It is designed for both engineers and AI
+  agents.
+authors:
+  - given-names: "Li"
+    family-names: "Cheng"
+    orcid: "https://orcid.org/0000-0002-3374-9646"
+  - name: "The PESLite Contributors"
+repository-code: "https://github.com/lonaparte/PESLite"
+repository-artifact: "https://pypi.org/project/peslite/"
+license: AGPL-3.0-only
+keywords:
+  - power electronics
+  - simulation
+  - averaged models
+  - switching models
+  - grid-forming control
+  - grid-following control
+  - multirate integration
+  - Python
