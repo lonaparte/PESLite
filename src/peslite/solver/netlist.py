@@ -31,6 +31,7 @@ alpha-beta space vectors); a transformer between nodes of different scales stays
 from __future__ import annotations
 
 import copy
+import heapq
 import math
 import numbers
 import operator
@@ -381,15 +382,21 @@ def _symbolic_solve(matrix: Sequence[Sequence[Any] | Mapping[int, Any]], right: 
 
 
 class _SymbolicFactors:
-    """One symbolic matrix elimination reusable for multiple right-hand sides."""
+    """One symbolic matrix elimination reusable for multiple right-hand sides.
+
+    The order of elimination is planned on the numbers: at each step the column with the fewest live entries (so that
+    little fill appears: the work and the expressions grow with the network, where the natural order filled the
+    matrix), and in it the pivot row the export's rule chooses: one whose entry does not change at run time (then no
+    pivot can come to zero), of those one with a constant entry, of those the largest at the reference values
+    (partial pivoting), of equals the first. The steps are recorded for `solve`; what is constant folds."""
 
     def __init__(self, matrix: Sequence[Sequence[Any] | Mapping[int, Any]],
-                 reference: NDArray[np.float64],
+                 reference: Any,
                  varying: Optional[set[tuple[int, int]]] = None, *,
                  gauge: bool = False) -> None:
         n = len(matrix)
         rows = [
-            dict(row) if isinstance(row, Mapping) else
+            {column: value for column, value in row.items() if not _zero(value)} if isinstance(row, Mapping) else
             {column: value for column, value in enumerate(row) if not _zero(value)}
             for row in matrix
         ]
@@ -401,13 +408,31 @@ class _SymbolicFactors:
             }
             for index, row in enumerate(rows)
         ]
-        reference = np.array(reference, dtype=float, copy=True)
+        # the reference values by row, sparse
+        if sp.issparse(reference):
+            reference = sp.csr_matrix(reference)
+            numbers = [dict(zip(reference.indices[reference.indptr[row]:reference.indptr[row + 1]].tolist(),
+                                reference.data[reference.indptr[row]:reference.indptr[row + 1]].tolist()))
+                       for row in range(n)]
+        else:
+            reference = np.asarray(reference, dtype=float)
+            numbers = [{int(column): float(reference[row, column]) for column in np.flatnonzero(reference[row])}
+                       for row in range(n)]
+        holders: list[set[int]] = [set() for _ in range(n)]   # per column, the rows not yet pivots that have it
+        for row, entries in enumerate(rows):
+            for column in entries:
+                holders[column].add(row)
+        heap = [(len(holders[column]), column) for column in range(n)]
+        heapq.heapify(heap)
+        done = [False] * n
         pivots: list[tuple[int, int]] = []
-        steps: list[tuple[int, int, tuple[tuple[int, Any], ...]]] = []
-        pivot_row = 0
-        for column in range(n):
-            active = [row for row in range(pivot_row, n)
-                      if column in rows[row] and reference[row, column] != 0.0]
+        steps: list[tuple[int, tuple[tuple[int, Any], ...]]] = []
+        while heap:
+            count, column = heapq.heappop(heap)
+            if done[column] or count != len(holders[column]):
+                continue
+            done[column] = True
+            active = sorted(row for row in holders[column] if numbers[row].get(column, 0.0) != 0.0)
             if not active:
                 if gauge:
                     continue
@@ -418,67 +443,70 @@ class _SymbolicFactors:
             candidates = stable or active
             constants = [row for row in candidates if _constant(rows[row][column])]
             candidates = constants or candidates
-            pivot = max(candidates, key=lambda row: abs(reference[row, column]))
-            if pivot != pivot_row:
-                rows[pivot_row], rows[pivot] = rows[pivot], rows[pivot_row]
-                moving[pivot_row], moving[pivot] = moving[pivot], moving[pivot_row]
-                reference[[pivot_row, pivot]] = reference[[pivot, pivot_row]]
-            source = rows[pivot_row]
+            pivot = max(candidates, key=lambda row: abs(numbers[row][column]))
+            source, pivot_numbers = rows[pivot], numbers[pivot]
             pivot_value = source[column]
-            trailing = tuple((entry, value) for entry, value in source.items()
-                             if entry > column)
+            trailing = tuple((entry, value) for entry, value in source.items() if entry != column)
+            for entry in source:
+                holders[entry].discard(pivot)
             updates: list[tuple[int, Any]] = []
-            for row in range(pivot_row + 1, n):
-                value = rows[row].pop(column, None)
-                if value is None:
-                    continue
-                factor_moves = column in moving[row] or column in moving[pivot_row]
+            for row in sorted(holders[column]):
+                value = rows[row].pop(column)
+                holders[column].discard(row)
+                factor_moves = column in moving[row] or column in moving[pivot]
                 moving[row].discard(column)
                 factor = value / pivot_value
-                numeric_factor = reference[row, column] / reference[pivot_row, column]
-                reference[row, column] = 0.0
-                target = rows[row]
+                numeric_factor = numbers[row].pop(column, 0.0) / pivot_numbers[column]
+                target, target_numbers = rows[row], numbers[row]
                 for entry, pivot_entry in trailing:
                     entry_moves = (
                         entry in moving[row]
                         or factor_moves
-                        or entry in moving[pivot_row]
+                        or entry in moving[pivot]
                     )
                     updated = target.get(entry, 0.0) - factor * pivot_entry
                     if _zero(updated):
-                        target.pop(entry, None)
+                        if target.pop(entry, None) is not None:
+                            holders[entry].discard(row)
+                            heapq.heappush(heap, (len(holders[entry]), entry))
                         moving[row].discard(entry)
                     else:
+                        if entry not in target:
+                            holders[entry].add(row)
+                            heapq.heappush(heap, (len(holders[entry]), entry))
                         target[entry] = updated
                         if entry_moves:
                             moving[row].add(entry)
                         else:
                             moving[row].discard(entry)
-                    reference[row, entry] -= numeric_factor * reference[pivot_row, entry]
+                    target_numbers[entry] = target_numbers.get(entry, 0.0) - numeric_factor * pivot_numbers.get(entry, 0.0)
                 updates.append((row, factor))
-            steps.append((pivot_row, pivot, tuple(updates)))
-            pivots.append((pivot_row, column))
-            pivot_row += 1
+            for entry, _value in trailing:
+                heapq.heappush(heap, (len(holders[entry]), entry))
+            steps.append((pivot, tuple(updates)))
+            pivots.append((pivot, column))
         self.n = n
         self._rows = rows
         self._pivots = tuple(pivots)
         self._steps = tuple(steps)
+
+    def fill(self) -> int:
+        """The elimination's updates: one per entry of a pivot row in each row it is eliminated from."""
+        return sum(len(updates) * (len(self._rows[pivot]) - 1) for pivot, updates in self._steps)
 
     def solve(self, right: Sequence[Any]) -> list[Any]:
         """Apply the recorded elimination to one right-hand side."""
         if len(right) != self.n:
             raise ValueError("the right-hand side does not match the eliminated system")
         values = list(right)
-        for pivot_row, pivot, updates in self._steps:
-            if pivot != pivot_row:
-                values[pivot_row], values[pivot] = values[pivot], values[pivot_row]
+        for pivot, updates in self._steps:
             for row, factor in updates:
-                values[row] -= factor * values[pivot_row]
+                values[row] -= factor * values[pivot]
         solution: list[Any] = [0.0] * self.n
         for row, column in reversed(self._pivots):
             residual = values[row] - sum(
                 value * solution[entry]
-                for entry, value in self._rows[row].items() if entry > column
+                for entry, value in self._rows[row].items() if entry != column
             )
             solution[column] = residual / self._rows[row][column]
         return solution
@@ -675,20 +703,25 @@ def _symmetrizing_scale(matrix: NDArray[np.float64]) -> NDArray[np.float64]:
     bound. Least-squares balancing keeps that bound useful when state scales differ greatly.
     """
     n = matrix.shape[0]
-    coupled = (matrix != 0.0) & (matrix.T != 0.0) & np.isfinite(matrix) & np.isfinite(matrix.T)
-    rows, cols = np.nonzero(np.triu(coupled, 1))
-    if not rows.size:
+    entries = sp.coo_matrix(matrix)
+    value = {(int(r), int(c)): float(v) for r, c, v in zip(entries.row, entries.col, entries.data)
+             if v != 0.0 and math.isfinite(v)}
+    pairs = sorted((r, c) for r, c in value if r < c and (c, r) in value)
+    if not pairs:
         return np.ones(n)
-    target = 0.5 * (np.log(np.abs(matrix[cols, rows])) - np.log(np.abs(matrix[rows, cols])))
-    laplacian = 1e-9 * np.eye(n)
-    np.add.at(laplacian, (rows, rows), 1.0)
-    np.add.at(laplacian, (cols, cols), 1.0)
-    np.add.at(laplacian, (rows, cols), -1.0)
-    np.add.at(laplacian, (cols, rows), -1.0)
+    rows, cols = np.array([r for r, _ in pairs], dtype=np.intp), np.array([c for _, c in pairs], dtype=np.intp)
+    target = 0.5 * (np.log(np.abs([value[c, r] for r, c in pairs])) - np.log(np.abs([value[r, c] for r, c in pairs])))
+    # (the coupling graph's Laplacian, sparse as the graph is: a sparse factorization, not a dense n^3 one)
+    ones, diagonal = np.ones(rows.size), np.arange(n)
+    laplacian = sp.csc_matrix((
+        np.concatenate([ones, ones, -ones, -ones, np.full(n, 1e-9)]),
+        (np.concatenate([rows, cols, rows, cols, diagonal]),
+         np.concatenate([rows, cols, cols, rows, diagonal])),
+    ), shape=(n, n))
     rhs = np.zeros(n)
     np.add.at(rhs, rows, target)
     np.add.at(rhs, cols, -target)
-    x = np.linalg.solve(laplacian, rhs)
+    x = splu(laplacian).solve(rhs)
     x -= x.mean()
     scale = np.exp(np.clip(x, -300.0, 300.0))
     return scale if np.all(np.isfinite(scale)) else np.ones(n)
@@ -696,12 +729,25 @@ def _symmetrizing_scale(matrix: NDArray[np.float64]) -> NDArray[np.float64]:
 
 def _scaled_norm(matrix: NDArray[np.float64], left: Optional[NDArray[np.float64]] = None,
                  right: Optional[NDArray[np.float64]] = None) -> float:
-    """Return ``|diag(left) matrix diag(right)^-1|_2`` with either scale optional."""
+    """Return an upper bound on ``|diag(left) matrix diag(right)^-1|_2`` with either scale optional.
+
+    The squared 2-norm is the spectral radius of the smaller Gram matrix G, and the fourth power that of G^2, which
+    its infinity norm (as every induced norm) bounds. (G's own norm is within 11% of a balanced cable's spectral
+    radius, G^2's within 7%: the tests ask 10%.) Both are formed in sparse arithmetic: a sparse matrix costs about its
+    entries times their rows' lengths, where a singular value decomposition costs n^3.
+    """
+    entries = sp.csr_matrix(matrix)
     if left is not None:
-        matrix = left[:, None] * matrix
+        entries = sp.diags(left) @ entries
     if right is not None:
-        matrix = matrix / right[None, :]
-    return float(np.linalg.norm(matrix, 2)) if matrix.size else 0.0
+        entries = entries @ sp.diags(1.0 / right)
+    if not entries.shape[0] or not entries.shape[1]:
+        return 0.0
+    gram = entries.T @ entries if entries.shape[0] >= entries.shape[1] else entries @ entries.T
+    if gram.nnz == gram.shape[0] * gram.shape[1]:   # (every entry: as a dense array, as it is)
+        gram = gram.toarray()
+        return math.sqrt(math.sqrt(float(np.abs(gram @ gram).sum(axis=1).max())))
+    return math.sqrt(math.sqrt(float(abs(gram @ gram).sum(axis=1).max())))
 
 
 def _coefficient_array(value: Any) -> NDArray:
@@ -2124,22 +2170,54 @@ class Topology:
         update = plan.update(self._pattern.values(self.mode.ratios))
         if update is None:
             return None
-        if "K" not in self._shared:
-            self._shared["K"] = sp.hstack([self.Ky, self.Ku, self.Kdu]).toarray()
-        n_x = self._net_shape[0]
-        base_solution = plan.shared("state_matrix_bound", self._shared["K"])
         left = update.left[self.xd_index]
-        right = update.inverse @ base_solution[plan.cols, :n_x]
+        right = update.inverse @ self._state_rows()[1].toarray()
         return (self._base_scaled_norm()
                 + _scaled_norm(left, left=scale) * _scaled_norm(right, right=scale))
+
+    def _state_rows(self) -> tuple[sp.csr_matrix, sp.csr_matrix]:
+        """The structure's state matrix A (the state space's, its direct constraints as it has them), and the rows of
+        its ratio plan's columns of ``M0^-1 K_y``: both sparse, from one solve of the base's factorization per state
+        column, where the state space solves for every input column too and keeps them dense."""
+        rows = self._shared.get("state_rows")
+        if rows is not None:
+            return rows
+        base = self._shared["ratio_base"]
+        n_x = base._net_shape[0]
+        plan = base._ratio_plan() if base._pattern.slot_pos.size else None
+        states = np.asarray(base.xd_index, dtype=np.intp)
+        cols = np.asarray(plan.cols if plan is not None else (), dtype=np.intp)
+        fixed: dict[int, tuple[int, float]] = {}
+        if base.dependent.any():
+            equations = sp.csr_matrix(base.M)
+            single = np.flatnonzero(np.diff(equations.indptr) == 1)
+            for row, entry in zip(single, equations.indptr[single]):
+                fixed[int(equations.indices[entry])] = (int(row), float(equations.data[entry]))
+        ky = sp.csc_matrix(base.Ky)
+        entries: tuple[list, list, list] = ([], [], [])
+        plan_entries: tuple[list, list, list] = ([], [], [])
+        lu = base.lu if base.n_z else None
+        for column in range(n_x):
+            right = ky[:, column].toarray()
+            x = lu.solve(right)[:, 0] if lu is not None else np.zeros(right.shape[0])
+            for k, value in enumerate(x[cols]):
+                if value != 0.0:
+                    plan_entries[0].append(k), plan_entries[1].append(column), plan_entries[2].append(value)
+            for variable, (row, coefficient) in fixed.items():
+                x[variable] = right[row, 0] / coefficient
+            for k, value in enumerate(x[states]):
+                if value != 0.0:
+                    entries[0].append(k), entries[1].append(column), entries[2].append(value)
+        a = sp.csr_matrix((entries[2], (entries[0], entries[1])), shape=(states.size, n_x))
+        c = sp.csr_matrix((plan_entries[2], (plan_entries[0], plan_entries[1])), shape=(cols.size, n_x))
+        rows = self._shared["state_rows"] = (a, c)
+        return rows
 
     def _stability_scale(self) -> NDArray[np.float64]:
         """Return the structure's cached diagonal similarity for stability bounds."""
         scale = self._shared.get("stability_scale")
         if scale is None:
-            scale = self._shared["stability_scale"] = _symmetrizing_scale(
-                self._shared["ratio_base"].state_space.A
-            )
+            scale = self._shared["stability_scale"] = _symmetrizing_scale(self._state_rows()[0])
         return scale
 
     def _base_scaled_norm(self) -> float:
@@ -2147,9 +2225,7 @@ class Topology:
         norm = self._shared.get("base_scaled_norm")
         if norm is None:
             scale = self._stability_scale()
-            norm = self._shared["base_scaled_norm"] = _scaled_norm(
-                self._shared["ratio_base"].state_space.A, scale, scale
-            )
+            norm = self._shared["base_scaled_norm"] = _scaled_norm(self._state_rows()[0], scale, scale)
         return norm
 
     def _ratio_range_spectral_bound(self) -> Optional[tuple[object, float]]:
@@ -2180,19 +2256,11 @@ class Topology:
                 change_norm = float(np.linalg.norm(change, "fro"))
                 interaction = float(np.linalg.norm(plan.ZC, 2)) * change_norm
                 if interaction < 1.0:
-                    if "K" not in self._shared:
-                        self._shared["K"] = sp.hstack([
-                            base.Ky, base.Ku, base.Kdu,
-                        ]).toarray()
-                    n_x = base._net_shape[0]
-                    solution = plan.shared(
-                        "state_matrix_bound", self._shared["K"]
-                    )
                     scale = self._stability_scale()
                     correction = (
                         _scaled_norm(plan.Z[base.xd_index], left=scale)
                         * change_norm / (1.0 - interaction)
-                        * _scaled_norm(solution[plan.cols, :n_x], right=scale)
+                        * _scaled_norm(self._state_rows()[1], right=scale)
                     )
                     bound = self._base_scaled_norm() + correction
                     if math.isfinite(bound):

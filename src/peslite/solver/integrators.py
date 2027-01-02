@@ -334,6 +334,27 @@ def _increment(y: NDArray[np.float64]) -> NDArray[np.float64]:
     return _JACOBIAN_STEP * np.maximum(np.abs(y), 1.0)
 
 
+def _difference_rounding(J: NDArray[np.float64], y: NDArray[np.float64], scale: tuple,
+                         f0: NDArray[np.float64],
+                         f1: NDArray[np.float64], j: int, step: float,
+                         quotient: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Round-off bound of the difference quotient ``(f(y + step e_j) - f(y)) / step`` of an affine f.
+
+    Per row, f = J x + b is evaluated with an error of at most ``gamma_m S`` (the bound of a sum of
+    m products, Higham 3.1): S the sum of the magnitudes of its terms, ``sum_k |J_ik x_k| + |b_i|``,
+    where ``|b_i| <= |f_i| + sum_k |J_ik x_k|``, and m the row's terms and b. That error, at y and at
+    y + step, over the step; the step as the state holds it (``y_j + step`` rounded: the quotient is
+    off by ``|J_ij| u |y_j + step| / step``); and the subtraction and the division, ``2 u`` of the
+    quotient. What cancels inside f enters through S: the terms, not their sum."""
+    u = _UNIT_ROUNDOFF
+    magnitude, terms = scale   # (|J| |y| and the terms per row, the same for every column of a call)
+    moved = magnitude + np.abs(J[:, j]) * (abs(y[j] + step) - abs(y[j]))
+    gamma = terms * u / (1.0 - terms * u)
+    errors = gamma * ((np.abs(f0) + 2.0 * magnitude) + (np.abs(f1) + 2.0 * moved))
+    return (errors / step + np.abs(J[:, j]) * u * abs(y[j] + step) / step
+            + 2.0 * u * np.abs(quotient))
+
+
 class Structure:
     """State partition for block elimination: ``groups`` interior index arrays and
     ``interface`` indices. Interior states of different groups never appear in each other's
@@ -499,23 +520,36 @@ class LinearSystem:
 
     def _columns(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64],
                  cols: NDArray[np.intp], *, tangent: bool = False) -> NDArray[np.float64]:
-        """Finite-difference columns; ``tangent`` skips the affinity test of known nonaffine ones."""
+        """Finite-difference columns; ``tangent`` skips the affinity test of known nonaffine ones.
+
+        A column is affine where the wide secant and the tangent differ by no more than the
+        nonlinearity tolerance and their round-off (`_difference_rounding`)."""
         out = np.empty((y.size, cols.size))
         dy = _increment(y)
         affine_test = self.affine_columns and not tangent
+        shifted, widened, wides = [], [], []
         for k, j in enumerate(cols):
             yp = y.copy()
             yp[j] += dy[j]
-            shifted = f(t, yp)
-            out[:, k] = (shifted - f0) / dy[j]
+            shifted.append(f(t, yp))
+            out[:, k] = (shifted[k] - f0) / dy[j]
             if affine_test:
-                wide = max(abs(float(y[j])), 1.0)
-                yp[j] = y[j] + wide
-                secant = (f(t, yp) - f0) / wide
-                rounding = 4.0 * _UNIT_ROUNDOFF * (np.abs(f0) + np.abs(shifted)) / dy[j]
+                wides.append(max(abs(float(y[j])), 1.0))
+                yp[j] = y[j] + wides[k]
+                widened.append(f(t, yp))
+        if affine_test:
+            # (the Jacobian the rows are made of: these columns' tangents, the others as held)
+            J = np.zeros((y.size, y.size)) if self.J is None or self.J.shape != (y.size, y.size) else self.J.copy()
+            J[:, cols] = out
+            J[~np.isfinite(J)] = 0.0
+            scale = np.abs(J) @ np.abs(y), np.count_nonzero(J, axis=1) + 1
+            for k, j in enumerate(cols):
+                secant = (widened[k] - f0) / wides[k]
+                allowance = (_difference_rounding(J, y, scale, f0, shifted[k], j, dy[j], out[:, k])
+                             + _difference_rounding(J, y, scale, f0, widened[k], j, wides[k], secant))
                 affine = bool(np.all(np.abs(secant - out[:, k])
                                      <= _AFFINE_COLUMN_RTOL * (np.abs(secant) + np.abs(out[:, k]))
-                                     + rounding))
+                                     + allowance))
                 if affine:
                     out[:, k] = secant
                 self.nonaffine[j] = not affine
@@ -557,7 +591,7 @@ class LinearSystem:
             self._refresh_exact()
             self._store_mode(mode)
             return
-        self.J = np.empty((y.size, y.size))
+        self.J = np.zeros((y.size, y.size))   # (zero until formed: the affinity test reads its rows)
         self._refresh_exact(clear=True)
         for block in self._blocks:
             self._refresh_block(f, t, y, f0, block)
@@ -611,9 +645,24 @@ class LinearSystem:
         self.n_rhs += 1
         if _same(probe, self.J @ direction):
             return False
-        self.J[:, columns] = self._columns(f, t, y, f0, columns)
+        # (known affine: a held coefficient changes their values, not their affinity; each is its
+        # wide secant again, one evaluation, and the step residual still guards them)
+        self.J[:, columns] = self._secants(f, t, y, f0, columns)
         self._store_mode(self.mode_key() if self.mode_key is not None else None)
         return True
+
+    def _secants(self, f: RHS, t: float, y: NDArray[np.float64], f0: NDArray[np.float64],
+                 cols: NDArray[np.intp]) -> NDArray[np.float64]:
+        """Columns known to enter affinely: each the secant over its unit-scale increment."""
+        out = np.empty((y.size, cols.size))
+        for k, j in enumerate(cols):
+            yp = y.copy()
+            wide = max(abs(float(y[j])), 1.0)
+            yp[j] = y[j] + wide
+            out[:, k] = (f(t, yp) - f0) / wide
+        self.n_rhs += cols.size
+        self.n_jacobians += cols.size
+        return out
 
     def refresh_nonaffine(self, f: RHS, t: float, y: NDArray[np.float64],
                           f0: NDArray[np.float64]) -> bool:

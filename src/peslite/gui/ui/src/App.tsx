@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { connectionLabel, createPESPreview, emptyLayout, parsePES } from '../../preview/index.js';
 import type {
   GraphEdge, GraphNode, PESModel, PreviewLayout, SourceLocation,
@@ -10,6 +10,7 @@ import type {
   TreeEntry,
 } from './transport';
 import { Waveform } from './Waveform';
+import { WaveformWorkspace } from './WaveformWorkspace';
 import logo from './assets/logo-horizontal-shizhu-transparent.svg';
 import darkLogo from './assets/logo-horizontal-lihua-transparent.svg';
 
@@ -225,6 +226,12 @@ export function App() {
   runningRef.current = !!run?.running;
   const [stride, setStride] = useState(1);
   const [showOutput, setShowOutput] = useState(false);
+  const [rightOpen, setRightOpen] = useState(true);
+  const [rightTab, setRightTab] = useState<'waveforms' | 'properties'>('waveforms');
+  const [rightWidth, setRightWidth] = useState(480);
+  const [waveformTick, setWaveformTick] = useState(0);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const resizingRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const [trustAddons, setTrustAddons] = useState(false);
   const [skipDebugEvents, setSkipDebugEvents] = useState(false);
   const [loopOptions, setLoopOptions] = useState({
@@ -242,6 +249,13 @@ export function App() {
     : path.toLowerCase().endsWith('.pesdbg') ? 'debug' : 'text';
   const isPes = !!path && kind === 'pes';
   const isDebug = !!path && kind === 'debug';
+  const modelResultsDir = useMemo(() => {
+    if (!isPes && !isDebug) return null;
+    if (run?.path === path && run.results) return run.results;
+    const base = path.split('/').pop() || '';
+    const stem = base.replace(/\.(pes|cir|yaml|yml|pesdbg)$/i, '');
+    return stem ? `output/${stem}` : null;
+  }, [isPes, isDebug, path, run?.path, run?.results]);
   const report = debugReport(jsonDocument);
   const entity = selected?.entity;
   const status = run?.running ? 'Running' : run?.exitCode == null ? 'Ready'
@@ -371,6 +385,7 @@ export function App() {
   useEffect(() => {
     // The file list follows a run's results as they appear, and shows them all at its end.
     setStamp(v => v + 1);
+    setWaveformTick(v => v + 1);
     if (!run?.running) return;
     const timer = setInterval(() => setStamp(v => v + 1), 2000);
     return () => clearInterval(timer);
@@ -453,6 +468,33 @@ export function App() {
     if (isPes || isDebug) await startRun({ path });
   }
 
+  function startResizeRight(event: ReactPointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    resizingRef.current = { startX: event.clientX, startWidth: rightWidth };
+  }
+
+  function moveResizeRight(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!resizingRef.current) return;
+    const total = bodyRef.current?.clientWidth || window.innerWidth;
+    const sidebarW = pageFiles ? 220 : 0;
+    const maxW = Math.max(320, total - sidebarW - 340);
+    const delta = resizingRef.current.startX - event.clientX;
+    setRightWidth(Math.min(maxW, Math.max(260, Math.round(resizingRef.current.startWidth + delta))));
+  }
+
+  function endResizeRight(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!resizingRef.current) return;
+    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    resizingRef.current = null;
+  }
+
+  function selectEntity(next: Selection) {
+    setSelected(next);
+    setRightOpen(true);
+    setRightTab('properties');
+  }
+
   async function reveal(location: SourceLocation, sourcePath = path) {
     if (pageFiles) {
       if (sourcePath !== path) await open(sourcePath);
@@ -485,7 +527,7 @@ export function App() {
           disabled={trustAddons}>{trustAddons ? 'Addons trusted' : 'Trust addons'}</button>}
       </div>
     </header>
-    <div className={'workspace-body' + (filesOpen ? ' files-open' : '')}>
+    <div className={'workspace-body' + (filesOpen ? ' files-open' : '')} ref={bodyRef}>
       {pageFiles && <aside className="sidebar">
         <div className="sidebar-title"><strong>Files</strong>
           <button onClick={() => setStamp(v => v + 1)} title="Refresh">↻</button></div>
@@ -499,26 +541,29 @@ export function App() {
       <main className="content">
         <div className="document-bar">
           <h1>{path || 'File-backed simulation workspace'}</h1>
-          {pageFiles && !!path && <div className="document-actions">
-            <button onClick={() => void download(path)}>Download</button>
-          </div>}
+          <div className="document-actions">
+            {(isPes || isDebug) && file && !rightOpen && (
+              <button type="button" onClick={() => setRightOpen(true)}>Show panel</button>
+            )}
+            {pageFiles && !!path && <button onClick={() => void download(path)}>Download</button>}
+          </div>
         </div>
         {error && <div className="error-bar" role="alert">{error}
           <button onClick={() => setError('')}>Dismiss</button></div>}
         {(isPes || isDebug) && file && <>
-            <GraphPane
-              path={debugPreview?.modelPath || path}
-              text={debugPreview?.modelText || text}
-              response={debugPreview?.preview || preview}
-              operations={debugPreview?.operations}
-              layout={layout} onLayout={value => {
-                setLayout(value);
-                request('preview.layout.save', {
-                  path: debugPreview?.modelPath || path, layout: value,
-                })
-                  .catch(problem => setError(message(problem)));
-              }} onSelect={setSelected}
-              onSource={location => void reveal(location, debugPreview?.modelPath || path)} />
+          <GraphPane
+            path={debugPreview?.modelPath || path}
+            text={debugPreview?.modelText || text}
+            response={debugPreview?.preview || preview}
+            operations={debugPreview?.operations}
+            layout={layout} onLayout={value => {
+              setLayout(value);
+              request('preview.layout.save', {
+                path: debugPreview?.modelPath || path, layout: value,
+              })
+                .catch(problem => setError(message(problem)));
+            }} onSelect={selectEntity}
+            onSource={location => void reveal(location, debugPreview?.modelPath || path)} />
         </>}
         {kind === 'text' && file && <section className="results"><pre>{text}</pre></section>}
         {!!path && kind === 'csv' && csv && <section className="results">
@@ -584,6 +629,9 @@ export function App() {
         {run && (run.running || run.log || showOutput) && <section className="run-output">
           <div className="section-header"><h3>Simulation output</h3>
             <div className="document-actions">
+              {(isPes || isDebug) && !run.running && run.exitCode === 0 && (!rightOpen || rightTab !== 'waveforms') && (
+                <button type="button" onClick={() => { setRightOpen(true); setRightTab('waveforms'); }}>Waveforms</button>
+              )}
               {pageFiles && !run.running && run.results && <button onClick={() =>
                 void download(run.results!, `${run.results!.split('/').pop()}-results.zip`)}>
                 Download results</button>}
@@ -592,28 +640,79 @@ export function App() {
           {showOutput && <pre>{run.log || 'Starting PESLite...'}</pre>}
         </section>}
       </main>
-      {(isPes || isDebug) && <aside className="inspector">
-        {isDebug && debugPreview && <section>
-          <div className="section-header"><h3>Debug overlay · {debugPreview.modelPath}</h3></div>
-          <p>{debugPreview.operations.length} operations · {debugPreview.sources.length} sources · {Object.keys(debugPreview.probes).length} probes · {debugPreview.analyses.length} analyses · {debugPreview.checks.length} checks</p>
-        </section>}
-        <section className={entity ? 'properties' : 'properties empty'}>
-          <div className="section-header"><h3>Properties</h3>
-            {entity && <button onClick={() => setSelected(null)}>Close</button>}
+      {(isPes || isDebug) && rightOpen && <>
+        <div
+          className="split-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize right panel"
+          onPointerDown={startResizeRight}
+          onPointerMove={moveResizeRight}
+          onPointerUp={endResizeRight}
+          onPointerCancel={endResizeRight}
+        />
+        <aside className="inspector" style={{ flexBasis: `${rightWidth}px` }}>
+          <div className="inspector-header">
+            <div className="inspector-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === 'waveforms'}
+                className={'inspector-tab' + (rightTab === 'waveforms' ? ' active' : '')}
+                onClick={() => setRightTab('waveforms')}
+              >Waveforms</button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === 'properties'}
+                className={'inspector-tab' + (rightTab === 'properties' ? ' active' : '')}
+                onClick={() => setRightTab('properties')}
+              >Properties{entity ? ' •' : ''}</button>
+            </div>
+            <button
+              type="button"
+              className="inspector-collapse"
+              title="Collapse right panel"
+              onClick={() => setRightOpen(false)}
+            >⇥</button>
           </div>
-          {entity ? <>
-            <strong>{'name' in entity ? entity.name : connectionLabel(entity)}</strong>
-            <p>{'name' in entity ? entity.type || 'Component' : 'Connection'} · {selected?.view}</p>
-            {'definition' in entity && entity.definition?.parameters.length
-              ? <pre>{entity.definition.parameters.join('\n')}</pre> : null}
-          </> : <p>Select a component or connection in the diagram.</p>}
-        </section>
-        <div className="run-actions">
-          <button className="primary" onClick={execute} disabled={!!run?.running}>Run simulation</button>
-          <button disabled={!run?.running} onClick={() =>
-            request('run.stop').then(() => setShowOutput(true)).catch(problem => setError(message(problem)))}>Stop</button>
-        </div>
-      </aside>}
+          <div className="inspector-body">
+            {rightTab === 'waveforms' ? (
+              <WaveformWorkspace
+                resultsDir={modelResultsDir}
+                running={!!run?.running}
+                refreshKey={waveformTick}
+              />
+            ) : (
+              <div className="inspector-properties">
+                {isDebug && debugPreview && <section>
+                  <div className="section-header"><h3>Debug overlay · {debugPreview.modelPath}</h3></div>
+                  <p>{debugPreview.operations.length} operations · {debugPreview.sources.length} sources · {Object.keys(debugPreview.probes).length} probes · {debugPreview.analyses.length} analyses · {debugPreview.checks.length} checks</p>
+                </section>}
+                <section className={entity ? 'properties' : 'properties empty'}>
+                  <div className="section-header"><h3>Properties</h3>
+                    {entity && <button onClick={() => { setSelected(null); setRightTab('waveforms'); }}>Close</button>}
+                  </div>
+                  {entity ? <>
+                    <strong>{'name' in entity ? entity.name : connectionLabel(entity)}</strong>
+                    <p>{'name' in entity ? entity.type || 'Component' : 'Connection'} · {selected?.view}</p>
+                    {'definition' in entity && entity.definition?.parameters.length
+                      ? <pre>{entity.definition.parameters.join('\n')}</pre> : null}
+                  </> : <p>Select a component or connection in the diagram.</p>}
+                </section>
+              </div>
+            )}
+          </div>
+          <div className="run-actions">
+            {run?.running ? (
+              <button className="stop-action" onClick={() =>
+                request('run.stop').then(() => setShowOutput(true)).catch(problem => setError(message(problem)))}>Stop</button>
+            ) : (
+              <button className="primary" onClick={execute}>Run</button>
+            )}
+          </div>
+        </aside>
+      </>}
     </div>
     <footer className="status-bar">
       <span role="status">{status}{run?.path && ` · ${run.path}`}</span>
