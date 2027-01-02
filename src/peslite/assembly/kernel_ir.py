@@ -32,6 +32,12 @@ OPS = [
     ("BR", "n"), ("BRIF", "nb"), ("RET", ""), ("TRAP", "n"),
     ("SINCOS", "ddf"),        # d1 <- sin(f), d2 <- cos(f); the same values as SIN and COS
     ("NOP", ""),
+    # The host's function n (the model's `externals`) on space[n][n .. n + n], in place: it reads every
+    # place and may write every one. For a part of a model that is code of the host's own (a controller
+    # the kernel calls back at its sampling instants). Its effect cannot be undone: a call that has made
+    # it is never run again (`tier::cut`).
+    ("CALL", "nnnn"),
+    ("EXPM1", "df"),          # exp(f) - 1 without the rounding of the subtraction
     # Two-lane f64 vector instructions, made by the kernel's pairing pass (kernel/src/vec.rs) and never by
     # the translator. V is a written vector register, v a read one; lane 0 is the lower address.
     ("VLOAD", "Vnn"),         # V <- (space[n][n], space[n][n + 1])
@@ -48,6 +54,16 @@ OPS = [
     # by the translator and never in a file: leave compiled code at exit n of the function, where the
     # interpreter goes on.
     ("EXIT", "n"),
+    # CALLF f a n r m: model function f run with its parameters (its registers 0 .. n) given registers a .. a+n,
+    # its results (its registers from its `ret` on, m of them) into r .. r+m. The translator makes a function
+    # that several places call once; the kernel puts its code in the place of each call when it loads the
+    # model (kernel/src/model.rs `inline`), so nothing after loading meets this instruction.
+    ("CALLF", "nnnnn"),
+    # NETWORK k a n r m: the model's network k (its tables: kernel/src/network.rs) on the mode and the inputs in
+    # registers a .. a+n, its outputs into r .. r+m. Made by the translator where the export hands a network over
+    # as tables; the kernel makes the instructions of each call from them when it loads the model, so nothing
+    # after loading meets this one either.
+    ("NETWORK", "nnnnn"),
 ]
 # What each immediate operand must satisfy, checked once when a model is loaded (the executors do
 # not check while running). One letter per operand, "." for a register:
@@ -55,14 +71,16 @@ OPS = [
 #   s  a memory space                       i  one element of the space named before it
 #   j  the first of two adjacent elements of that space
 #   r  the first element of a range of that space, c  the number of elements in the range
+#   e  an index into the model's externals (the host's functions)
 #   x  not checked here (a branch depth is checked by linking; a trap code is free)
 #   !  an instruction the kernel makes for itself: a model that contains it is refused
+#   u  checked where the kernel puts the call in place (model.rs `inline`): a function, registers
 # Every opcode with an immediate must be listed: generating ops.rs fails otherwise.
 IMMEDIATES = {
     "CONST": ".p", "BCONST": ".k", "LOAD": ".si", "STORE": "si.", "LOADX": ".src.", "STOREX": "src..",
     "BR": "x", "BRIF": "x.", "TRAP": "x",
-    "VLOAD": ".sj", "VSTORE": "sj.", "VCONST": ".pp", "VEXTRACT": "..l",
-    "EXIT": "!",
+    "VLOAD": ".sj", "VSTORE": "sj.", "VCONST": ".pp", "VEXTRACT": "..l", "CALL": "esrc",
+    "EXIT": "!", "CALLF": "uuuuu", "NETWORK": "uuuuu",
 }
 CODE = {name: index for index, (name, _) in enumerate(OPS)}
 

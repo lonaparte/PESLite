@@ -80,7 +80,7 @@
 //! continues identically with another engine.
 
 use crate::ad;
-use crate::model::{Ins, Model, link};
+use crate::model::{Ins, Model, Stiff, link};
 use crate::ops::*;
 use crate::sim::{Exec, State};
 
@@ -95,8 +95,6 @@ const CACHE: usize = 8;
 pub enum Method {
     /// Runge–Kutta where it is stable, the exponential stepper elsewhere
     Auto,
-    /// always Runge–Kutta (what the kernel did before)
-    RungeKutta,
     /// always the exponential stepper
     Exponential,
 }
@@ -106,8 +104,6 @@ pub struct Config {
     pub method: Method,
     /// tolerance on the error estimate of a step, relative to the largest value each state has had
     pub rtol: f64,
-    /// a state's scale is at least this fraction of the scale of the largest state (in balanced units)
-    pub floor: f64,
     /// how many times an interval may be halved
     pub max_level: usize,
     /// how many times every interval is halved at least (for convergence checks)
@@ -120,7 +116,7 @@ pub struct Config {
 }
 
 impl Default for Config {
-    fn default() -> Config { Config { method: Method::Auto, rtol: 1e-6, floor: 1e-2, max_level: 12, min_level: 0, keep_anchor: true, drift_limit: 0.1 } }
+    fn default() -> Config { Config { method: Method::Auto, rtol: 1e-6, max_level: 12, min_level: 0, keep_anchor: true, drift_limit: 0.1 } }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -159,9 +155,12 @@ struct Certificate {
     c: Vec<f64>,
     /// the reference's own bound on its spectral radius
     rho0: f64,
-    /// scaled row sums of `|J − J₀|` and their largest
+    /// scaled row sums of `|J − J₀|`, what rounding can have added to each, their largest, and
+    /// the least the largest is certain to be below
     diff: Vec<f64>,
+    slack: Vec<f64>,
     eps: f64,
+    over: f64,
 }
 
 /// The part of the stepper's state that belongs to the simulation: a field of `sim::State`.
@@ -173,13 +172,13 @@ pub struct Memory {
     pub jac: Vec<f64>,
     /// the balancing diagonal, and per entry `d[col] / d[row]`
     pub d: Vec<f64>,
-    dinv: Vec<f64>,
     w: Vec<f64>,
     rows: Vec<f64>,
-    /// changes of the Jacobian so far
-    updates: u64,
-    /// `‖D⁻¹JD‖∞`
+    /// per row: what rounding can have added to its sum, which is kept by differences
+    slack: Vec<f64>,
+    /// `‖D⁻¹JD‖∞` as the sums have it, and the least it is certain to be below
     pub norm: f64,
+    over: f64,
     cert: Certificate,
     /// certificates built lately, and Jacobian changes counted towards forgetting one
     cert_recent: u32,
@@ -273,11 +272,17 @@ pub struct Engine {
     /// ladders built, and the time that took
     pub builds: u64,
     pub build_seconds: f64,
+    /// When set (to the unit matrix, row-major): the product of the transition matrices of the
+    /// steps taken since, the engine's own and the Runge-Kutta steps it leaves to the loop, the
+    /// latest on the left. With no event that moves the state in between, that is the derivative
+    /// of the state at the end with respect to the state at the start. A step whose transition
+    /// matrix is not at hand (the anchor is not the Jacobian, or the Jacobian varies with the
+    /// state) puts `None` back.
+    pub product: Option<Vec<f64>>,
     /// whether the wider vector instructions are there for the dense products
     wide: bool,
     out: Vec<f64>,
     point: Vec<f64>,
-    none: Vec<f64>,
     // step buffers
     f0: Vec<f64>,
     fb: Vec<f64>,
@@ -304,37 +309,32 @@ pub struct Engine {
 // ------------------------------------------------------------------------------------------------
 // the Jacobian-only function
 
-/// The operands of an instruction, in the order of its `ROLES` string.
-fn operands(i: &Ins) -> [i32; 5] { [i.a, i.b, i.c, i.d, i.e] }
+/// Whether the two analyses below know every instruction of `code`: they follow f64 and bool
+/// registers only.
+fn scalar(code: &[Ins]) -> bool {
+    code.iter().all(|i| (i.op as usize) < ROLES.len() && i.reads().iter().chain(i.writes()).all(|&(_, kind)| kind < 2))
+}
 
 /// Remove the stores to the first `n_out` outputs and every instruction that then contributes to
 /// nothing. A register is needed when any live instruction reads it, wherever that is, so the
 /// result is right for any control flow. Returns false (and leaves the code alone) when it meets
 /// an instruction it does not know.
 fn jacobian_only(code: &mut Vec<Ins>, nf: usize, nb: usize, ret: Option<(bool, usize)>, n_out: usize) -> bool {
-    for i in code.iter() {
-        if i.op as usize >= ROLES.len() || ROLES[i.op as usize].bytes().any(|r| !matches!(r, b'F' | b'B' | b'f' | b'b' | b'n')) { return false; }
-    }
+    if !scalar(code) { return false; }
     let dropped = |i: &Ins| i.op as i64 == STORE && i.a == 2 && (i.b as usize) < n_out;
-    let mut need_f = vec![false; nf];
-    let mut need_b = vec![false; nb];
-    if let Some((is_bool, register)) = ret { if is_bool { need_b[register] = true; } else { need_f[register] = true; } }
+    // per kind of register (f64, bool)
+    let mut need = [vec![false; nf], vec![false; nb]];
+    if let Some((is_bool, register)) = ret { need[is_bool as usize][register] = true; }
     let mut live = vec![false; code.len()];
     loop {
         let mut changed = false;
         for (index, i) in code.iter().enumerate() {
             if live[index] || dropped(i) || i.op as i64 == NOP { continue; }
-            let roles = ROLES[i.op as usize].as_bytes();
-            let values = operands(i);
-            let writes = roles.iter().any(|r| matches!(r, b'F' | b'B'));
-            let wanted = roles.iter().enumerate().any(|(k, r)| (*r == b'F' && need_f[values[k] as usize]) || (*r == b'B' && need_b[values[k] as usize]));
-            if writes && !wanted { continue; }
+            let values = i.operands();
+            if !i.writes().is_empty() && !i.writes().iter().any(|&(k, kind)| need[kind as usize][values[k as usize] as usize]) { continue; }
             live[index] = true;
             changed = true;
-            for (k, r) in roles.iter().enumerate() {
-                if *r == b'f' { need_f[values[k] as usize] = true; }
-                if *r == b'b' { need_b[values[k] as usize] = true; }
-            }
+            for &(k, kind) in i.reads() { need[kind as usize][values[k as usize] as usize] = true; }
         }
         if !changed { break; }
     }
@@ -348,12 +348,11 @@ fn jacobian_only(code: &mut Vec<Ins>, nf: usize, nb: usize, ret: Option<(bool, u
 /// a value counts: through arithmetic, through a condition, and through a slot the function itself
 /// writes. `None` when the function is not of a shape this understands.
 fn slot_dependence(code: &[Ins], nf: usize, nb: usize, watch: &[usize], n_slot: usize, n_out: usize, nnz: usize) -> Option<Vec<u64>> {
-    for i in code.iter() {
-        if i.op as usize >= ROLES.len() || ROLES[i.op as usize].bytes().any(|r| !matches!(r, b'F' | b'B' | b'f' | b'b' | b'n')) { return None; }
-    }
+    if !scalar(code) { return None; }
     let mut bit_of = vec![0u64; n_slot];
     for (k, &slot) in watch.iter().enumerate() { bit_of[slot] |= 1u64 << (k % 64); }
-    let (mut mf, mut mb) = (vec![0u64; nf], vec![0u64; nb]);
+    // per kind of register (f64, bool): the bits each can depend on
+    let mut of = [vec![0u64; nf], vec![0u64; nb]];
     let mut written = vec![0u64; n_slot];
     let mut entry = vec![0u64; nnz];
     let mut under = vec![0u64; code.len()];
@@ -369,7 +368,7 @@ fn slot_dependence(code: &[Ins], nf: usize, nb: usize, watch: &[usize], n_slot: 
             let mut current = everywhere;
             for (index, i) in code.iter().enumerate() {
                 match i.op as i64 {
-                    IF => { stack.push((index, current)); current |= mb[i.a as usize] | exit[index]; }
+                    IF => { stack.push((index, current)); current |= of[1][i.a as usize] | exit[index]; }
                     BLOCK | LOOP => { stack.push((index, current)); current |= exit[index]; }
                     END => {
                         under[index] = current;
@@ -377,7 +376,7 @@ fn slot_dependence(code: &[Ins], nf: usize, nb: usize, watch: &[usize], n_slot: 
                         continue;
                     }
                     op @ (BR | BRIF) => {
-                        let mask = current | if op == BRIF { mb[i.b as usize] } else { 0 };
+                        let mask = current | if op == BRIF { of[1][i.b as usize] } else { 0 };
                         let depth = i.a as usize;
                         if depth >= stack.len() { return None; }
                         for k in 0..=depth {
@@ -394,13 +393,9 @@ fn slot_dependence(code: &[Ins], nf: usize, nb: usize, watch: &[usize], n_slot: 
             if !grew { break; }
         }
         for (index, i) in code.iter().enumerate() {
-            let roles = ROLES[i.op as usize].as_bytes();
-            let values = operands(i);
+            let values = i.operands();
             let mut mask = under[index];
-            for (k, r) in roles.iter().enumerate() {
-                if *r == b'f' { mask |= mf[values[k] as usize]; }
-                if *r == b'b' { mask |= mb[values[k] as usize]; }
-            }
+            for &(k, kind) in i.reads() { mask |= of[kind as usize][values[k as usize] as usize]; }
             let mut grow = |target: &mut u64, mask: u64| { if *target | mask != *target { *target |= mask; changed = true; } };
             match i.op as i64 {
                 LOAD if i.b == 0 => mask |= bit_of[i.c as usize] | written[i.c as usize],
@@ -415,10 +410,7 @@ fn slot_dependence(code: &[Ins], nf: usize, nb: usize, watch: &[usize], n_slot: 
                 STOREX if i.a == 2 => return None,
                 _ => {}
             }
-            for (k, r) in roles.iter().enumerate() {
-                if *r == b'F' { grow(&mut mf[values[k] as usize], mask); }
-                if *r == b'B' { grow(&mut mb[values[k] as usize], mask); }
-            }
+            for &(k, kind) in i.writes() { grow(&mut of[kind as usize][values[k as usize] as usize], mask); }
         }
         if !changed { break; }
     }
@@ -466,15 +458,19 @@ fn magnitude_bounds(code: &[Ins], pool: &[f64], nf: usize, has_time: bool, slot:
             MIN | MAX => write[0] = Some((a, up[b].max(up[c]), 0.0)),
             SQRT => write[0] = Some((a, up[b].sqrt(), low[b].sqrt())),
             FLOOR | CEIL | TRUNC => write[0] = Some((a, up[b] + 1.0, 0.0)),
-            SIN | COS | TANH => write[0] = Some((a, up[b].min(1.0), 0.0)),
+            SIN | TANH => write[0] = Some((a, up[b].min(1.0), 0.0)),
+            // a cosine is as large as 1 however small its argument
+            COS => write[0] = Some((a, 1.0, 0.0)),
             ATAN | ASIN | ACOS => write[0] = Some((a, std::f64::consts::PI, 0.0)),
             ATAN2 => write[0] = Some((a, std::f64::consts::PI, 0.0)),
-            EXP | COSH => write[0] = Some((a, up[b].exp(), 0.0)),
-            SINH => write[0] = Some((a, up[b].sinh(), 0.0)),
-            HYPOT => write[0] = Some((a, up[b].hypot(up[c]), 0.0)),
+            // (here and below) the same math library on every platform, as everywhere else in the kernel
+            // (|exp(x) - 1| is below exp(|x|) too)
+            EXP | EXPM1 | COSH => write[0] = Some((a, libm::exp(up[b]), 0.0)),
+            SINH => write[0] = Some((a, libm::sinh(up[b]), 0.0)),
+            HYPOT => write[0] = Some((a, libm::hypot(up[b], up[c]), 0.0)),
             FMOD | REMAINDER => write[0] = Some((a, up[b], 0.0)),
             TAN | LOG | LOG10 | POW => write[0] = Some((a, INF, 0.0)),
-            SINCOS => { write[0] = Some((a, up[c].min(1.0), 0.0)); write[1] = Some((b, up[c].min(1.0), 0.0)); }
+            SINCOS => { write[0] = Some((a, up[c].min(1.0), 0.0)); write[1] = Some((b, 1.0, 0.0)); } // the cosine, as above
             B2F => write[0] = Some((a, 1.0, 0.0)),
             SELECT => write[0] = Some((a, up[c].max(up[d]), low[c].min(low[d]))),
             IF | BLOCK => depth += 1,
@@ -497,20 +493,23 @@ fn magnitude_bounds(code: &[Ins], pool: &[f64], nf: usize, has_time: bool, slot:
 /// optimizer, before vector pairing and before the executors are made.
 pub fn attach(model: &mut Model, config: Config) -> Result<Engine, String> {
     let n = model.n_state;
-    let jac = ad::Jacobian::of_evaluate(model)?;
+    // The Jacobian in one pass, where it can be had; the product function and the colouring that
+    // assemble it otherwise are derived only then.
+    let one_pass = ad::Jacobian::in_one_pass(model)?;
     let always;
-    let (pattern, jac_fid, fallback, source) = match jac.jacobian_fid {
-        Ok(fid) => {
-            always = jac.entry_varies.iter().any(|v| *v != ad::Varies::Never);
+    let (pattern, jac_fid, fallback, source) = match one_pass {
+        Some((fid, smooth, entry_varies)) => {
+            always = entry_varies.iter().any(|v| *v != ad::Varies::Never);
             let function = &mut model.functions[fid];
             let ret = match function.ret_kind { 1 => Some((false, function.ret)), 2 => Some((true, function.ret)), _ => None };
             if jacobian_only(&mut function.code, function.nf, function.nb, ret, n) {
                 link(&function.name, &mut function.code)?;
                 function.name = format!("{}.only", function.name);
             }
-            (jac.smooth.clone(), fid, None, fid)
+            (smooth, fid, None, fid)
         }
-        Err(_) => {
+        None => {
+            let jac = ad::Jacobian::new(model, model.entry.evaluate, n, n)?;
             // the jvp function also computes the derivative, so anything may matter: evaluate every interval
             always = true;
             let source = jac.jvp_fid;
@@ -519,40 +518,62 @@ pub fn attach(model: &mut Model, config: Config) -> Result<Engine, String> {
     };
     let mut watch: Vec<usize> = Vec::new();
     for i in &model.functions[source].code {
-        let op = i.op as i64;
-        if op == LOAD && i.b == 0 { watch.push(i.c as usize); }
-        if op == LOADX && i.b == 0 { watch.extend(i.c as usize..(i.c + i.d) as usize); }
+        if let Some((1, 0, first, count)) = i.site() { watch.extend(first as usize..(first + count) as usize); }
     }
     watch.sort_unstable();
     watch.dedup();
     let nnz = pattern.nonzeros();
     // per bit: the values that can depend on a slot of that bit
-    let by_bit = if fallback.is_some() { None } else {
-        let function = &model.functions[jac_fid];
-        slot_dependence(&function.code, function.nf, function.nb, &watch, model.n_slot, n, nnz).map(|masks| {
-            let mut lists = vec![Vec::new(); 64];
-            for (p, mask) in masks.iter().enumerate() {
-                for (bit, list) in lists.iter_mut().enumerate() { if mask >> bit & 1 == 1 { list.push(p as u32); } }
-            }
-            lists
+    let by_bit = fallback.is_none().then(|| &model.functions[jac_fid]).and_then(|function| {
+        let masks = slot_dependence(&function.code, function.nf, function.nb, &watch, model.n_slot, n, nnz)?;
+        let mut lists = vec![Vec::new(); 64];
+        for (p, mask) in masks.iter().enumerate() {
+            for (bit, list) in lists.iter_mut().enumerate() { if mask >> bit & 1 == 1 { list.push(p as u32); } }
+        }
+        Some(lists)
+    });
+    let kept = Stiff { jacobian: jac_fid, row_start: pattern.row_start, col: pattern.col, watch, by_bit, always, idle: Vec::new() };
+    // With a one-pass function everything else follows from what is kept with a prepared copy of
+    // the model, and the engine is made from that, as it is when such a copy is loaded.
+    Ok(if fallback.is_none() { Engine::restore(model, &kept, config) } else { Engine::new(config, n, model.n_slot, kept, fallback, (Vec::new(), 0, false)) })
+}
+
+impl Engine {
+    /// The engine from what `attach` derived of the derivative (`model::Stiff`) and the model
+    /// that has the Jacobian's function: how `attach` ends, and how a model loaded from a prepared
+    /// copy that kept the derivation comes by its engine without deriving anything.
+    pub fn restore(model: &Model, kept: &Stiff, config: Config) -> Engine {
+        // the function's instructions (scalar: nothing pairs this function before the engine is made), for
+        // bounding the values over ranges of the slots
+        let function = &model.functions[kept.jacobian];
+        Engine::new(config, model.n_state, model.n_slot, kept.clone(), None, (function.code.clone(), function.nf, !function.params.is_empty()))
+    }
+
+    /// An engine that has computed nothing yet, from what was derived of the derivative: `kept`
+    /// and, without a one-pass Jacobian, `fallback`; and of the Jacobian's function, if there is
+    /// one, its instructions, how many f64 registers it has and whether it takes the time.
+    fn new(config: Config, n: usize, n_slot: usize, kept: Stiff, fallback: Option<ad::Jacobian>, (code, code_nf, code_time): (Vec<Ins>, usize, bool)) -> Engine {
+        let nnz = kept.col.len();
+        let mut row_of = vec![0; nnz];
+        for i in 0..n { for p in kept.row_start[i]..kept.row_start[i + 1] { row_of[p] = i; } }
+        let zeros = || vec![0.0; n];
+        Engine {
+            config, n, nnz, row_start: kept.row_start, col: kept.col, row_of, jac_fid: kept.jacobian, fallback, watch: kept.watch, by_bit: kept.by_bit, always: kept.always,
+            code, code_nf, code_time, slot_bound: vec![0.0; n_slot], entry_bound: vec![0.0; nnz],
+            cache: Vec::new(), last: None, clock: 0, builds: 0, build_seconds: 0.0, product: None,
+            wide: crate::rk::wide(), out: vec![0.0; n + nnz], point: zeros(),
+            f0: zeros(), fb: zeros(), ua: zeros(), ub: zeros(), dua: zeros(), dub: zeros(), da: zeros(), db: zeros(),
+            v: zeros(), v2: zeros(), m1: zeros(), m2: zeros(), fq: zeros(), fr: zeros(), bh: zeros(), b1: zeros(), duc: zeros(), dc: zeros(), y1: zeros(), scale: zeros(),
+        }
+    }
+
+    /// What `restore` makes this engine of; None for an engine without a one-pass Jacobian.
+    pub fn kept(&self) -> Option<Stiff> {
+        self.fallback.is_none().then(|| Stiff {
+            jacobian: self.jac_fid, row_start: self.row_start.clone(), col: self.col.clone(), watch: self.watch.clone(),
+            by_bit: self.by_bit.clone(), always: self.always, idle: Vec::new(),
         })
-    };
-    // the function's instructions as they are now (scalar), for bounding the values over ranges of the slots
-    let (code, code_nf, code_time) = if fallback.is_some() { (Vec::new(), 0, false) } else {
-        let function = &model.functions[jac_fid];
-        (function.code.clone(), function.nf, !function.params.is_empty())
-    };
-    let mut row_of = vec![0; nnz];
-    for i in 0..n { for p in pattern.row_start[i]..pattern.row_start[i + 1] { row_of[p] = i; } }
-    let zeros = || vec![0.0; n];
-    Ok(Engine {
-        config, n, nnz, row_start: pattern.row_start.clone(), col: pattern.col.clone(), row_of, jac_fid, fallback, watch, by_bit, always,
-        code, code_nf, code_time, slot_bound: vec![0.0; model.n_slot], entry_bound: vec![0.0; nnz],
-        cache: Vec::new(), last: None, clock: 0, builds: 0, build_seconds: 0.0,
-        wide: wide_vectors(), out: vec![0.0; n + nnz], point: zeros(), none: vec![0.0; 1], 
-        f0: zeros(), fb: zeros(), ua: zeros(), ub: zeros(), dua: zeros(), dub: zeros(), da: zeros(), db: zeros(),
-        v: zeros(), v2: zeros(), m1: zeros(), m2: zeros(), fq: zeros(), fr: zeros(), bh: zeros(), b1: zeros(), duc: zeros(), dc: zeros(), y1: zeros(), scale: zeros(),
-    })
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -595,14 +616,6 @@ fn matvec_plain(n: usize, m: &[f64], x: &[f64], y: &mut [f64]) {
 #[target_feature(enable = "avx2")]
 unsafe fn matvec_wide(n: usize, m: &[f64], x: &[f64], y: &mut [f64]) { matvec_plain(n, m, x, y) }
 
-/// Whether the wider vector instructions are available.
-fn wide_vectors() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    { std::is_x86_feature_detected!("avx2") }
-    #[cfg(not(target_arch = "x86_64"))]
-    { false }
-}
-
 #[inline]
 fn matvec(wide: bool, n: usize, m: &[f64], x: &[f64], y: &mut [f64]) {
     #[cfg(target_arch = "x86_64")]
@@ -611,36 +624,16 @@ fn matvec(wide: bool, n: usize, m: &[f64], x: &[f64], y: &mut [f64]) {
     matvec_plain(n, m, x, y)
 }
 
+/// What rounding can make of the length of an interval between two times: each end is a rounded
+/// number, off by up to half the spacing of the numbers of its size, and so is each end of
+/// another interval it is compared with. Lengths that differ by no more are one length.
+fn rounding_of_span(from: f64, to: f64) -> f64 { crate::dense::spacing(from) + crate::dense::spacing(to) }
+
 fn norm_inf(n: usize, a: &[f64]) -> f64 {
     (0..n).map(|i| a[i * n..(i + 1) * n].iter().map(|v| v.abs()).sum::<f64>()).fold(0.0, f64::max)
 }
 
-/// The balancing diagonal of a dense matrix (powers of two, so the similarity is exact).
-fn balance(n: usize, a: &[f64]) -> Vec<f64> {
-    let mut m = a[..n * n].to_vec();
-    let mut d = vec![1.0; n];
-    for _ in 0..40 {
-        let mut done = true;
-        for i in 0..n {
-            let (mut c, mut r) = (0.0f64, 0.0f64);
-            for j in 0..n { if j != i { c += m[j * n + i].abs(); r += m[i * n + j].abs(); } }
-            if c == 0.0 || r == 0.0 || !c.is_finite() || !r.is_finite() { continue; }
-            let sum = c + r;
-            let mut f = 1.0f64;
-            let mut g = r / 2.0;
-            while c < g { f *= 2.0; c *= 4.0; }
-            g = r * 2.0;
-            while c >= g { f /= 2.0; c /= 4.0; }
-            if (c + r) / f < 0.95 * sum && f != 1.0 {
-                done = false;
-                d[i] *= f;
-                for j in 0..n { m[i * n + j] /= f; m[j * n + i] *= f; }
-            }
-        }
-        if done { break; }
-    }
-    d
-}
+use crate::dense::balance;
 
 /// The bound on `ρ(B₀ + E) / scale` from the norms `c` of the powers of `B₀ / scale` and `ε = ‖E‖ / scale`.
 fn perturbed(c: &[f64], eps: f64) -> f64 {
@@ -651,7 +644,7 @@ fn perturbed(c: &[f64], eps: f64) -> f64 {
         let mut sum = 0.0;
         for i in 0..j { sum += c[i] * g[j - 1 - i]; }
         g[j] = c[j] + eps * sum;
-        best = best.min(g[j].powf(1.0 / j as f64));
+        best = best.min(libm::pow(g[j], 1.0 / j as f64));
     }
     best
 }
@@ -721,11 +714,11 @@ impl Ladder {
         let mut z: Vec<f64> = vec![0.0; size];
         for i in 0..n { for j in 0..n { z[i * n + j] = h * a[i * n + j] * d[j] / d[i]; } }
         let norm = norm_inf(n, &z);
-        let needed = if norm > 1.0 { norm.log2().ceil() as usize } else { 0 };
+        let needed = if norm > 1.0 { libm::log2(norm).ceil() as usize } else { 0 };
         // levels 0..=last are kept, and φ₁ of level last + 1
         let last = needed.saturating_sub(1).max(depth).min(limit);
         let squarings = needed.max(last + 1);
-        let factor = 0.5f64.powi(squarings as i32);
+        let factor = libm::scalbn(1.0, -(squarings as i32)); // the same power of two, exactly
         for value in z.iter_mut() { *value *= factor; }
         let mut phi = phi_small(n, &z);
         let mut scratch = [vec![0.0; size], vec![0.0; size], vec![0.0; size]];
@@ -741,7 +734,7 @@ impl Ladder {
         let mut below = [Vec::new(), Vec::new()];
         let mut level = squarings;
         loop {
-            let step = h * 0.5f64.powi(level as i32);
+            let step = h * libm::scalbn(1.0, -(level as i32));
             if level == last + 1 { below = [back([0.0, step, 0.0, 0.0], &phi), back([0.0, 0.0, step, 0.0], &phi)]; }
             if level <= last {
                 levels.push(Level {
@@ -773,11 +766,6 @@ fn check() -> bool {
     *ON.get_or_init(|| std::env::var("PESK_EXPO_CHECK").is_ok())
 }
 
-fn trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PESK_EXPO_TRACE").is_ok())
-}
-
 fn hash(values: &[f64]) -> u64 {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     for v in values {
@@ -789,59 +777,28 @@ fn hash(values: &[f64]) -> u64 {
 
 // ------------------------------------------------------------------------------------------------
 
-/// The derivative at `(time, y)`, as `sim::step` computes it (the parts of a split `evaluate` are reused).
+/// The derivative at `(time, y)`, counted as the engine's own.
 #[inline]
-fn derivative<E: Exec>(model: &Model, exec: &mut E, s: &mut State, time: f64, y: &mut [f64], out: &mut [f64], none: &mut [f64]) {
-    match model.entry.stage {
-        Some(parts) => {
-            if let Some(first) = parts.slots {
-                if !s.slots_valid {
-                    exec.call(model, first, time, &mut s.slots, y, none);
-                    s.slots_valid = true;
-                    s.stage_valid = false;
-                }
-            }
-            if let Some(second) = parts.time {
-                if !(s.stage_valid && s.stage_time == time) {
-                    exec.call(model, second, time, &mut s.slots, y, none);
-                    s.stage_time = time;
-                    s.stage_valid = true;
-                }
-            }
-            exec.call(model, parts.state, time, &mut s.slots, y, out);
-        }
-        None => { exec.call(model, model.entry.evaluate, time, &mut s.slots, y, out); }
-    }
+fn derivative<E: Exec>(model: &Model, exec: &mut E, s: &mut State, time: f64, y: &mut [f64], out: &mut [f64]) {
+    exec.call(model, model.entry.evaluate, time, &mut s.slots, y, out);
     s.n_rhs += 1;
     s.expo.stats.expo_rhs += 1;
 }
 
 impl Engine {
-    pub fn states(&self) -> usize { self.n }
     /// Another engine for the same model, for another `Work` (another thread): what was derived
     /// is copied, the caches start empty. `None` for a model without a one-pass Jacobian function.
     pub fn duplicate(&self) -> Option<Engine> {
-        if self.fallback.is_some() { return None; }
-        let n = self.n;
-        let zeros = || vec![0.0; n];
-        Some(Engine {
-            config: self.config.clone(), n, nnz: self.nnz, row_start: self.row_start.clone(), col: self.col.clone(), row_of: self.row_of.clone(),
-            jac_fid: self.jac_fid, fallback: None, watch: self.watch.clone(), by_bit: self.by_bit.clone(), always: self.always,
-            code: self.code.clone(), code_nf: self.code_nf, code_time: self.code_time, slot_bound: vec![0.0; self.slot_bound.len()], entry_bound: vec![0.0; self.nnz],
-            cache: Vec::new(), last: None, clock: 0, builds: 0, build_seconds: 0.0,
-            wide: self.wide, out: vec![0.0; n + self.nnz], point: zeros(), none: vec![0.0; 1],
-            f0: zeros(), fb: zeros(), ua: zeros(), ub: zeros(), dua: zeros(), dub: zeros(), da: zeros(), db: zeros(),
-            v: zeros(), v2: zeros(), m1: zeros(), m2: zeros(), fq: zeros(), fr: zeros(), bh: zeros(), b1: zeros(), duc: zeros(), dc: zeros(), y1: zeros(), scale: zeros(),
-        })
+        Some(Engine::new(self.config.clone(), self.n, self.slot_bound.len(), self.kept()?, None, (self.code.clone(), self.code_nf, self.code_time)))
     }
     /// Forget the cached matrices and their counts (they are rebuilt on demand).
     pub fn clear(&mut self) { self.cache.clear(); self.last = None; self.builds = 0; self.build_seconds = 0.0; }
     pub fn nonzeros(&self) -> usize { self.nnz }
+    /// How often a ladder was asked for so far; those not built (`builds`) were there already.
+    pub fn asked(&self) -> u64 { self.clock }
     pub fn watched_slots(&self) -> usize { self.watch.len() }
     pub fn every_interval(&self) -> bool { self.always }
     pub fn jacobian_function(&self) -> Option<usize> { if self.fallback.is_none() { Some(self.jac_fid) } else { None } }
-    /// Row starts and columns of the Jacobian's values in `Memory::jac`.
-    pub fn pattern(&self) -> (&[usize], &[usize]) { (&self.row_start, &self.col) }
 
     fn dense(&self, values: &[f64]) -> Vec<f64> {
         let n = self.n;
@@ -889,11 +846,15 @@ impl Engine {
             if new.to_bits() == old.to_bits() { return; }
             any = true;
             mem.jac[p] = new;
+            // (each of the difference, its product and the sum it joins is rounded: by no more than one rounding unit of the larger term and of the sum)
             let (row, w) = (self.row_of[p], mem.w[p]);
             mem.rows[row] += (new.abs() - old.abs()) * w;
+            mem.slack[row] += f64::EPSILON * (new.abs().max(old.abs()) * w + mem.rows[row].abs());
             if mem.cert.valid {
                 let reference = mem.cert.j0[p];
-                mem.cert.diff[row] += ((new - reference).abs() - (old - reference).abs()) * w;
+                let (now, before) = ((new - reference).abs(), (old - reference).abs());
+                mem.cert.diff[row] += (now - before) * w;
+                mem.cert.slack[row] += f64::EPSILON * (now.max(before) * w + mem.cert.diff[row].abs());
             }
         };
         match &self.by_bit {
@@ -913,22 +874,29 @@ impl Engine {
         if !any { return; }
         mem.stats.n_jac_changed += 1;
         mem.drift_known = false;
-        // sums kept by differences drift by rounding: every so often, and when one is not a number, they are formed again
-        mem.updates += 1;
-        let fold = |values: &[f64]| values.iter().fold(0.0, |m: f64, v| if *v > m || v.is_nan() { *v } else { m });
-        mem.norm = fold(&mem.rows);
-        if mem.updates % 1024 == 0 || !mem.norm.is_finite() {
-            self.sums(mem);
-            mem.norm = fold(&mem.rows);
-        }
+        // sums kept by differences drift by rounding, by no more than `slack`: they are formed
+        // again when one is not a number, and when a verdict hangs on the slack (`stable`)
+        Engine::largest(mem);
+        if !mem.norm.is_finite() { self.sums(mem); }
         // certificates are rationed: one more may be built for every 64 changes of the Jacobian
         mem.cert_credit += 1;
         if mem.cert_credit >= 64 { mem.cert_credit = 0; mem.cert_recent = mem.cert_recent.saturating_sub(1); }
-        if mem.cert.valid { mem.cert.eps = fold(&mem.cert.diff); }
         Engine::bound(mem);
     }
 
-    /// The scaled row sums of `|J|` and of `|J − J₀|`, from the values.
+    /// The largest row sums, as they are and with what rounding can have added.
+    fn largest(mem: &mut Memory) {
+        use crate::dense::largest;
+        mem.norm = largest(mem.rows.iter().copied());
+        mem.over = largest(mem.rows.iter().zip(&mem.slack).map(|(sum, slack)| sum + slack));
+        if mem.cert.valid {
+            mem.cert.eps = largest(mem.cert.diff.iter().copied());
+            mem.cert.over = largest(mem.cert.diff.iter().zip(&mem.cert.slack).map(|(sum, slack)| sum + slack));
+        }
+    }
+
+    /// The scaled row sums of `|J|` and of `|J − J₀|`, from the values. A sum of `k` terms formed
+    /// afresh is off by no more than `k` rounding units of itself.
     fn sums(&self, mem: &mut Memory) {
         for row in 0..self.n {
             let (mut sum, mut diff) = (0.0, 0.0);
@@ -936,9 +904,12 @@ impl Engine {
                 sum += mem.jac[p].abs() * mem.w[p];
                 if mem.cert.valid { diff += (mem.jac[p] - mem.cert.j0[p]).abs() * mem.w[p]; }
             }
+            let terms = (self.row_start[row + 1] - self.row_start[row]) as f64;
             mem.rows[row] = sum;
-            if mem.cert.valid { mem.cert.diff[row] = diff; }
+            mem.slack[row] = terms * f64::EPSILON * sum;
+            if mem.cert.valid { mem.cert.diff[row] = diff; mem.cert.slack[row] = terms * f64::EPSILON * diff; }
         }
+        Engine::largest(mem);
     }
 
     /// The balancing of the current Jacobian and, when it is not the one there was, everything
@@ -949,22 +920,20 @@ impl Engine {
         let d = balance(n, &a);
         if d == mem.d { return; }
         mem.d = d;
-        mem.dinv = mem.d.iter().map(|v| 1.0 / v).collect();
         mem.w = (0..self.nnz).map(|p| mem.d[self.col[p]] / mem.d[self.row_of[p]]).collect();
-        mem.rows = (0..n).map(|i| (self.row_start[i]..self.row_start[i + 1]).map(|p| mem.jac[p].abs() * mem.w[p]).sum()).collect();
-        mem.norm = mem.rows.iter().fold(0.0, |m, v| if *v > m || v.is_nan() { *v } else { m });
         mem.cert.valid = false;
+        mem.rows = vec![0.0; n];
+        mem.slack = vec![0.0; n];
+        self.sums(mem);
         mem.drift_known = false;
         mem.box_stale = true;
         Engine::bound(mem);
     }
 
     fn bound(mem: &mut Memory) {
-        // (the sums are kept by differences: allow for their rounding)
-        const SLACK: f64 = 1.0 + 1e-9;
-        mem.rho = mem.norm * SLACK;
+        mem.rho = mem.over;
         if mem.cert.valid {
-            let through = mem.cert.scale * perturbed(&mem.cert.c, mem.cert.eps.max(0.0) * SLACK / mem.cert.scale);
+            let through = mem.cert.scale * perturbed(&mem.cert.c, mem.cert.over.max(0.0) / mem.cert.scale);
             if through < mem.rho { mem.rho = through; }
         }
         if mem.rho.is_nan() { mem.rho = f64::INFINITY; }
@@ -988,19 +957,21 @@ impl Engine {
                 std::mem::swap(&mut power, &mut next);
                 let value = norm_inf(n, &power);
                 c.push(value);
-                best = best.min(value.powf(1.0 / j as f64));
+                best = best.min(libm::pow(value, 1.0 / j as f64));
                 // settled with room for the entries to move, or clearly out of reach
                 if h * scale * best <= 0.8 * RK_LIMIT || (j >= 4 && h * scale * best > 4.0 * RK_LIMIT) { break; }
             }
         }
         let rho0 = scale * perturbed(&c, 0.0);
-        mem.cert = Certificate { valid: true, j0: mem.jac.clone(), scale: if scale > 0.0 && scale.is_finite() { scale } else { 1.0 }, c, rho0, diff: vec![0.0; n], eps: 0.0 };
+        mem.cert = Certificate { valid: true, j0: mem.jac.clone(), scale: if scale > 0.0 && scale.is_finite() { scale } else { 1.0 }, c, rho0, diff: vec![0.0; n], slack: vec![0.0; n], eps: 0.0, over: 0.0 };
         mem.cert_recent += 1;
         Engine::bound(mem);
     }
 
     /// Whether a Runge–Kutta step `h` is proven stable for the current Jacobian.
     fn stable(&self, mem: &mut Memory, h: f64) -> bool {
+        // a verdict that hangs on what rounding may have added to the sums is given on sums formed afresh
+        if h * mem.rho > RK_LIMIT && mem.norm.is_finite() && h * (mem.rho - (mem.over - mem.norm)) <= RK_LIMIT { self.sums(mem); Engine::bound(mem); }
         if h * mem.rho <= RK_LIMIT { return true; }
         if !mem.norm.is_finite() { return false; }
         // a better bound is worth its matrix products when there is none for a matrix near this
@@ -1071,11 +1042,43 @@ impl Engine {
     /// when Runge–Kutta is to cover what is left from `s.t`: all of it when its step is stable,
     /// or the short remainder the exponential stepper left.
     pub fn integrate<E: Exec>(&mut self, model: &Model, exec: &mut E, s: &mut State, target: f64) -> bool {
-        if self.config.method == Method::RungeKutta || self.n == 0 { return false; }
-        // the step Runge–Kutta would take, as `sim::integrate` computes it
+        let done = self.choose(model, exec, s, target);
+        if !done && self.product.is_some() { self.multiply_steps(model, exec, s, target); }
+        done
+    }
+
+    /// Take the Runge-Kutta steps `sim::integrate` is about to take from `s.t` to `target` into
+    /// `product`: for a derivative that is affine in the state, a step's transition matrix is the
+    /// method's polynomial `1 + z + z²/2 + z³/6 + z⁴/24` of `h J`.
+    fn multiply_steps<E: Exec>(&mut self, model: &Model, exec: &mut E, s: &mut State, target: f64) {
         let span = target - s.t;
-        let count = ((span / model.run.dt - 1e-9).ceil() as i64).max(1);
-        let h_rk = span / count as f64;
+        if span <= 0.0 || self.n == 0 { return; }
+        self.refresh(model, exec, s);
+        let Some(mut product) = self.product.take() else { return };
+        if self.always { return; }
+        let n = self.n;
+        let (count, h) = crate::sim::steps(model, span);
+        let z: Vec<f64> = self.dense(&s.expo.jac).iter().map(|v| h * v).collect();
+        // Horner: 1 + z (1 + z/2 (1 + z/3 (1 + z/4)))
+        let mut step = crate::dense::unit_less(n, &[]);
+        let mut next = vec![0.0; n * n];
+        for divisor in [4.0, 3.0, 2.0, 1.0] {
+            matmul(n, &z, &step, &mut next);
+            for (k, value) in next.iter_mut().enumerate() { *value = *value / divisor + if k / n == k % n { 1.0 } else { 0.0 }; }
+            std::mem::swap(&mut step, &mut next);
+        }
+        for _ in 0..count {
+            matmul(n, &step, &product, &mut next);
+            std::mem::swap(&mut product, &mut next);
+        }
+        self.product = Some(product);
+    }
+
+    fn choose<E: Exec>(&mut self, model: &Model, exec: &mut E, s: &mut State, target: f64) -> bool {
+        if self.n == 0 { return false; }
+        // the step Runge–Kutta would take
+        let span = target - s.t;
+        let (_, h_rk) = crate::sim::steps(model, span);
         // the cheapest answer: stable for every Jacobian the slots' present ranges allow
         if self.config.method == Method::Auto && !s.expo.stiff && h_rk * s.expo.box_rho <= RK_LIMIT && !s.expo.box_stale && s.expo.ready {
             if !self.in_box(s) { self.enclose(model, s, h_rk); }
@@ -1099,7 +1102,7 @@ impl Engine {
                 // Stable is not accurate: near the limit Runge–Kutta gets the fast modes wrong. Where
                 // intervals of the usual length are stiff, a shorter one is left to Runge–Kutta
                 // only when its step is far inside the limit.
-                let usual = s.expo.spans.first().is_none_or(|c| span >= 0.999 * *c);
+                let usual = s.expo.spans.first().is_none_or(|c| span + rounding_of_span(s.t, target) >= *c);
                 if !s.expo.stiff || usual || product <= RK_LIMIT / 8.0 {
                     if usual { s.expo.stiff = false; }
                     s.expo.stats.rk_intervals += 1;
@@ -1156,17 +1159,17 @@ impl Engine {
         }
     }
 
-    /// One over the tolerance of every state, given the state `y1` a step ends at.
-    fn scales(&mut self, mem: &Memory, y1: &[f64]) {
-        let n = self.n;
-        let mut largest = 0.0f64;
-        for i in 0..n {
+    /// One over the tolerance of every state for a step from `y` that ends at `y1 = y + m1 + w`
+    /// (`m1` is the engine's own, `w` what the step added besides). The tolerance is relative
+    /// to the largest value the state has had. Where that asks for less than the rounding of
+    /// the three terms the new state is the sum of, that rounding is the tolerance: a state
+    /// that is the difference of large terms is not known better.
+    fn scales(&mut self, mem: &Memory, y: &[f64], y1: &[f64], w: &[f64]) {
+        for i in 0..self.n {
             let size = mem.peak[i].max(y1[i].abs());
-            self.scale[i] = size;
-            largest = largest.max(size * mem.dinv[i]);
+            let formed = y[i].abs() + self.m1[i].abs() + w[i].abs();
+            self.scale[i] = 1.0 / (self.config.rtol * size).max(f64::EPSILON * formed);
         }
-        let floor = self.config.floor * largest;
-        for i in 0..n { self.scale[i] = 1.0 / (self.config.rtol * self.scale[i].max(floor * mem.d[i])); }
     }
 
     /// One trial step from `(t, s.y)`: leaves the new state in `self.y1` and returns the error
@@ -1176,11 +1179,11 @@ impl Engine {
         let stale = self.drift(&mut s.expo) > 0.0;
         // the derivative at the start, and at four later times with the state held: the source term's samples
         self.ua.copy_from_slice(&s.y[..n]);
-        derivative(model, exec, s, t, &mut self.ua, &mut self.f0, &mut self.none);
-        derivative(model, exec, s, t + 0.25 * step, &mut self.ua, &mut self.fq, &mut self.none);
-        derivative(model, exec, s, t + 0.5 * step, &mut self.ua, &mut self.bh, &mut self.none);
-        derivative(model, exec, s, t + 0.75 * step, &mut self.ua, &mut self.fr, &mut self.none);
-        derivative(model, exec, s, t + step, &mut self.ua, &mut self.b1, &mut self.none);
+        derivative(model, exec, s, t, &mut self.ua, &mut self.f0);
+        derivative(model, exec, s, t + 0.25 * step, &mut self.ua, &mut self.fq);
+        derivative(model, exec, s, t + 0.5 * step, &mut self.ua, &mut self.bh);
+        derivative(model, exec, s, t + 0.75 * step, &mut self.ua, &mut self.fr);
+        derivative(model, exec, s, t + step, &mut self.ua, &mut self.b1);
         for i in 0..n { self.bh[i] -= self.f0[i]; self.b1[i] -= self.f0[i]; }
         matvec(self.wide, n, &self.cache[index].levels[level].mb, &self.f0, &mut self.m1);
         let mut state_part = 0.0f64;
@@ -1190,17 +1193,17 @@ impl Engine {
             let ladder = &self.cache[index];
             matvec(self.wide, n, &ladder.levels[level].p, &self.da, &mut self.v);
             matvec(self.wide, n, &ladder.levels[level].q, &self.b1, &mut self.v2);
-            for i in 0..n { self.y1[i] = s.y[i] + self.m1[i] + (self.v[i] + self.v2[i]); }
-            let y1 = std::mem::take(&mut self.y1);
-            self.scales(&s.expo, &y1);
-            self.y1 = y1;
+            for i in 0..n { self.v[i] += self.v2[i]; self.y1[i] = s.y[i] + self.m1[i] + self.v[i]; }
+            let (y1, w) = (std::mem::take(&mut self.y1), std::mem::take(&mut self.v));
+            self.scales(&s.expo, &s.y, &y1, &w);
+            (self.y1, self.v) = (y1, w);
         } else {
             // N(stage) − N(start): from the derivative at the stage, or, when that is known to be
             // linear in the state, the source sample plus E times the stage's displacement
             macro_rules! difference { ($time:expr, $du:ident, $sample:ident, $out:ident) => {{
                 if self.always {
                     for i in 0..n { self.ub[i] = s.y[i] + self.$du[i]; }
-                    derivative(model, exec, s, $time, &mut self.ub, &mut self.fb, &mut self.none);
+                    derivative(model, exec, s, $time, &mut self.ub, &mut self.fb);
                     Engine::sparse(&self.row_start, &self.col, &s.expo.anchor, &self.$du, &mut self.v);
                     for i in 0..n { self.$out[i] = self.fb[i] - self.f0[i] - self.v[i]; }
                 } else {
@@ -1227,9 +1230,9 @@ impl Engine {
             }
             // w = y1 − y − m1; the third-order companion replaces N(c) by N(y1): their difference is the estimate
             for i in 0..n { self.v[i] += self.v2[i]; self.y1[i] = s.y[i] + self.m1[i] + self.v[i]; self.dua[i] = self.m1[i] + self.v[i]; }
-            let y1 = std::mem::take(&mut self.y1);
-            self.scales(&s.expo, &y1);
-            self.y1 = y1;
+            let (y1, w) = (std::mem::take(&mut self.y1), std::mem::take(&mut self.v));
+            self.scales(&s.expo, &s.y, &y1, &w);
+            (self.y1, self.v) = (y1, w);
             difference!(t + step, dua, b1, db);
             for i in 0..n { self.db[i] -= self.dc[i]; }
             matvec(self.wide, n, &self.cache[index].levels[level].q, &self.db, &mut self.v);
@@ -1263,6 +1266,23 @@ impl Engine {
         }
         if !self.y1.iter().all(|v| v.is_finite()) { error = f64::INFINITY; }
         (error, state_part)
+    }
+
+    /// Take the step just accepted into `product`: its transition matrix is `I + H φ₁(HA) A`.
+    fn multiply(&mut self, mem: &Memory, index: usize, level: usize) {
+        let Some(product) = self.product.take() else { return };
+        if self.always || !mem.drift_known || mem.drift != 0.0 { return; }
+        let n = self.n;
+        let mb = &self.cache[index].levels[level].mb;
+        let mut step = vec![0.0; n * n];
+        for i in 0..n { step[i * n + i] = 1.0; }
+        for p in 0..self.nnz {
+            let (row, col, value) = (self.row_of[p], self.col[p], mem.anchor[p]);
+            for i in 0..n { step[i * n + col] += mb[row * n + i] * value; }
+        }
+        let mut next = vec![0.0; n * n];
+        matmul(n, &step, &product, &mut next);
+        self.product = Some(next);
     }
 
     fn drift(&self, mem: &mut Memory) -> f64 {
@@ -1311,7 +1331,7 @@ impl Engine {
         // Interval lengths that differ only by the rounding of the event times are one length, and
         // the lengths that recur get matrices of their own. Any other length is covered with the
         // steps h / 2^level of a ladder there is already, down to a remainder for Runge–Kutta.
-        let tolerance = 8.0 * f64::EPSILON * t0.abs().max(target.abs());
+        let tolerance = rounding_of_span(t0, target);
         let mut whole = true;
         let h = match s.expo.spans.iter().find(|c| (span - **c).abs() <= tolerance) {
             Some(c) => *c,
@@ -1366,8 +1386,8 @@ impl Engine {
             let t = t0 + position as f64 * fine;
             let index = self.ladder(&s.expo, h, level);
             let (error, state_part) = self.attempt(model, exec, s, index, level, t, step);
-            if trace() { eprintln!("t {t:.9} step {step:.3e} level {level} error {error:.3e} state part {state_part:.3e} drift {:.3e}", s.expo.drift); }
             if error <= 1.0 || level >= deepest {
+                self.multiply(&s.expo, index, level);
                 s.y[..n].copy_from_slice(&self.y1);
                 let mem = &mut s.expo;
                 for i in 0..n { let a = self.y1[i].abs(); if a > mem.peak[i] { mem.peak[i] = a; } }
@@ -1397,13 +1417,6 @@ impl Engine {
         s.t = t0 + total as f64 * fine;
         s.t >= target
     }
-
-    /// A one-line account of the bound for reports.
-    pub fn describe(&self, s: &State) -> String {
-        let mem = &s.expo;
-        format!("norm {:.6e}, rho bound {:.6e}, certificate {} (powers {}, rho0 {:.6e}, eps {:.3e})", mem.norm, mem.rho,
-                if mem.cert.valid { "yes" } else { "no" }, mem.cert.c.len().saturating_sub(1), mem.cert.rho0, mem.cert.eps)
-    }
 }
 
 #[cfg(test)]
@@ -1429,7 +1442,8 @@ mod tests {
         for a in 0..=2000 {
             let angle = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * a as f64 / 2000.0;
             for r in 0..=260 {
-                let radius = r as f64 / 100.0;
+                // (up to the limit the engine uses, whatever it is)
+                let radius = RK_LIMIT * r as f64 / 260.0;
                 let (x, y) = (radius * angle.cos(), radius * angle.sin());
                 // 1 + z + z²/2 + z³/6 + z⁴/24
                 let (mut re, mut im) = (1.0, 0.0);
@@ -1615,8 +1629,8 @@ mod tests {
         assert_eq!(stats.rejected, 0);
         eprintln!("linear, constant source: difference {:.3e} in {} steps", worst(&rows, &reference), stats.steps);
         assert!(worst(&rows, &reference) < 2e-9, "difference {}", worst(&rows, &reference));
-        // forced Runge–Kutta at the same step does not survive
-        let (rk, _) = simulate(2.0e6, 0.0, 2.5e-5, Some(Method::RungeKutta));
+        // Runge–Kutta at the same step does not survive
+        let (rk, _) = simulate(2.0e6, 0.0, 2.5e-5, None);
         assert!(rk.iter().any(|v| !v.is_finite() || v.abs() > 1e6));
     }
 
@@ -1645,6 +1659,140 @@ mod tests {
         assert!(plain.iter().zip(&rows).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
+    /// The circuit with two of its coefficients read from slots (the decay rate and a conductance),
+    /// and an action in the middle of the run that makes the decay a hundred times faster.
+    fn circuit_that_turns_stiff(dt: f64) -> Model { circuit_that_turns_stiff_with(dt, false) }
+
+    /// `indexed`: the decay rate is read through an index (which is 0) instead of from its slot by name.
+    fn circuit_that_turns_stiff_with(dt: f64, indexed: bool) -> Model {
+        let mut model = circuit(2.0e5, 3.0, dt);
+        let ins = |op: i64, a: i32, b: i32, c: i32| Ins { op: op as u8, a, b, c, d: 0, e: 0, target: 0 };
+        let evaluate = model.entry.evaluate;
+        for i in model.functions[evaluate].code.iter_mut() {
+            if i.op as i64 == CONST && i.a == 20 { *i = if indexed { Ins { d: 1, e: 25, ..ins(LOADX, 20, 0, 0) } } else { ins(LOAD, 20, 0, 0) }; }
+            if i.op as i64 == CONST && i.a == 10 { *i = ins(LOAD, 10, 0, 1); }
+            // (register 25 holds the constant 0, the cubic term's coefficient: kept as the index)
+        }
+        // without the term in the current cubed (its coefficient is zero, but with it the Jacobian depends on the state)
+        model.functions[evaluate].code.retain(|i| !(i.op as i64 == MUL && (23..=26).contains(&i.a)) && !(i.op as i64 == SUB && i.c == 26));
+        // the constant 0 before anything reads it
+        let zero = model.functions[evaluate].code.iter().position(|i| i.op as i64 == CONST && i.a == 25).unwrap();
+        let constant = model.functions[evaluate].code.remove(zero);
+        model.functions[evaluate].code.insert(0, constant);
+        model.n_slot = 2;
+        let init = model.entry.init;
+        model.functions[init].code.extend([ins(CONST, 0, 7, 0), ins(STORE, 0, 0, 0), ins(CONST, 1, 3, 0), ins(STORE, 0, 1, 1)]);
+        model.pool.push(2.0e7);
+        let fast = model.pool.len() as i32 - 1;
+        model.functions.push(crate::model::Function { name: "faster".into(), params: vec![b'f'], nf: 2, nb: 1, nv: 0, ret_kind: 0, ret: 0, code: vec![ins(CONST, 1, fast, 0), ins(STORE, 0, 0, 1)], made: false });
+        model.entry.actions = vec![model.functions.len() - 1];
+        model.run.action_times = vec![0.001];
+        crate::model::Model::load(&model.save()).map(|_| ()).expect("the test model");
+        model
+    }
+
+    fn run(mut model: Model, method: Option<Method>, rtol: f64) -> (Vec<f64>, State) {
+        let engine = method.map(|m| attach(&mut model, Config { method: m, rtol, ..Config::default() }).expect("a Jacobian"));
+        let mut exec = crate::interp::Interp::new(&model);
+        let mut work = crate::sim::Work::new(&model);
+        work.expo = engine.map(Box::new);
+        let mut state = crate::sim::initial(&model, &mut exec, &mut work);
+        let mut results = crate::sim::Results { tables: vec![Vec::new()] };
+        crate::sim::advance(&model, &mut exec, &mut work, &mut state, f64::INFINITY, &mut results);
+        (results.tables.remove(0), state)
+    }
+
+    /// While the slots the Jacobian reads stay inside the ranges a bound was proven for, the
+    /// engine asks nothing more. One of them leaving its range (the others staying) must be
+    /// seen: here the step is stable before (k dt = 0.2) and far from it after (k dt = 20), where
+    /// Runge-Kutta without an engine leaves the numbers altogether.
+    #[test]
+    fn a_slot_that_leaves_the_range_its_bound_was_proven_for() {
+        let (plain, _) = run(circuit_that_turns_stiff(1e-6), None, 0.0);
+        assert!(plain.iter().any(|v| !v.is_finite()), "the case is one where the plain step fails");
+        let (reference, _) = run(circuit_that_turns_stiff(1e-8), None, 0.0);
+        // the same when the slot is read through an index: it is watched all the same
+        let (by_index, state) = run(circuit_that_turns_stiff_with(1e-6, true), Some(Method::Auto), 1e-6);
+        assert_eq!((state.expo.stats.rk_intervals, state.expo.stats.expo_intervals), (20, 20), "the slot read through an index");
+        let (rows, state) = run(circuit_that_turns_stiff(1e-6), Some(Method::Auto), 1e-6);
+        assert!(by_index.iter().zip(&rows).all(|(a, b)| a.to_bits() == b.to_bits()), "read by name or through an index: the same run");
+        let stats = &state.expo.stats;
+        // forty intervals between rows: the twenty before the action are left to Runge-Kutta without
+        // a Jacobian (one, at the start), the twenty after it are not
+        assert_eq!((stats.rk_intervals, stats.expo_intervals), (20, 20));
+        // one Jacobian at the start and one when the slot has changed: none for the intervals in between
+        assert_eq!(stats.n_jac, 2);
+        assert!(rows.iter().all(|v| v.is_finite()));
+        // before the action, the rows are those of the plain run, to the bit (21 rows of 4)
+        assert!(plain[..84].iter().zip(&rows[..84]).all(|(a, b)| a.to_bits() == b.to_bits()));
+        let loose = worst(&rows, &reference);
+        let (rows, _) = run(circuit_that_turns_stiff(1e-6), Some(Method::Auto), 1e-9);
+        let tight = worst(&rows, &reference);
+        eprintln!("a slot leaves its range: difference {loose:.3e} at 1e-6, {tight:.3e} at 1e-9");
+        // (what is left is the Runge-Kutta half of the run; the exponential half is exact for this circuit up to its source term)
+        assert!(tight <= loose, "difference {loose} at 1e-6, {tight} at 1e-9");
+    }
+
+    /// The bound on a value's magnitude, for every instruction it is formed by: with the slots
+    /// anywhere inside their limits (the corners above all), no value is larger than its bound.
+    /// Also under a condition (an assignment that may not happen cannot lower a bound) and for
+    /// values stored to slots and read back.
+    #[test]
+    fn magnitude_bounds_hold() {
+        // f1, f2, f3: slots 0, 1, 2; f4 = 0.5, f5 = 3 (constants); b0: whether slot 2 is not zero
+        let start: Vec<[i64; 6]> = vec![[LOAD, 1, 0, 0, 0, 0], [LOAD, 2, 0, 1, 0, 0], [LOAD, 3, 0, 2, 0, 0], [CONST, 4, 0, 0, 0, 0], [CONST, 5, 1, 0, 0, 0], [F2B, 0, 3, 0, 0, 0]];
+        let mut body: Vec<[i64; 6]> = Vec::new();
+        let mut entries = 0;
+        let mut entry = |code: &[[i64; 6]], result: i64| { body.extend_from_slice(code); body.push([STORE, 2, entries, result, 0, 0]); entries += 1; };
+        for op in [ADD, SUB, MUL, MIN, MAX, HYPOT, FMOD, REMAINDER] { entry(&[[op, 6, 1, 2, 0, 0]], 6); entry(&[[op, 6, 2, 1, 0, 0]], 6); entry(&[[op, 6, 1, 1, 0, 0]], 6); }
+        for op in [NEG, ABS, SQRT, FLOOR, CEIL, TRUNC, SIN, COS, TANH, ATAN, EXP, COSH, SINH, MOV] { entry(&[[op, 6, 1, 0, 0, 0]], 6); }
+        // by a constant, of a constant, of sums and products
+        entry(&[[DIV, 6, 1, 4, 0, 0]], 6);
+        entry(&[[DIV, 6, 1, 5, 0, 0]], 6);
+        entry(&[[MUL, 7, 4, 5, 0, 0], [DIV, 6, 2, 7, 0, 0]], 6);
+        entry(&[[SUB, 6, 1, 2, 0, 0], [SUB, 6, 6, 3, 0, 0], [MUL, 6, 6, 6, 0, 0]], 6);
+        entry(&[[SUB, 6, 4, 1, 0, 0], [SUB, 6, 6, 5, 0, 0]], 6);
+        entry(&[[SELECT, 6, 0, 1, 2, 0]], 6);
+        entry(&[[B2F, 6, 0, 0, 0, 0], [MUL, 6, 6, 2, 0, 0]], 6);
+        entry(&[[ATAN2, 6, 1, 2, 0, 0]], 6);
+        entry(&[[SINCOS, 6, 7, 1, 0, 0]], 6);
+        entry(&[[SINCOS, 6, 7, 1, 0, 0]], 7);
+        entry(&[[MUL, 7, 1, 4, 0, 0], [COS, 6, 7, 0, 0, 0], [MUL, 6, 6, 2, 0, 0]], 6);
+        // under a condition: the register keeps the larger of what it had and what it may be given
+        entry(&[[MUL, 8, 1, 2, 0, 0], [IF, 0, 0, 0, 0, 0], [MOV, 8, 4, 0, 0, 0], [END, 0, 0, 0, 0, 0]], 8);
+        entry(&[[MOV, 8, 4, 0, 0, 0], [IF, 0, 0, 0, 0, 0], [MUL, 8, 1, 2, 0, 0], [ELSE, 0, 0, 0, 0, 0], [SUB, 8, 1, 2, 0, 0], [END, 0, 0, 0, 0, 0]], 8);
+        // through a slot: stored always, stored under a condition
+        entry(&[[SUB, 6, 1, 2, 0, 0], [STORE, 0, 3, 6, 0, 0], [LOAD, 7, 0, 3, 0, 0], [ADD, 7, 7, 7, 0, 0]], 7);
+        entry(&[[STORE, 0, 4, 4, 0, 0], [IF, 0, 0, 0, 0, 0], [STORE, 0, 4, 1, 0, 0], [END, 0, 0, 0, 0, 0], [LOAD, 7, 0, 4, 0, 0]], 7);
+        let code: Vec<[i64; 6]> = start.iter().chain(&body).copied().collect();
+        let text = format!(
+            r#"{{"n_state": 1, "n_slot": 5, "pool": ["0.5", "3.0"], "functions": [
+                {{"name": "nothing", "params": "f", "nf": 1, "nb": 1, "ret": ["", 0], "code": []}},
+                {{"name": "entries", "params": "f", "nf": 9, "nb": 1, "ret": ["", 0], "code": [{}]}}],
+                "entry": {{"init": 0, "evaluate": 0, "sync": 0, "reconcile": -1, "units": [], "actions": []}},
+                "run": {{"end": 1.0, "output_period": 0.5, "dt": 0.25, "time_eps": 0.0, "action_times": [], "stop_on_trip": false}},
+                "records": [{{"name": "r", "columns": [], "width": {entries}, "fid": 1}}], "slot_names": []}}"#,
+            code.iter().flatten().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
+        let model = Model::parse(&text).expect("the test model");
+        let function = &model.functions[1];
+        let entries = entries as usize;
+        for limits in [[2.0, 0.75, 1.0], [0.25, 40.0, 0.0], [1e3, 1e-3, 5.0], [0.0, 0.0, 0.0]] {
+            let mut slot = vec![limits[0], limits[1], limits[2], 0.0, 0.0];
+            let mut bound = vec![0.0; entries];
+            assert!(magnitude_bounds(&function.code, &model.pool, function.nf, true, &mut slot, 0, &mut bound));
+            let mut interp = crate::interp::Interp::new(&model);
+            let fractions = [-1.0, -0.5, -0.0, 0.0, 1.0 / 3.0, 1.0];
+            for &a in &fractions { for &b in &fractions { for &c in &fractions {
+                let (mut slots, mut y, mut out) = (vec![a * limits[0], b * limits[1], c * limits[2], 0.0, 0.0], vec![0.0], vec![0.0; entries]);
+                interp.call(&model, 1, 0.0, &mut slots, &mut y, &mut out);
+                for (k, value) in out.iter().enumerate() {
+                    // (a value that is not a number, such as the root of a negative one, has no magnitude to bound)
+                    assert!(value.is_nan() || value.abs() <= bound[k], "entry {k} is {value} with slots {:?} inside {limits:?}: its bound is {}", &slots[..3], bound[k]);
+                }
+            } } }
+        }
+    }
+
     #[test]
     fn a_duplicate_engine_gives_the_same_result() {
         let mut model = circuit(2.0e6, 3.0, 2.5e-5);
@@ -1661,6 +1809,61 @@ mod tests {
             ends.push(state.y.clone());
         }
         assert!(ends[0].iter().zip(&ends[1]).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn the_product_of_transition_matrices_is_the_derivative() {
+        // The switched converter of `tangent`'s tests between two events (the switch stays
+        // closed): the state at the end against the state at the start, by the engine's matrices
+        // and by differences of two runs (the map is affine, so the differences have no
+        // curvature in them).
+        let mut model = crate::tangent::example::model();
+        let engine = attach(&mut model, Config { method: Method::Exponential, keep_anchor: false, ..Config::default() }).unwrap();
+        assert!(!engine.every_interval());
+        let period = crate::tangent::example::SAMPLE;
+        let n = 2;
+        let mut exec = crate::interp::Interp::new(&model);
+        let mut work = crate::sim::Work::new(&model);
+        work.expo = Some(Box::new(engine));
+        let mut start = crate::sim::initial(&model, &mut exec, &mut work);
+        let mut rows = crate::sim::Results { tables: vec![Vec::new()] };
+        crate::sim::advance(&model, &mut exec, &mut work, &mut start, 3.1 * period, &mut rows);
+        let mut run = |product: bool, shift: (usize, f64)| {
+            let mut s = start.clone();
+            s.y[shift.0] += shift.1;
+            work.expo.as_mut().unwrap().product = product.then(|| vec![1.0, 0.0, 0.0, 1.0]);
+            crate::sim::advance(&model, &mut exec, &mut work, &mut s, 3.3 * period, &mut rows);
+            (s.y, work.expo.as_mut().unwrap().product.take())
+        };
+        let product = run(true, (0, 0.0)).1.expect("every step was exact");
+        for j in 0..n {
+            let (up, down) = (run(false, (j, 1e-3)).0, run(false, (j, -1e-3)).0);
+            for i in 0..n {
+                let difference = (up[i] - down[i]) / 2e-3;
+                assert!((product[i * n + j] - difference).abs() < 1e-10 * (1.0 + difference.abs()), "d y{i} / d y{j}: {} against {difference}", product[i * n + j]);
+            }
+        }
+        // a Jacobian that can vary with the state has no such matrix in the ladder
+        let mut model = circuit(2.0e6, 3.0, 2.5e-5);
+        let mut engine = attach(&mut model, Config { method: Method::Exponential, keep_anchor: false, ..Config::default() }).unwrap();
+        engine.product = Some(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let mut exec = crate::interp::Interp::new(&model);
+        let mut work = crate::sim::Work::new(&model);
+        work.expo = Some(Box::new(engine));
+        let mut s = crate::sim::initial(&model, &mut exec, &mut work);
+        crate::sim::advance(&model, &mut exec, &mut work, &mut s, 1e-4, &mut crate::sim::Results { tables: vec![Vec::new()] });
+        assert!(work.expo.as_ref().unwrap().product.is_none());
+    }
+
+    #[test]
+    fn interval_lengths_that_differ_by_rounding_are_one() {
+        // 50 µs intervals late in a run: the ends are multiples of the period, each rounded
+        for k in [1u64, 3, 1000, 20001, 1 << 40] {
+            let (a, b, c) = (k as f64 * 5e-5, (k + 1) as f64 * 5e-5, (k + 2) as f64 * 5e-5);
+            assert!(((b - a) - (c - b)).abs() <= rounding_of_span(b, c), "at {a}: {} against {}", ((b - a) - (c - b)).abs(), rounding_of_span(b, c));
+            // and an interval one part in a million longer is another
+            assert!(((b - a) * (1.0 + 1e-6) - (c - b)).abs() > rounding_of_span(b, c) || k > 1 << 30);
+        }
     }
 
     #[test]

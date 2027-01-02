@@ -45,42 +45,56 @@ impl Asm {
     }
 }
 
-fn plain<E: Exec>(model: &Model, exec: &mut E, slots: &[f64], y: &[f64], n_out: usize) -> Vec<f64> {
-    let mut out = vec![0.0; n_out];
-    exec.call(model, 0, 0.25, &mut slots.to_vec(), &mut y.to_vec(), &mut out);
+/// Function `fid` of `model` at `point`, with outputs that start as zeros.
+fn run<E: Exec>(model: &Model, exec: &mut E, fid: usize, slots: &[f64], point: &[f64], width: usize) -> Vec<f64> {
+    let mut out = vec![0.0; width];
+    exec.call(model, fid, 0.25, &mut slots.to_vec(), &mut point.to_vec(), &mut out);
     out
 }
 
 fn dense(pattern: &Pattern, values: &[f64]) -> Vec<f64> {
     let mut full = vec![0.0; pattern.rows * pattern.cols];
-    pattern.dense(values, &mut full);
+    for i in 0..pattern.rows {
+        for p in pattern.row_start[i]..pattern.row_start[i + 1] { full[i * pattern.cols + pattern.col[p]] = values[p]; }
+    }
     full
 }
 
 fn bits(values: &[f64]) -> Vec<u64> { values.iter().map(|v| v.to_bits()).collect() }
 
-/// Differentiate function 0 of `model`, compare every way of getting the Jacobian with central
-/// differences at each point, and the two executors with each other. Returns the Jacobian object.
-fn check(mut model: Model, n_in: usize, n_out: usize, slots: &[f64], points: &[Vec<f64>], expect_one_pass: bool) -> Jacobian {
+/// What `check` found of a function: every way an output can depend on a state, the entries a
+/// derivative can be non-zero in, and of its Jacobian in one pass what each value varies with,
+/// or why there is no such function.
+struct Checked { pattern: Pattern, smooth: Pattern, one_pass: Result<Vec<Varies>, String> }
+
+/// Differentiate function 0 of `model` both ways the stiffness engine has its Jacobian (by column
+/// groups, and in one pass where that can be had), and compare each with central differences at
+/// each point, and the two executors with each other.
+fn check(mut model: Model, n_in: usize, n_out: usize, slots: &[f64], points: &[Vec<f64>], expect_one_pass: bool) -> Checked {
     let mut jac = Jacobian::new(&mut model, 0, n_in, n_out).expect("derivative");
-    assert_eq!(jac.jacobian_fid.is_ok(), expect_one_pass, "one-pass: {:?}", jac.jacobian_fid);
+    let smooth = pattern(&model.functions[0], n_in, n_out, false).unwrap();
+    let one_pass = jacobian(&model.functions[0], &mut model.pool, model.given, n_in, n_out).map(|(function, layout)| {
+        assert_eq!(layout, smooth, "the layout of the values");
+        let varies = varies(&function, n_in, n_out + layout.nonzeros()).unwrap().split_off(n_out);
+        model.functions.push(function);
+        (model.functions.len() - 1, varies)
+    });
+    assert_eq!(one_pass.is_ok(), expect_one_pass, "one-pass: {:?}", one_pass.as_ref().err());
     let mut interp = Interp::new(&model);
     // NEEDED BY jit.rs: the compiler is what is compared here, so every function is compiled, whole
     #[cfg(feature = "jit")]
     let model = std::sync::Arc::new(model);
     #[cfg(feature = "jit")]
     let mut jit = crate::jit::Jit::whole(&model, &(0..model.functions.len()).collect::<Vec<_>>());
-    // an output the function does not store on some path keeps its previous value, so the reference keeps its buffer too
-    let mut f0 = vec![0.0; n_out];
     for y in points {
-        interp.call(&model, 0, 0.25, &mut slots.to_vec(), &mut y.to_vec(), &mut f0);
+        let f0 = run(&model, &mut interp, 0, slots, y, n_out);
         let mut fd = vec![0.0; n_out * n_in];
         for j in 0..n_in {
             let h = 1e-6 * (1.0 + y[j].abs());
             let (mut up, mut down) = (y.clone(), y.clone());
             up[j] += h;
             down[j] -= h;
-            let (fu, fl) = (plain(&model, &mut interp, slots, &up, n_out), plain(&model, &mut interp, slots, &down, n_out));
+            let (fu, fl) = (run(&model, &mut interp, 0, slots, &up, n_out), run(&model, &mut interp, 0, slots, &down, n_out));
             for i in 0..n_out {
                 fd[i * n_in + j] = (fu[i] - fl[i]) / (up[j] - down[j]);
                 if !jac.pattern.contains(i, j) { assert_eq!(fu[i].to_bits(), fl[i].to_bits(), "output {i} moves with state {j}, outside the pattern"); }
@@ -88,44 +102,39 @@ fn check(mut model: Model, n_in: usize, n_out: usize, slots: &[f64], points: &[V
         }
         let t = 0.25;
         let compressed = jac.compressed(&model, &mut interp, t, &mut slots.to_vec(), y).to_vec();
-        assert_eq!(bits(jac.value()), bits(&f0), "the jvp function's own outputs");
-        let columns = jac.by_columns(&model, &mut interp, t, &mut slots.to_vec(), y).to_vec();
-        let mut all = vec![("compressed", dense(&jac.pattern, &compressed)), ("by columns", dense(&jac.pattern, &columns))];
-        if jac.jacobian_fid.is_ok() {
-            let one = jac.one_pass(&model, &mut interp, t, &mut slots.to_vec(), y).to_vec();
-            assert_eq!(bits(jac.one_pass_value()), bits(&f0), "the one-pass function's own outputs");
-            all.push(("one pass", dense(&jac.smooth, &one)));
+        let mut all = vec![("by groups", dense(&jac.pattern, &compressed))];
+        if let Ok((fid, _)) = &one_pass {
+            let one = run(&model, &mut interp, *fid, slots, y, n_out + smooth.nonzeros());
+            assert_eq!(bits(&one[..n_out]), bits(&f0), "the one-pass function's own outputs");
+            all.push(("one pass", dense(&smooth, &one[n_out..])));
             #[cfg(feature = "jit")]
-            assert_eq!(bits(jac.one_pass(&model, &mut jit, t, &mut slots.to_vec(), y)), bits(&one), "one pass: jit and interpreter");
+            assert_eq!(bits(&run(&model, &mut jit, *fid, slots, y, n_out + smooth.nonzeros())), bits(&one), "one pass: jit and interpreter");
         }
         for (what, ad) in &all {
             for i in 0..n_out {
                 for j in 0..n_in {
                     let (a, f) = (ad[i * n_in + j], fd[i * n_in + j]);
                     assert!((a - f).abs() <= 2e-6 * (1.0 + a.abs().max(f.abs())), "{what}: d out{i} / d y{j} at {y:?}: derivative {a}, differences {f}");
-                    if !jac.smooth.contains(i, j) { assert_eq!(a, 0.0, "{what}: entry ({i}, {j}) outside the smooth pattern"); }
+                    if !smooth.contains(i, j) { assert_eq!(a, 0.0, "{what}: entry ({i}, {j}) outside the smooth pattern"); }
                 }
             }
         }
-        // a product with an arbitrary direction against the assembled matrix
+        // the product function with an arbitrary direction against the assembled matrix
         let seed: Vec<f64> = (0..n_in).map(|j| 0.3 + 0.37 * j as f64 - 0.11 * (j * j) as f64).collect();
-        let (mut value, mut product) = (vec![0.0; n_out], vec![0.0; n_out]);
-        jac.jvp(&model, &mut interp, t, &mut slots.to_vec(), y, &seed, &mut value, &mut product);
+        let point = [&y[..], &seed[..]].concat();
+        let product = run(&model, &mut interp, jac.jvp_fid, slots, &point, 2 * n_out);
+        assert_eq!(bits(&product[..n_out]), bits(&f0), "the product function's own outputs");
         for i in 0..n_out {
-            let expected: f64 = (0..n_in).map(|j| all[1].1[i * n_in + j] * seed[j]).sum();
-            assert!((product[i] - expected).abs() <= 1e-12 * (1.0 + expected.abs()), "J·seed row {i}: {} against {expected}", product[i]);
+            let expected: f64 = (0..n_in).map(|j| all[0].1[i * n_in + j] * seed[j]).sum();
+            assert!((product[n_out + i] - expected).abs() <= 1e-12 * (1.0 + expected.abs()), "J·seed row {i}: {} against {expected}", product[n_out + i]);
         }
         #[cfg(feature = "jit")]
         {
-            assert_eq!(bits(jac.compressed(&model, &mut jit, t, &mut slots.to_vec(), y)), bits(&compressed), "compressed: jit and interpreter");
-            assert_eq!(bits(jac.value()), bits(&f0));
-            assert_eq!(bits(jac.by_columns(&model, &mut jit, t, &mut slots.to_vec(), y)), bits(&columns), "by columns: jit and interpreter");
-            let (mut v2, mut p2) = (vec![0.0; n_out], vec![0.0; n_out]);
-            jac.jvp(&model, &mut jit, t, &mut slots.to_vec(), y, &seed, &mut v2, &mut p2);
-            assert_eq!(bits(&p2), bits(&product), "jvp: jit and interpreter");
+            assert_eq!(bits(jac.compressed(&model, &mut jit, t, &mut slots.to_vec(), y)), bits(&compressed), "by groups: jit and interpreter");
+            assert_eq!(bits(&run(&model, &mut jit, jac.jvp_fid, slots, &point, 2 * n_out)), bits(&product), "the product function: jit and interpreter");
         }
     }
-    jac
+    Checked { pattern: jac.pattern, smooth, one_pass: one_pass.map(|(_, varies)| varies) }
 }
 
 fn points3() -> Vec<Vec<f64>> { vec![vec![0.3, 0.7, 0.55], vec![0.81, 0.33, 0.47], vec![0.12, 0.91, 0.66]] }
@@ -139,10 +148,11 @@ fn every_math_rule() {
     let m = a.bin(MUL, s, c);
     let r = a.bin(ADD, m, t);
     a.out(0, r);
-    // 1: exp(y0·y1) - log(y2) + log10(y1)
+    // 1: exp(y0·y1) - log(y2) + log10(y1) + expm1(y2)
     let p = a.bin(MUL, y0, y1);
-    let (e, l, l10) = (a.un(EXP, p), a.un(LOG, y2), a.un(LOG10, y1));
+    let (e, l, l10, em1) = (a.un(EXP, p), a.un(LOG, y2), a.un(LOG10, y1), a.un(EXPM1, y2));
     let d = a.bin(SUB, e, l);
+    let d = a.bin(ADD, d, em1);
     let r = a.bin(ADD, d, l10);
     a.out(1, r);
     // 2: atan(y0) + asin(y1/2) + acos(y2/2)
@@ -368,7 +378,7 @@ fn memory_that_the_function_writes() {
 
 #[test]
 fn computed_indices() {
-    // every case the jvp handles; the one-pass Jacobian refuses the computed output index
+    // every case the product function handles; the one-pass Jacobian refuses the computed output index
     let mut a = Asm::new();
     let (y0, y1) = (a.y(0), a.y(1));
     let i = a.load(SLOTS, 0);
@@ -387,7 +397,7 @@ fn computed_indices() {
     let model = a.model(3, 7);
     let slots = [2.0, 1.0, 10.0, 20.0, 30.0, 0.0, 0.0];
     let jac = check(model, 3, 4, &slots, &points3(), false);
-    assert!(jac.jacobian_fid.as_ref().unwrap_err().contains("computed index"), "{:?}", jac.jacobian_fid);
+    assert!(jac.one_pass.as_ref().unwrap_err().contains("computed index"), "{:?}", jac.one_pass);
     assert_eq!(jac.pattern.row(0), &[0, 1, 2]);
     assert_eq!(jac.pattern.row(1), &[0, 1]);
     assert_eq!(jac.pattern.row(2), &[0, 1]);
@@ -436,7 +446,7 @@ fn what_is_refused() {
     let error = Jacobian::new(&mut model, 0, 1, 1).err().expect("refused");
     assert!(error.contains("no derivative rule for instruction 200"), "{error}");
 
-    // writing the state: the jvp follows it, the one-pass Jacobian does not
+    // writing the state: the product function follows it, the one-pass Jacobian does not
     let mut a = Asm::new();
     let (y0, y1) = (a.y(0), a.y(1));
     let p = a.bin(MUL, y0, y1);
@@ -445,11 +455,11 @@ fn what_is_refused() {
     let r = a.bin(MUL, again, y0);
     a.out(0, r);
     let mut model = a.model(2, 1);
-    let mut jac = Jacobian::new(&mut model, 0, 2, 1).expect("jvp");
-    assert!(jac.jacobian_fid.as_ref().unwrap_err().contains("writes the state"));
+    let jac = Jacobian::new(&mut model, 0, 2, 1).expect("the product function");
+    assert!(jacobian(&model.functions[0], &mut model.pool, model.given, 2, 1).err().expect("refused").contains("writes the state"));
     let mut interp = Interp::new(&model);
     let y = [0.4, 0.9];
-    let values = jac.by_columns(&model, &mut interp, 0.0, &mut [0.0], &y).to_vec();
+    let values = [[1.0, 0.0], [0.0, 1.0]].map(|seed| run(&model, &mut interp, jac.jvp_fid, &[0.0], &[y, seed].concat(), 2)[1]);
     // out = y0² · y1
     assert!((values[0] - 2.0 * y[0] * y[1]).abs() < 1e-14 && (values[1] - y[0] * y[0]).abs() < 1e-14, "{values:?}");
 }
@@ -479,10 +489,10 @@ fn dependence_through_conditions_and_colours() {
     assert_eq!(jac.pattern.row(1), &[0, 1]);
     assert_eq!(jac.smooth.row(1), &[1]);
     // d out0 / d y1 is 1 or absent depending on y0, d out0 / d y2 is 2·y2, d out1 / d y1 and d out2 / d y3 are 1
-    assert_eq!(jac.entry_varies, [Varies::WithState, Varies::WithState, Varies::Never, Varies::Never, Varies::WithState]);
-    assert_eq!(jac.colouring.count, 3);
-    assert_eq!(jac.colouring.lower_bound, 3);
-    let c = &jac.colouring.colour;
+    assert_eq!(jac.one_pass, Ok(vec![Varies::WithState, Varies::WithState, Varies::Never, Varies::Never, Varies::WithState]));
+    let colouring = colour(&jac.pattern);
+    assert_eq!(colouring.count, 3);
+    let c = &colouring.colour;
     assert!(c[0] != c[1] && c[0] != c[2] && c[1] != c[2]);
     // a branch out of an enclosing block makes what it skips depend on its condition
     let mut a = Asm::new();
@@ -501,4 +511,103 @@ fn dependence_through_conditions_and_colours() {
     assert_eq!(full.row(0), &[0, 1]);
     assert_eq!(full.row(1), &[1]);
     assert_eq!(pattern(&model.functions[0], 2, 2, false).unwrap().row(0), &[1]);
+}
+
+#[test]
+fn tangent_of_everything_a_function_reads_and_writes() {
+    // a function of the time, three states and six slots that writes slots (one through a
+    // computed index, one on one path only), a state and an output, and returns a value from
+    // two places
+    let mut a = Asm::new();
+    let (y0, y1, y2) = (a.y(0), a.y(1), a.y(2));
+    let (s0, s1) = (a.load(SLOTS, 0), a.load(SLOTS, 1));
+    // an output: sin(t s0) y0 + s1 y1
+    let ts = a.bin(MUL, 0, s0);
+    let sine = a.un(SIN, ts);
+    let p = a.bin(MUL, sine, y0);
+    let q = a.bin(MUL, s1, y1);
+    let sum = a.bin(ADD, p, q);
+    a.out(0, sum);
+    // a slot that is an integrator: s2 += y2 s0, read back afterwards
+    let s2 = a.load(SLOTS, 2);
+    let inc = a.bin(MUL, y2, s0);
+    let s2n = a.bin(ADD, s2, inc);
+    a.store(SLOTS, 2, s2n);
+    // a state reset from a slot and the time
+    let s2b = a.load(SLOTS, 2);
+    let reset = a.bin(MUL, s2b, 0);
+    a.store(STATE, 1, reset);
+    // slots 4 and 5 through a computed index (the index 1 picks slot 5), and read back the same way
+    let one = a.k(1.0);
+    let value = a.bin(MUL, y0, s1);
+    a.raw(STOREX, SLOTS as i64, 4, 2, one, value);
+    let back = a.f();
+    a.raw(LOADX, back, SLOTS as i64, 4, 2, one);
+    // the result: a time, from two places; slot 3 is written on one path only
+    let half = a.k(0.5);
+    let c = a.cmp(LT, y0, half);
+    let result = a.f();
+    a.raw(IF, c, 0, 0, 0, 0);
+    let early = a.bin(ADD, 0, s1);
+    a.raw(MOV, result, early, 0, 0, 0);
+    a.store(SLOTS, 3, back);
+    a.raw(RET, 0, 0, 0, 0, 0);
+    a.raw(END, 0, 0, 0, 0, 0);
+    let late = a.bin(MUL, s2b, back);
+    a.raw(MOV, result, late, 0, 0, 0);
+    let (n_state, n_slot, n_out) = (3usize, 6usize, 1usize);
+    let mut model = a.model(n_state, n_slot);
+    model.functions[0].ret_kind = 1;
+    model.functions[0].ret = result as usize;
+    let derived = tangent(&model.functions[0], &mut model.pool, model.given, n_state, n_out, n_slot).expect("tangent");
+    model.functions.push(derived);
+    let fid = model.functions.len() - 1;
+    let mut interp = Interp::new(&model);
+    #[cfg(feature = "jit")]
+    let model = std::sync::Arc::new(model);
+    #[cfg(feature = "jit")]
+    let mut jit = crate::jit::Jit::whole(&model, &(0..model.functions.len()).collect::<Vec<_>>());
+    // everything the function leaves behind, as one vector: the output, the state, the slots, the result
+    let run = |interp: &mut Interp, t: f64, y: &[f64], slots: &[f64]| -> Vec<f64> {
+        let (mut y, mut slots, mut out) = (y.to_vec(), slots.to_vec(), vec![0.0; n_out]);
+        let result = interp.call(&model, 0, t, &mut slots, &mut y, &mut out);
+        out.into_iter().chain(y).chain(slots).chain([result]).collect()
+    };
+    let slots0 = [1.3, 0.7, 0.2, 5.0, 6.0, 7.0];
+    for (t, y) in [(0.25, [0.3, 0.7, 0.55]), (0.6, [0.81, 0.33, 0.47])] {
+        let base = run(&mut interp, t, &y, &slots0);
+        // one direction per input: the time, then the states, then the slots
+        for input in 0..1 + n_state + n_slot {
+            let mut point = y.to_vec();
+            point.extend([0.0; 3]);
+            let mut memory = slots0.to_vec();
+            memory.extend(vec![0.0; n_slot + 2]);
+            match input { 0 => memory[2 * n_slot] = 1.0, j if j <= n_state => point[n_state + j - 1] = 1.0, j => memory[n_slot + j - 1 - n_state] = 1.0 }
+            let mut out = vec![0.0; 2 * n_out];
+            let (mut point_jit, mut memory_jit, mut out_jit) = (point.clone(), memory.clone(), out.clone());
+            let result = interp.call(&model, fid, t, &mut memory, &mut point, &mut out);
+            // the values are the function's own, bit for bit
+            let values: Vec<f64> = out[..n_out].iter().chain(&point[..n_state]).chain(&memory[..n_slot]).copied().chain([result]).collect();
+            assert_eq!(bits(&values), bits(&base), "values at t = {t}, direction {input}");
+            #[cfg(feature = "jit")]
+            {
+                let result_jit = crate::sim::Exec::call(&mut jit, &model, fid, t, &mut memory_jit, &mut point_jit, &mut out_jit);
+                assert!(result_jit.to_bits() == result.to_bits() && bits(&memory_jit) == bits(&memory) && bits(&point_jit) == bits(&point) && bits(&out_jit) == bits(&out), "the executors differ");
+            }
+            let _ = (&mut point_jit, &mut memory_jit, &mut out_jit);
+            let tangents: Vec<f64> = out[n_out..].iter().chain(&point[n_state..]).chain(&memory[n_slot..2 * n_slot]).copied().chain([memory[2 * n_slot + 1]]).collect();
+            // central differences in that input
+            let h = 1e-6;
+            let moved = |sign: f64, interp: &mut Interp| {
+                let (mut t, mut y, mut slots) = (t, y.to_vec(), slots0.to_vec());
+                match input { 0 => t += sign * h, j if j <= n_state => y[j - 1] += sign * h, j => slots[j - 1 - n_state] += sign * h }
+                run(interp, t, &y, &slots)
+            };
+            let (up, down) = (moved(1.0, &mut interp), moved(-1.0, &mut interp));
+            for k in 0..base.len() {
+                let difference = (up[k] - down[k]) / (2.0 * h);
+                assert!((tangents[k] - difference).abs() <= 1e-8 * (1.0 + difference.abs()), "t = {t}: d value {k} / d input {input}: tangent {} against difference {difference}", tangents[k]);
+            }
+        }
+    }
 }

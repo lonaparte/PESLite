@@ -211,7 +211,7 @@ def test_a_held_coefficient_outside_the_mode_identity_is_caught_by_the_step_resi
         if t > 0.0:
             np.testing.assert_allclose(y, expm(0.1 * A) @ previous, rtol=1e-13, atol=1e-14)
             # Unchanged: start and stage. Changed: the time derivative (zero), one probe, two
-            # columns of a tangent and a secant each, and the stage again with the new matrix.
-            assert calls - before == (2 if gain == last else 2 + 1 + 1 + 2 * 2 + 1)
+            # columns known affine of a secant each, and the stage again with the new matrix.
+            assert calls - before == (2 if gain == last else 2 + 1 + 1 + 2 * 1 + 1)
         previous, last, t = y.copy(), gain, t + 0.1
     assert solver.n_steps == 5

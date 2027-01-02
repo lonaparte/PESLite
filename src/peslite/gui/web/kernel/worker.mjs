@@ -1,80 +1,84 @@
 // The kernel in a worker: one kernel for the life of the page, warmed while there is nothing to do,
 // one model at a time. The page side is simulator.mjs.
 //
-//   in   { type: "open", kernel: URL, warm: URL or undefined }
-//        { type: "model", id, bytes: Uint8Array, vectorize, cache, stress }   the newest model replaces any other
-//   out  { type: "opened", timings }                                   the kernel is compiled and instantiated
+//   in   { type: "open", kernel: URL or WebAssembly.Module, warm: URL or undefined }
+//        { type: "model", id, bytes: Uint8Array, vectorize, cache, stress, timeline, points }   the newest model replaces any other
+//        { type: "taken", id }                                         the page has dealt with the last rows of this model
+//   out  { type: "opened", timings, at, origin }                       the kernel is compiled and instantiated
 //        { type: "warm", ms, interrupted }                             the warm-up ended, or made way for a model
-//        { type: "ready", id, cache }                                  the model is loaded and prepared
-//        { type: "rows", id, tables, done, run_ms }                    the rows recorded since the last message;
-//                                                                      with the last ones: timings, generated
+//        { type: "ready", id, cache, at, origin }                      the model is prepared (its first row has gone out before)
+//        { type: "rows", id, tables, done, run_ms, expected }          the rows recorded since the last message (with
+//                                                                      `points`: reduced for a drawing, see Kernel.stream);
+//                                                                      with the last ones: timings, generated, timeline,
+//                                                                      and with `points` all recorded rows as `exact`
 //        { type: "error", id, message }
-import { open, browserStore } from "./kernel.mjs";
+// A model may come before "open": it waits for the kernel.
+import { open, fileStore, browserStore } from "./kernel.mjs";
 
 const now = () => performance.now();
-const store = browserStore();
-let opened;        // a promise of the kernel
+// when things happened, on this worker's clock, for a page that wants to know where its start went
+const at = { worker_running: now() };
+// (a promise: the file of prepared models is opened while the kernel is on its way)
+const store = fileStore().then((files) => { at.store_opened = now(); return files ?? browserStore(); });
+const fetched = (url) => fetch(url).then((response) => (response.ok ? response.arrayBuffer() : undefined), () => undefined);
+// The model the kernel is warmed with is asked for at once, not when the kernel has come: this worker may
+// have been started before anything else of the page.
+const ahead = { url: String(new URL("./warm.bin", import.meta.url)) };
+ahead.model = fetched(ahead.url);
+let arrived;
+let opened = new Promise((resolve) => { arrived = resolve; });   // a promise of the kernel
 let newest = 0;    // the id of the newest model; work for an older one stops at its next pause
 let busy = Promise.resolve();   // the kernel does one thing at a time: work is chained here
+// rows messages of the newest model: how many went out, and how many of those the page has dealt with
+let sent = 0, taken = 0;
 
 // One turn of the event loop, so that a message that came in the meantime is seen. (A zero timer would
 // do the same, but browsers stretch repeated zero timers to 4 ms.)
 const channel = new MessageChannel();
 const turn = () => new Promise((resolve) => { channel.port1.onmessage = resolve; channel.port2.postMessage(0); });
 
-// A piece of a run takes about this long (a frame of the page, more or less) once the run is under way.
-const PIECE_MS = 12;
-
 async function start({ kernel, warm }) {
-  const [k, model] = await Promise.all([open(kernel), warm ? fetch(warm).then((r) => (r.ok ? r.arrayBuffer() : undefined), () => undefined) : undefined]);
-  postMessage({ type: "opened", timings: k.opened });
-  if (model) {
-    // warming makes way for a model at once: the model's own run warms what is left
+  at.kernel_received = now();
+  const k = await open(kernel);
+  at.kernel_instantiated = now();
+  postMessage({ type: "opened", timings: k.opened, at, origin: performance.timeOrigin });
+  // Warmed when there is nothing else to do, and not at all once a model has come: its own run warms the
+  // kernel, and it should not wait for the warm-up's model to arrive.
+  busy = busy.then(async () => {
+    const model = warm && newest === 0 ? await (warm === ahead.url ? ahead.model : fetched(warm)) : undefined;
+    if (!model || newest !== 0) return;
     const interrupted = async () => {
       await turn();
       return newest !== 0;
     };
     const ms = await k.warm(new Uint8Array(model), { interrupted });
     postMessage({ type: "warm", ms, interrupted: newest !== 0 });
-  }
+  });
   return k;
 }
 
-async function simulate({ id, bytes, vectorize = true, cache = true, stress = 0 }) {
+async function simulate({ id, bytes, vectorize = true, cache = true, stress = 0, timeline = false, points = 0 }) {
   const k = await opened;
   if (newest !== id) return;
-  await k.prepare(bytes, { vectorize, store: cache ? store : undefined });
-  if (stress) k.stress(stress);
-  postMessage({ type: "ready", id, cache: k.cache });
-  const began = now(), taken = {};
-  // hand on the rows recorded since the last time
-  const send = (done) => {
-    const tables = k.tables(taken), buffers = [];
-    for (const [name, table] of Object.entries(tables)) {
-      taken[name] = (taken[name] ?? 0) + table.rows;
-      buffers.push(table.data.buffer);
-    }
-    const end = done ? { timings: k.timings, generated: { modules: k.modules, bytes: k.moduleBytes, functions: k.tiers() } } : {};
-    postMessage({ type: "rows", id, tables, done, run_ms: now() - began, ...end }, buffers);
+  k.timeline = timeline ? [] : undefined;
+  const prepared = () => {
+    if (stress) k.stress(stress);
+    postMessage({ type: "ready", id, cache: k.cache, at, origin: performance.timeOrigin });
   };
-  k.start();
-  // The first row alone, so that the first stretch of the result leaves at once: it needs no generated
-  // code. No function has any at the start; the kernel ends a piece early when it wants functions
-  // generated, so the run goes over to generated code as it shows what it uses. The rows are handed
-  // on, and a newer model is looked for, every PIECE_MS or so: a piece is as many rows as should
-  // take what is left of that time, at the pace of the last one.
-  let rows = 1, done = false, handed = now();
-  while (!done) {
-    const before = k.rows, t0 = now();
-    done = await k.advance(rows);
-    const t1 = now(), pace = (k.rows - before) / Math.max(t1 - t0, 0.05);
-    if (done || before === 0 || t1 - handed >= PIECE_MS) {
-      send(done);
-      await turn();
-      if (newest !== id) return;
-      handed = now();
+  // The page says when it has dealt with rows (taken): while it has not, the rows that come stay here and
+  // go with the next message, so a page that is slow to take them gets fewer, larger messages and never a
+  // queue of them. A newer model is looked for at every pause.
+  for await (const rows of k.stream(bytes, { vectorize, store: cache ? await store : undefined, taking: () => sent === taken, prepared, points })) {
+    if (rows) {
+      const end = rows.done ? { timings: k.timings, generated: { modules: k.modules, bytes: k.moduleBytes, functions: k.tiers() }, timeline: k.timeline } : {};
+      postMessage({ type: "rows", id, ...rows, ...end }, [...Object.values(rows.tables), ...Object.values(rows.exact ?? {})].map((table) => table.data.buffer));
+      sent++;
     }
-    rows = Math.max(1, Math.round(pace * (PIECE_MS - (now() - handed))));
+    // (a run that has ended keeps its copy even when the next model is here already: it is that model
+    // or the one after that finds it)
+    if (rows?.done) break;
+    await turn();
+    if (newest !== id) return;
   }
   await k.keep();
 }
@@ -82,10 +86,14 @@ async function simulate({ id, bytes, vectorize = true, cache = true, stress = 0 
 self.onmessage = ({ data }) => {
   const fail = (error) => postMessage({ type: "error", id: data.id, message: String(error?.message ?? error) });
   if (data.type === "open") {
-    opened = start(data);
-    opened.catch(fail);
+    const kernel = start(data);
+    kernel.catch(fail);
+    arrived(kernel);
+  } else if (data.type === "taken") {
+    if (data.id === newest) taken++;
   } else if (data.type === "model") {
     newest = data.id;
+    sent = taken = 0;
     busy = busy.then(() => simulate(data)).catch(async (error) => {
       fail(error);
       // A model that stops (its own check, an index outside a table) leaves the instance where it

@@ -1,11 +1,13 @@
 //! Lower model functions to WebAssembly, for hosts with a WebAssembly engine and no compiler.
 //!
-//! A module holds the functions found worth generating since the last one (`Tiered` below asks
+//! A module holds the functions found worth generating since the last one (`tiered::Tiered` asks
 //! `tier::decide`), each `(i32 slots, i32 y, i32 out, f64 t) -> f64`, whole or cut down to the parts
 //! that go on running (`tier::cut`). It imports, from the namespace `k`:
 //!   `memory`  the kernel's linear memory (the three pointers are addresses in it),
 //!   and the math functions it uses (`sin`, ..., `sincos`, `trap`), which the host takes from the
-//!   kernel's exports so that results are the interpreter's.
+//!   kernel's exports so that results are the interpreter's; and `external` for a call of the host's
+//!   own function (`ops::CALL`, `host::call`), `predictive` and `schedule` for the kernel's routines
+//!   (`predict::call`, `schedule::call`), likewise.
 //! It exports each function under the number of its place in the kernel's function table, where the
 //! host puts it: model function `fid` has one place for good, so a function generated again replaces
 //! its older code. The kernel calls them by table index. (The module does not write the table itself:
@@ -18,13 +20,15 @@
 //! Where control would enter a part that was left out (`EXIT`), the function says so and returns,
 //! and the interpreter runs the call again; `tier::cut` has seen to it that it can.
 
-use crate::model::{Function, Model};
+use crate::model::{Function, Ins, Model};
 use crate::ops::*;
 
 /// One function to generate: its place in the function table, and the function, whole or cut down.
 pub struct Part<'a> {
     pub place: u32,
     pub function: &'a Function,
+    /// The bases the function names beyond the three spaces, if it is the form of a class (`twin::Class::bases`).
+    pub bases: &'a [u8],
 }
 
 /// Addresses in the kernel's memory that generated code writes to.
@@ -34,6 +38,8 @@ pub struct Cells {
     pub scratch: u32,
     /// A byte that a function sets to 1 when its call comes to an EXIT.
     pub left: u32,
+    /// Where the address of the call's cells is (`twin::Twins::cells`), for code that a class shares.
+    pub twin: u32,
 }
 
 pub struct Generated {
@@ -54,18 +60,22 @@ const T_F1: u8 = 1; // (f64) -> f64
 const T_F2: u8 = 2; // (f64, f64) -> f64
 const T_SINCOS: u8 = 3; // (f64, i32) -> f64: returns the sine, stores the cosine at the address
 const T_TRAP: u8 = 4; // (i32) -> ()
+const T_EXTERNAL: u8 = 5; // (i32 which, f64 t, i32 first place, i32 count) -> ()
+const T_PREDICTIVE: u8 = 6; // (i32 states, inputs, outputs, horizon, moves, actions, i32 first place) -> ()
+const T_OUTSIDE: u8 = 7; // (f64 index, i32 length) -> (): an index outside its table
+const T_SCHEDULE: u8 = 8; // (i32 modes, pulses, words, groups, i32 first place) -> ()
 
 /// Imported functions: the instruction that needs it, its import name, its type.
-pub const HOST: [(i64, &str, u8); 19] = [
-    (SIN, "sin", T_F1), (COS, "cos", T_F1), (TAN, "tan", T_F1), (EXP, "exp", T_F1), (LOG, "log", T_F1),
+pub const HOST: [(i64, &str, u8); 22] = [
+    (SIN, "sin", T_F1), (COS, "cos", T_F1), (TAN, "tan", T_F1), (EXP, "exp", T_F1), (EXPM1, "expm1", T_F1), (LOG, "log", T_F1),
     (ATAN, "atan", T_F1), (ASIN, "asin", T_F1), (ACOS, "acos", T_F1), (SINH, "sinh", T_F1),
     (COSH, "cosh", T_F1), (TANH, "tanh", T_F1), (LOG10, "log10", T_F1),
     (ATAN2, "atan2", T_F2), (POW, "pow", T_F2), (HYPOT, "hypot", T_F2), (FMOD, "fmod", T_F2),
-    (REMAINDER, "remainder", T_F2), (SINCOS, "sincos", T_SINCOS), (TRAP, "trap", T_TRAP),
+    (REMAINDER, "remainder", T_F2), (SINCOS, "sincos", T_SINCOS), (TRAP, "trap", T_TRAP), (LOADX, "outside", T_OUTSIDE),
+    (crate::ops::CALL, "external", T_EXTERNAL),
 ];
 
 // instructions
-const UNREACHABLE: u8 = 0x00;
 const W_BLOCK: u8 = 0x02;
 const W_LOOP: u8 = 0x03;
 const W_IF: u8 = 0x04;
@@ -80,6 +90,7 @@ const W_SELECT: u8 = 0x1B;
 const LOCAL_GET: u8 = 0x20;
 const LOCAL_SET: u8 = 0x21;
 const LOCAL_TEE: u8 = 0x22;
+const I32_LOAD: u8 = 0x28;
 const F64_LOAD: u8 = 0x2B;
 const F64_STORE: u8 = 0x39;
 const I32_STORE8: u8 = 0x3A;
@@ -168,26 +179,42 @@ fn section(module: &mut Vec<u8>, id: u8, payload: &[u8]) {
 pub fn generate(model: &Model, parts: &[Part], cells: Cells, packed: bool) -> Generated {
     // which host functions are needed, and their function indices (imports come first)
     let mut needed = [false; 256];
+    // (a call of one of the kernel's routines imports the routine, not the host's function)
+    let external = |i: &Ins| (i.op as i64 == crate::ops::CALL).then(|| &model.externals[i.a as usize]);
+    let (mut predictive, mut schedule) = (u32::MAX, u32::MAX);
     for part in parts {
-        for i in &part.function.code { needed[i.op as usize] = true; }
+        // (LOADX and STOREX call one host function, LOADX's, where the index is outside)
+        for i in &part.function.code {
+            match external(i) {
+                Some(e) if e.predictive.is_some() => predictive = 0,
+                Some(e) if e.schedule.is_some() => schedule = 0,
+                _ => needed[if i.op as i64 == STOREX { LOADX as usize } else { i.op as usize }] = true,
+            }
+        }
     }
     let mut host = [u32::MAX; 256];
     let mut imports = 0u32;
     for (op, _, _) in HOST {
         if needed[op as usize] { host[op as usize] = imports; imports += 1; }
     }
+    if predictive == 0 { predictive = imports; imports += 1; }
+    if schedule == 0 { schedule = imports; imports += 1; }
 
     let mut module: Vec<u8> = Vec::new();
     module.extend_from_slice(b"\0asm\x01\0\0\0");
     let mut s: Vec<u8> = Vec::new();
 
     // types
-    s.push(5);
+    s.push(9);
     s.extend_from_slice(&[0x60, 4, I32, I32, I32, F64, 1, F64]);
     s.extend_from_slice(&[0x60, 1, F64, 1, F64]);
     s.extend_from_slice(&[0x60, 2, F64, F64, 1, F64]);
     s.extend_from_slice(&[0x60, 2, F64, I32, 1, F64]);
     s.extend_from_slice(&[0x60, 1, I32, 0]);
+    s.extend_from_slice(&[0x60, 4, I32, F64, I32, I32, 0]);
+    s.extend_from_slice(&[0x60, 7, I32, I32, I32, I32, I32, I32, I32, 0]);
+    s.extend_from_slice(&[0x60, 2, F64, I32, 0]);
+    s.extend_from_slice(&[0x60, 5, I32, I32, I32, I32, I32, 0]);
     section(&mut module, 1, &s);
 
     // imports: functions first (so their indices start at 0), then the memory
@@ -196,6 +223,8 @@ pub fn generate(model: &Model, parts: &[Part], cells: Cells, packed: bool) -> Ge
     for (op, text, kind) in HOST {
         if needed[op as usize] { name(&mut s, "k"); name(&mut s, text); s.push(0x00); s.push(kind); }
     }
+    if predictive != u32::MAX { name(&mut s, "k"); name(&mut s, "predictive"); s.push(0x00); s.push(T_PREDICTIVE); }
+    if schedule != u32::MAX { name(&mut s, "k"); name(&mut s, "schedule"); s.push(0x00); s.push(T_SCHEDULE); }
     name(&mut s, "k"); name(&mut s, "memory"); s.extend_from_slice(&[0x02, 0x00, 0x00]);
     section(&mut module, 2, &s);
 
@@ -223,7 +252,7 @@ pub fn generate(model: &Model, parts: &[Part], cells: Cells, packed: bool) -> Ge
     for part in parts {
         body.clear();
         let function = part.function;
-        let layout = lower(model, function, &host, cells, packed, &mut body);
+        let layout = lower(model, function, part.bases, &host, [predictive, schedule], cells, packed, &mut body);
         let count = |flags: &[bool]| flags.iter().filter(|&&f| f).count();
         report.push((function.name.clone(), [function.code.len(), function.nf + function.nb + function.nv, (layout.f64_locals + layout.i32_locals + layout.v128_locals) as usize,
                      layout.constant.iter().filter(|c| c.is_some()).count(), count(&layout.carried), count(&layout.unread), count(&layout.alone), body.len(),
@@ -336,7 +365,7 @@ const fn form(op: i64) -> Form {
         CEIL => unary(&[F64_CEIL]),
         TRUNC => unary(&[F64_TRUNC]),
         // the host's functions: nothing but the call
-        SIN | COS | TAN | EXP | LOG | ATAN | ASIN | ACOS | SINH | COSH | TANH | LOG10 => unary(&[]),
+        SIN | COS | TAN | EXP | EXPM1 | LOG | ATAN | ASIN | ACOS | SINH | COSH | TANH | LOG10 => unary(&[]),
         ATAN2 | POW | HYPOT | FMOD | REMAINDER => binary(&[]),
         SINCOS => own(&[FC], 1, &[FA, FB], false),
         EQ => compare(&[F64_EQ]),
@@ -364,7 +393,9 @@ const fn form(op: i64) -> Form {
         LOOP => construct(&[], &[W_LOOP, VOID]),
         BRIF => own(&[BB], 1, &[], true),
         // RET reads the function's result, which is no operand of it: see `shapes`
-        BR | RET | TRAP | EXIT => own(&[], 0, &[], true),
+        // (CALLF, NETWORK: made instructions when the model is loaded, never here)
+        BR | RET | TRAP | EXIT | CALLF | NETWORK => own(&[], 0, &[], true),
+        crate::ops::CALL => own(&[], 0, &[], false),
         NOP => pure(&[], 0, &[], &[]),
         VLOAD | VCONST => own(&[], 0, &[VA], false),
         VSTORE => own(&[VC], 0, &[], false),
@@ -408,7 +439,7 @@ fn shapes(function: &Function) -> Vec<Shape> {
     let first = [0, function.nf as u32, (function.nf + function.nb) as u32];
     function.code.iter().map(|i| {
         let form = &FORMS[i.op as usize];
-        let fields = [i.a, i.b, i.c, i.d, i.e];
+        let fields = i.operands();
         let register = |operand: &Operand| fields[operand.field as usize] as u32 + first[operand.kind as usize];
         let mut s = Shape { reads: [0; 4], writes: [0; 2], n_reads: form.reads.len() as u8, n_writes: form.writes.len() as u8, prefix: form.prefix as u8, control: form.control };
         for (to, from) in s.reads.iter_mut().zip(form.reads) { *to = register(from); }
@@ -523,6 +554,8 @@ fn layout(function: &Function, shapes: &[Shape], packed: bool) -> Layout {
                 if held[k] == 0 || held[k] > depth as u32 + 1 { held[k] = depth as u32 + 1; loops[depth].1.push(r); }
             }
         }
+        // (an index is read again where it is outside its table, to say so: `Body::element`)
+        match i.op as i64 { LOADX => uses[i.e as usize] += 1, STOREX => uses[i.d as usize] += 1, _ => {} }
         for &r in s.reads() {
             uses[r as usize] += 1;
             if reachable && assigned[r as usize / 64] >> (r % 64) & 1 == 0 { early[r as usize] = true; }
@@ -665,6 +698,9 @@ struct Body<'a> {
     l: &'a Layout,
     nf: u32,
     out: &'a mut Vec<u8>,
+    /// the bases beyond the three spaces, and the first of the locals they are in
+    bases: &'a [u8],
+    first_base: u32,
 }
 
 impl Body<'_> {
@@ -672,6 +708,13 @@ impl Body<'_> {
     fn indexed(&mut self, code: u8, index: u32) {
         self.out.push(code);
         leb(self.out, index as u64);
+    }
+    /// Push where a space starts. The three spaces are the function's first parameters; a base
+    /// beyond them (a class's form names those) is in a local of its own, after the address of
+    /// the cells, which is itself the base of the cells.
+    fn space(&mut self, space: i32) {
+        let local = if space < 3 { space as u32 } else if self.bases[space as usize - 3] == crate::twin::CELLS { self.first_base } else { self.first_base + space as u32 - 2 };
+        self.indexed(LOCAL_GET, local);
     }
     fn i32(&mut self, value: i32) {
         self.out.push(I32_CONST);
@@ -704,20 +747,21 @@ impl Body<'_> {
         self.out.push(3);
         leb(self.out, offset as u64 * 8);
     }
-    /// Push the address of element int(register) of a run of `length` elements of a space; traps outside
-    /// the run, as the interpreter does.
-    fn element(&mut self, space: i32, length: i32, register: u32) {
+    /// Push the address of element int(register) of a run of `length` elements of a space; outside
+    /// the run, the function says so to the host (`outside`, its import) and returns, as at a TRAP.
+    fn element(&mut self, space: i32, length: i32, register: u32, outside: u32, function: &Function) {
         let temporary = self.l.temporary;
         self.get(register);
         self.out.extend_from_slice(&[0xFC, 0x02]); // i32.trunc_sat_f64_s: NaN gives 0, like Rust's `as`
         self.indexed(LOCAL_TEE, temporary);
-        if length <= 0 {
-            self.out.extend_from_slice(&[DROP, UNREACHABLE]);
-        } else {
-            self.i32(length);
-            self.out.extend_from_slice(&[I32_GE_U, W_IF, VOID, UNREACHABLE, W_END]);
-        }
-        self.indexed(LOCAL_GET, space as u32);
+        if length <= 0 { self.out.push(DROP); } else { self.i32(length); self.out.extend_from_slice(&[I32_GE_U, W_IF, VOID]); }
+        self.get(register);
+        self.i32(length);
+        self.indexed(CALL, outside);
+        self.result(function);
+        self.out.push(RETURN);
+        if length > 0 { self.out.push(W_END); }
+        self.space(space);
         self.indexed(LOCAL_GET, temporary);
         self.out.extend_from_slice(&[I32_CONST, 3, I32_SHL, I32_ADD]);
     }
@@ -731,12 +775,13 @@ impl Body<'_> {
     }
 }
 
-/// One function body: local declarations, instructions, end.
-fn lower(model: &Model, function: &Function, host: &[u32; 256], cells: Cells, packed: bool, out: &mut Vec<u8>) -> Layout {
+/// One function body: local declarations, instructions, end. `bases`: what the function names
+/// beyond the three spaces (`twin::Class::bases`).
+fn lower(model: &Model, function: &Function, bases: &[u8], host: &[u32; 256], [predictive, schedule]: [u32; 2], cells: Cells, packed: bool, out: &mut Vec<u8>) -> Layout {
     let shapes = shapes(function);
     let l = layout(function, &shapes, packed);
     let scratch = cells.scratch;
-    out.push(if l.v128_locals > 0 { 3 } else { 2 });
+    out.push(2 + (l.v128_locals > 0) as u8 + !bases.is_empty() as u8);
     leb(out, l.f64_locals as u64);
     out.push(F64);
     leb(out, l.i32_locals as u64);
@@ -745,8 +790,29 @@ fn lower(model: &Model, function: &Function, host: &[u32; 256], cells: Cells, pa
         leb(out, l.v128_locals as u64);
         out.push(V128);
     }
+    // the last locals are the address of the call's cells and the bases
+    let first_base = PARAMETERS + l.f64_locals + l.i32_locals + l.v128_locals;
+    if !bases.is_empty() {
+        leb(out, bases.len() as u64 + 1);
+        out.push(I32);
+    }
 
-    let mut body = Body { model, l: &l, nf: function.nf as u32, out };
+    let mut body = Body { model, l: &l, nf: function.nf as u32, out, bases, first_base };
+    // a base is a space's start moved by the distance in its cell
+    if !bases.is_empty() {
+        body.i32(cells.twin as i32);
+        body.out.extend_from_slice(&[I32_LOAD, 2, 0]);
+        body.indexed(LOCAL_SET, first_base);
+        for (k, &space) in bases.iter().enumerate() {
+            if space == crate::twin::CELLS { continue; }
+            body.indexed(LOCAL_GET, space as u32);
+            body.indexed(LOCAL_GET, first_base);
+            body.out.extend_from_slice(&[I32_LOAD, 2]);
+            leb(body.out, k as u64 * 8);
+            body.out.push(I32_ADD);
+            body.indexed(LOCAL_SET, first_base + 1 + k as u32);
+        }
+    }
     for (i, s) in function.code.iter().zip(&shapes) {
         if let Some(code) = FORMS[i.op as usize].code {
             for &r in s.reads() { body.get(r); }
@@ -762,10 +828,10 @@ fn lower(model: &Model, function: &Function, host: &[u32; 256], cells: Cells, pa
             BCONST => if l.constant[written as usize].is_none() { body.i32(i.b as u8 as i32); body.set(written); }
             // a move between two registers that share a local is nothing
             MOV | BMOV => if l.local[written as usize] == NO_LOCAL || l.local[written as usize] != l.local[read[0] as usize] { body.get(read[0]); body.set(written); }
-            LOAD => { body.indexed(LOCAL_GET, i.b as u32); body.memory(&[F64_LOAD], i.c); body.set(written); }
-            STORE => { body.indexed(LOCAL_GET, i.a as u32); body.get(read[0]); body.memory(&[F64_STORE], i.b); }
-            LOADX => { body.element(i.b, i.d, read[0]); body.memory(&[F64_LOAD], i.c); body.set(written); }
-            STOREX => { body.element(i.a, i.c, read[0]); body.get(read[1]); body.memory(&[F64_STORE], i.b); }
+            LOAD => { body.space(i.b); body.memory(&[F64_LOAD], i.c); body.set(written); }
+            STORE => { body.space(i.a); body.get(read[0]); body.memory(&[F64_STORE], i.b); }
+            LOADX => { body.element(i.b, i.d, read[0], host[LOADX as usize], function); body.memory(&[F64_LOAD], i.c); body.set(written); }
+            STOREX => { body.element(i.a, i.c, read[0], host[LOADX as usize], function); body.get(read[1]); body.memory(&[F64_STORE], i.b); }
             // the host returns the sine and leaves the cosine in the scratch
             SINCOS => {
                 body.get(read[0]);
@@ -779,7 +845,33 @@ fn lower(model: &Model, function: &Function, host: &[u32; 256], cells: Cells, pa
             BR => body.indexed(W_BR, i.a as u32),
             BRIF => { body.get(read[0]); body.indexed(W_BR_IF, i.a as u32); }
             RET => { body.result(function); body.out.push(RETURN); }
-            TRAP => { body.i32(i.a); body.indexed(CALL, host[TRAP as usize]); body.out.push(UNREACHABLE); }
+            // (the run ends where the host is told: the call returns at once)
+            TRAP => { body.i32(i.a); body.indexed(CALL, host[TRAP as usize]); body.result(function); body.out.push(RETURN); }
+            crate::ops::CALL => match (model.externals[i.a as usize].predictive, model.externals[i.a as usize].schedule) {
+                (Some(p), _) => {
+                    for size in [p.states, p.inputs, p.outputs, p.horizon, p.moves, p.actions] { body.i32(size as i32); }
+                    body.space(i.b);
+                    body.i32(i.c * 8);
+                    body.out.push(I32_ADD);
+                    body.indexed(CALL, predictive);
+                }
+                (_, Some(s)) => {
+                    for size in [s.modes, s.pulses, s.words, s.groups] { body.i32(size as i32); }
+                    body.space(i.b);
+                    body.i32(i.c * 8);
+                    body.out.push(I32_ADD);
+                    body.indexed(CALL, schedule);
+                }
+                _ => {
+                    body.i32(i.a);
+                    body.indexed(LOCAL_GET, T);
+                    body.space(i.b);
+                    body.i32(i.c * 8);
+                    body.out.push(I32_ADD);
+                    body.i32(i.d);
+                    body.indexed(CALL, host[crate::ops::CALL as usize]);
+                }
+            },
             // The call is to be run again by the interpreter: say so, where the caller looks after a call
             // of a function that has exits, and return. (What is returned here is not looked at.)
             EXIT => {
@@ -790,8 +882,8 @@ fn lower(model: &Model, function: &Function, host: &[u32; 256], cells: Cells, pa
                 body.indexed(LOCAL_GET, T);
                 body.out.push(RETURN);
             }
-            VLOAD => { body.indexed(LOCAL_GET, i.b as u32); body.memory(&[SIMD, V128_LOAD], i.c); body.set(written); }
-            VSTORE => { body.indexed(LOCAL_GET, i.a as u32); body.get(read[0]); body.memory(&[SIMD, V128_STORE], i.b); }
+            VLOAD => { body.space(i.b); body.memory(&[SIMD, V128_LOAD], i.c); body.set(written); }
+            VSTORE => { body.space(i.a); body.get(read[0]); body.memory(&[SIMD, V128_STORE], i.b); }
             VCONST => {
                 body.out.extend_from_slice(&[SIMD, V128_CONST]);
                 body.out.extend_from_slice(&model.pool[i.b as usize].to_le_bytes());
@@ -815,278 +907,4 @@ fn lower(model: &Model, function: &Function, host: &[u32; 256], cells: Cells, pa
     body.result(function);
     out.push(W_END);
     l
-}
-
-/// Runs a model's functions in the interpreter and, as the run shows which of them and which parts
-/// of them are worth it (`tier::decide`), as generated code: what `jit` does with threads, done
-/// with a host that compiles when the run pauses.
-///
-/// Every function starts in the interpreter, which records where control goes and counts the
-/// instructions it runs. A function is asked for when it is first called (all of it may be cheap
-/// enough to generate on the strength of that) and whenever the interpreter has done enough for
-/// it since; the run then pauses at the next row it records, and the host has every function that
-/// waits decided on (`generate`), compiles the module of what was found worth it, and says when
-/// that is in place (`bind`). Where a call comes to a part its code does not have, the code says
-/// so and the interpreter runs the call again; what it reaches is in the next look at the function.
-///
-/// Nothing is measured where speed matters: a call of generated code is a read of the function's
-/// present code, the call, and for a function that has exits a look at one byte. The interpreter
-/// counts its instructions anyway; the host has the clock and gives the times (`tier::Rates`).
-#[cfg(target_arch = "wasm32")]
-pub struct Tiered {
-    /// Per function: how it runs at present.
-    code: Vec<Code>,
-    /// Runs what has no code, and the calls that left their code. Also the plain interpreter for a
-    /// host that asks for it.
-    pub interp: crate::interp::Interp,
-    tiers: Vec<Tier>,
-    /// The functions asked for, in the order they were.
-    waiting: Vec<usize>,
-    /// The functions of the module the host is putting in place, and whether each has exits.
-    pending: Vec<(usize, bool)>,
-    /// The table index of function 0; function `fid` is at `first + fid`.
-    first: u32,
-    /// How many functions have been generated, the repeated ones included.
-    made: u64,
-    /// A test of the exits (`stress`): its seed.
-    stress: Option<u64>,
-    /// A test of that test: see `tier::Fault`.
-    pub fault: crate::tier::Fault,
-}
-
-/// How a function runs.
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone, Copy)]
-enum Code {
-    /// In the interpreter.
-    None,
-    /// As generated code without exits: a call stays in it, and nothing is asked after it.
-    All(Compiled),
-    /// As generated code with exits: a call may leave it.
-    Parts(Compiled),
-}
-
-#[cfg(target_arch = "wasm32")]
-type Compiled = unsafe extern "C" fn(*mut f64, *mut f64, *mut f64, f64) -> f64;
-
-/// Where a function stands.
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone, Copy, PartialEq, Default)]
-enum State {
-    #[default]
-    Idle,
-    /// asked for: decided on when the host next generates
-    Waiting,
-    /// its code is the whole function, or is to stay as it is: it is not asked for again
-    Settled,
-}
-
-/// What one function has come to. (Nothing here is touched by a call that stays in generated code.)
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone, Default)]
-struct Tier {
-    state: State,
-    /// It has been called.
-    called: bool,
-    /// Instructions interpreted for the function since its present code was decided on (ever, if
-    /// it has none), and in all; its first call, which is often not like the others, is in neither.
-    lost: u64,
-    total: u64,
-    /// The function is asked for when `lost` reaches this.
-    next: u64,
-    /// calls of it that were interpreted, the first not counted
-    calls: u64,
-    /// It has been looked at with the price known (`tier::decide`).
-    looked: bool,
-    /// What the interpreter has reached since the function was last decided on, in the pieces it
-    /// was taken in; and the parts its present code has.
-    windows: Vec<Vec<u8>>,
-    kept: Vec<u8>,
-    /// A tool asked for it (`want`): all of it, or what has run of it.
-    wanted: Option<bool>,
-    /// For reports: how often it was generated, the calls that left its code, and the instructions
-    /// the interpreter ran for those.
-    generated: u32,
-    exits: u64,
-    again: u64,
-}
-
-/// Where generated code leaves the cosine of SINCOS, and where it says (with a 1) that a call came
-/// to a part the code does not have.
-#[cfg(target_arch = "wasm32")]
-static mut SCRATCH: f64 = 0.0;
-#[cfg(target_arch = "wasm32")]
-static mut LEFT: u8 = 0;
-
-#[cfg(target_arch = "wasm32")]
-impl Tiered {
-    pub fn new(model: &Model) -> Tiered {
-        let count = model.functions.len();
-        Tiered { code: vec![Code::None; count], interp: crate::interp::Interp::new(model), tiers: vec![Tier::default(); count],
-                 waiting: Vec::new(), pending: Vec::new(), first: 0, made: 0, stress: None, fault: Default::default() }
-    }
-
-    /// How many functions wait to be decided on.
-    pub fn waiting(&self) -> usize { self.waiting.len() }
-
-    /// Ask for function `fid`, unless it is asked for already or settled.
-    fn ask(&mut self, fid: usize) {
-        if self.tiers[fid].state != State::Idle { return; }
-        self.tiers[fid].state = State::Waiting;
-        self.waiting.push(fid);
-    }
-
-    /// Have function `fid` generated when the host next generates, whatever the run shows: all of
-    /// it, or (`parts`) what the interpreter has reached of it after its first call. For tools
-    /// and tests.
-    pub fn want(&mut self, fid: usize, parts: bool) {
-        self.tiers[fid].wanted = Some(parts);
-        // (a settled function too)
-        if self.tiers[fid].state == State::Settled { self.tiers[fid].state = State::Idle; }
-        self.ask(fid);
-    }
-
-    /// Test the exits: every function is looked at after every interpreted call and generated
-    /// with parts left out at random, so that calls leave their code all the time and at all places.
-    /// Code there is already is given up: every function starts again in the interpreter.
-    pub fn stress(&mut self, seed: u64) {
-        self.stress = Some(seed);
-        self.code.fill(Code::None);
-        self.waiting.clear();
-        for tier in &mut self.tiers { (tier.state, tier.next) = (State::Idle, 0); }
-    }
-
-    /// Decide on the functions that wait, and make one module of what is found worth generating,
-    /// for the host to instantiate on this instance's memory; None if nothing is. `first` is the
-    /// table index the host set aside for the model's function 0; `rates`, the times as it knows them.
-    ///
-    /// While nothing is known of the price, one function is decided on and the others wait until
-    /// its module has told the price: as in `jit`, the derivative in a model with states, else
-    /// the function called most often.
-    pub fn generate(&mut self, model: &Model, first: u32, packed: bool, rates: &crate::tier::Rates) -> Option<Generated> {
-        use crate::tier::{self, Code::{Parts, Whole}};
-        self.first = first;
-        let priced = rates.price.is_some() || self.stress.is_some();
-        let asked = |tier: &Tier| priced || tier.wanted.is_some();
-        let mut chosen: Vec<usize> = self.waiting.iter().copied().filter(|&fid| asked(&self.tiers[fid])).collect();
-        if !priced {
-            let derivative = model.entry.stage.map_or(model.entry.evaluate, |stage| stage.state);
-            let ran = |fid: &usize| !asked(&self.tiers[*fid]) && self.tiers[*fid].calls > 0;
-            chosen.extend(if model.n_state > 0 { self.waiting.iter().copied().find(|fid| *fid == derivative && ran(fid)) }
-                          else { self.waiting.iter().copied().rev().filter(ran).max_by_key(|&fid| self.tiers[fid].calls) });
-        }
-        self.waiting.retain(|fid| !chosen.contains(fid));
-        // the functions to generate: None for all of one, or what it was cut down to
-        let mut found: Vec<(usize, Option<Function>)> = Vec::new();
-        for fid in chosen {
-            let (function, tier) = (&model.functions[fid], &mut self.tiers[fid]);
-            // what the interpreter has reached since the function was asked for belongs to the look at it
-            if tier.total > 0 { tier.windows.push(self.interp.take(fid)); }
-            let windows = std::mem::take(&mut tier.windows);
-            let code = match (tier.wanted.take(), self.stress) {
-                (Some(false), _) => Some(Whole),
-                (Some(true), _) => { tier::join(&mut tier.kept, &windows); Some(Parts(tier::cut(function, &tier.kept))) }
-                (None, None) => {
-                    let first = rates.price.is_some() && !std::mem::replace(&mut tier.looked, true);
-                    tier::decide(function, &mut tier.kept, &windows, tier.lost, tier.total, rates, first)
-                }
-                (None, Some(seed)) => {
-                    tier::join(&mut tier.kept, &windows);
-                    (!tier.kept.is_empty()).then(|| Parts(tier::cut(function, &tier::forget(&tier.kept, seed ^ (self.made << 32) ^ fid as u64))))
-                }
-            };
-            tier.state = match code {
-                // asked again when the interpreter has done as much again (in the test, at once)
-                None => { tier.next = if self.stress.is_some() { 0 } else { 2 * tier.lost }; State::Idle }
-                Some(Whole) => { found.push((fid, None)); State::Settled }
-                Some(Parts(mut short)) => {
-                    (tier.lost, tier.next) = (0, 0);
-                    tier::damage(&mut short, self.fault, |_| 0);
-                    let exits = short.code.iter().any(|i| i.op as i64 == EXIT);
-                    found.push((fid, Some(short)));
-                    if exits { State::Idle } else { State::Settled }
-                }
-            };
-            // what was generated before the price was known gets its first look when it is
-            if !priced { self.ask(fid); }
-        }
-        if found.is_empty() { return None; }
-        let parts: Vec<Part> = found.iter().map(|(fid, short)| Part { place: first + *fid as u32, function: short.as_ref().unwrap_or(&model.functions[*fid]) }).collect();
-        let generated = generate(model, &parts, Cells { scratch: (&raw mut SCRATCH) as u32, left: (&raw mut LEFT) as u32 }, packed);
-        self.pending = found.iter().zip(&generated.report).map(|((fid, _), (_, numbers))| (*fid, numbers[8] > 0)).collect();
-        self.made += found.len() as u64;
-        Some(generated)
-    }
-
-    /// The module of the last `generate` is in place: its functions run from now on.
-    ///
-    /// # Safety
-    /// The module has been instantiated on this instance's memory and its functions are in the table.
-    pub unsafe fn bind(&mut self) {
-        for (fid, exits) in std::mem::take(&mut self.pending) {
-            // on wasm32 a function pointer is an index into the function table
-            let function = unsafe { std::mem::transmute::<usize, Compiled>(self.first as usize + fid) };
-            self.code[fid] = if exits { Code::Parts(function) } else { Code::All(function) };
-            self.tiers[fid].generated += 1;
-        }
-    }
-
-    /// Per function that was generated: its name, how often, the calls that left its code and the
-    /// instructions the interpreter ran for them; as JSON.
-    pub fn report(&self, model: &Model) -> String {
-        let rows: Vec<String> = self.tiers.iter().zip(&model.functions).filter(|(tier, _)| tier.generated > 0).map(|(tier, function)| format!(
-            "{{\"name\":{},\"generated\":{},\"exits\":{},\"again\":{}}}", serde_json::to_string(&function.name).unwrap(), tier.generated, tier.exits, tier.again)).collect();
-        format!("[{}]", rows.join(","))
-    }
-
-    /// A call of a function that has no code for it: none at all, or none for where the call went.
-    #[inline(never)]
-    fn interpret(&mut self, model: &Model, fid: usize, t: f64, slots: &mut [f64], y: &mut [f64], out: &mut [f64]) -> f64 {
-        let before = self.interp.ran;
-        let value = self.interp.call(model, fid, t, slots, y, out);
-        let ran = self.interp.ran - before;
-        let tier = &mut self.tiers[fid];
-        if !std::mem::replace(&mut tier.called, true) {
-            // a first call is often not like the others (it sets things up): what it reached is no
-            // guide and it is not counted, but the function is asked for, in case all of it is cheap
-            // enough to generate on the strength of being used
-            self.interp.take(fid);
-            self.ask(fid);
-        } else {
-            tier.lost += ran;
-            tier.total += ran;
-            tier.calls += 1;
-            if tier.lost >= tier.next && tier.state == State::Idle {
-                let window = self.interp.take(fid);
-                self.tiers[fid].windows.push(window);
-                self.ask(fid);
-            }
-        }
-        value
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl crate::sim::Exec for Tiered {
-    /// A run pauses at the next row when functions wait for the host: a row's time is one the run
-    /// stops at anyway, so a run paused there records exactly what a run in one piece does.
-    fn pause(&self) -> bool { !self.waiting.is_empty() }
-
-    #[inline]
-    fn call(&mut self, model: &Model, fid: usize, t: f64, slots: &mut [f64], y: &mut [f64], out: &mut [f64]) -> f64 {
-        match self.code[fid] {
-            Code::All(function) => unsafe { function(slots.as_mut_ptr(), y.as_mut_ptr(), out.as_mut_ptr(), t) },
-            Code::Parts(function) => {
-                let value = unsafe { function(slots.as_mut_ptr(), y.as_mut_ptr(), out.as_mut_ptr(), t) };
-                if unsafe { LEFT } == 0 { return value; }
-                unsafe { LEFT = 0; }
-                let before = self.interp.ran;
-                let value = self.interpret(model, fid, t, slots, y, out);
-                self.tiers[fid].exits += 1;
-                self.tiers[fid].again += self.interp.ran - before;
-                value
-            }
-            Code::None => self.interpret(model, fid, t, slots, y, out),
-        }
-    }
 }

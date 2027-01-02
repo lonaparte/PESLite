@@ -2,6 +2,7 @@
 /output/
 /kernel/target/
 /kernel/target-wasm/
+/kernel/math/target/
 __pycache__/
 build/
 dist/

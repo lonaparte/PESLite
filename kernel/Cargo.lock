@@ -340,6 +340,16 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "libm",
+ "peslite-kernel-prep",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "peslite-kernel-prep"
+version = "0.1.0"
+dependencies = [
+ "libm",
  "serde",
  "serde_json",
 ]

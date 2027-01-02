@@ -16,6 +16,11 @@ libm = "0.2.16"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
+# The browser's kernel has most of itself as a package of its own (src/prep.rs), built for size
+# by the `web` profile below; the interpreter, the executor and what the host calls are built for speed.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+peslite-kernel-prep = { path = "prep" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -28,3 +33,14 @@ debug = false
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# web/build.sh
+[profile.web]
+inherits = "release"
+# Without the functions' names (about a tenth of the module): a page shows no use of them; the
+# kernel's own messages name what stopped. For names in a browser's profiler or stack traces:
+# CARGO_PROFILE_WEB_STRIP=none.
+strip = "symbols"
+
+[profile.web.package.peslite-kernel-prep]
+opt-level = "s"

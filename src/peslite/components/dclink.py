@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import field
 from typing import Any, Literal
 
+import numpy as np
+
 from ..control.blocks import smoothstep
 from ..solver.model import record_type
 from .passive import Capacitor
@@ -102,6 +104,15 @@ class DCLink(Capacitor):
         gain = 1.0 if self.ramp is None else self.ramp(t)
         return gain * source.current + self.k_dc * (self.u_ref - voltage)
 
+    def _source_current(self, t: Any) -> Any:
+        """The source's current into the link: none while the link is tripped. A value, where the link is
+        simulated; where its equations are traced (the C++ export), a choice the program makes while it runs, so
+        that tracing does not follow each link's trip as a branch of its own (one branch per link made the
+        export's work double with every converter)."""
+        if isinstance(self.tripped, (bool, np.bool_)):
+            return 0.0 if self.tripped else self.current_profile(t, self.state.u_C)
+        return np.where(self.tripped, 0.0, self.current_profile(t, self.state.u_C))
+
     def open_breaker(self) -> None:
         """Disconnect the supply while retaining the passive DC link."""
         self.tripped = True
@@ -153,11 +164,7 @@ class DCLink(Capacitor):
         elif source is not None:
             source.declare(
                 nb, node,
-                nb.function(
-                    lambda t: 0.0 if self.tripped
-                    else self.current_profile(t, self.state.u_C),
-                    states=("u_C",),
-                ),
+                nb.function(self._source_current, states=("u_C",)),
             )
         nb.supplies(self)
 

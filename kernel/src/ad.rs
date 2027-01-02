@@ -4,14 +4,16 @@
 //! output space. Three things are derived from its instructions, each an ordinary `Function` that
 //! both executors run once it has been appended to `model.functions`:
 //!
-//! * [`jvp`]: the function and one Jacobian-vector product in one pass. The state space holds
-//!   `[y (n_in), seed (n_in)]` and the output space `[f (n_out), J·seed (n_out)]`.
+//! * the product function (`Mode::Jvp`, made by [`Jacobian::new`]): the function and one
+//!   Jacobian-vector product in one pass. The state space holds `[y (n_in), seed (n_in)]` and
+//!   the output space `[f (n_out), J·seed (n_out)]`.
 //! * [`jacobian`]: the function and every structurally non-zero Jacobian entry in one pass. The
 //!   state space holds `[y (n_in)]` and the output space `[f (n_out), values (non-zeros)]`, the
 //!   values in the row-compressed order of the returned [`Pattern`]. Each register carries one
 //!   tangent per state it can depend on, so no seed and no colouring is needed.
 //! * [`pattern`] and [`colour`]: which output can depend on which state, and a grouping of the
-//!   columns so that the whole Jacobian comes out of as many `jvp` runs as there are groups.
+//!   columns so that the whole Jacobian comes out of as many runs of the product function as
+//!   there are groups.
 //!
 //! Registers are mutable, so every analysis here is per register over the whole function (a
 //! register's set is the union over all its assignments). Control flow is copied unchanged: the
@@ -64,7 +66,7 @@ fn shape(i: &Ins) -> Result<Shape, String> {
     match i.op as i64 {
         CONST => s.fd[0] = a,
         BCONST => s.bd = a,
-        MOV | NEG | ABS | SQRT | SIN | COS | TAN | EXP | LOG | ATAN | ASIN | ACOS | SINH | COSH | TANH | LOG10 => {
+        MOV | NEG | ABS | SQRT | SIN | COS | TAN | EXP | EXPM1 | LOG | ATAN | ASIN | ACOS | SINH | COSH | TANH | LOG10 => {
             s.fd[0] = a;
             s.fs[0] = b;
             s.smooth = true;
@@ -171,7 +173,11 @@ struct Vars {
 }
 
 impl Vars {
-    fn new(function: &Function, n_in: usize, n_out: usize) -> Result<Vars, String> {
+    fn new(function: &Function, n_in: usize, n_out: usize) -> Result<Vars, String> { Vars::with(function, n_in, n_out, true) }
+
+    /// As `new`; without `slot_cells` the slots the function writes get no variable: their
+    /// tangents then live in memory beside the slots, not in registers.
+    fn with(function: &Function, n_in: usize, n_out: usize, slot_cells: bool) -> Result<Vars, String> {
         let name = &function.name;
         let mut vars = Vars { nf: function.nf, nb: function.nb, n_in, n_out, slot: Default::default(), count: function.nf + function.nb + n_out + n_in };
         let limit = |space: i32| if space == STATE { n_in } else { n_out };
@@ -184,13 +190,7 @@ impl Vars {
             for r in s.bs.iter().chain([&s.bd]) {
                 if *r >= function.nb as i32 { return Err(format!("{name}: bool register {r} outside {}", function.nb)); }
             }
-            let (space, first, length) = match s.kind {
-                Kind::Load => (i.b, i.c, 1),
-                Kind::Store => (i.a, i.b, 1),
-                Kind::LoadX => (i.b, i.c, i.d),
-                Kind::StoreX => (i.a, i.b, i.c),
-                _ => continue,
-            };
+            let Some((_, space, first, length)) = i.site() else { continue };
             if !(SLOTS..=OUT).contains(&space) || first < 0 || length < 0 {
                 return Err(format!("{name}: {} with space {space}, index {first}, length {length}", name_of(i.op)));
             }
@@ -198,7 +198,7 @@ impl Vars {
                 return Err(format!("{name}: {} reaches {} index {}, but the function is differentiated with {} {} values",
                                    name_of(i.op), what(space), first + length - 1, limit(space), what(space)));
             }
-            if space == SLOTS && matches!(s.kind, Kind::Store | Kind::StoreX) {
+            if slot_cells && space == SLOTS && matches!(s.kind, Kind::Store | Kind::StoreX) {
                 for index in first..first + length {
                     let next = vars.count;
                     if let std::collections::hash_map::Entry::Vacant(entry) = vars.slot.entry(index as usize) {
@@ -227,12 +227,33 @@ impl Vars {
 // ------------------------------------------------------------------------------------------------
 // dependence on the states
 
+/// Whether the slots a function reads count as something its values depend on, and how.
+#[derive(Clone, Copy, PartialEq)]
+enum Slots {
+    /// slots are constants
+    Fixed,
+    /// one member, after the states and the time, for "some slot"
+    Any,
+    /// a member per slot, after the states and the time; the count of slots
+    Each(usize),
+}
+
 /// For every variable, the states its value can depend on. With `through_conditions` this is any
 /// dependence (data, and control through IF / BRIF / RET); without, only dependence that carries a
 /// derivative. With `time`, member `n_in` of a set says the value can depend on the time parameter.
 fn dependence(function: &Function, vars: &Vars, through_conditions: bool, time: bool) -> Result<Sets, String> {
+    dependence_on(function, vars, through_conditions, time, Slots::Fixed)
+}
+
+/// As `dependence`, with the slots the function reads as members too (see `Slots`), after the
+/// states and the member for the time, which is then always there.
+fn dependence_on(function: &Function, vars: &Vars, through_conditions: bool, time: bool, slots: Slots) -> Result<Sets, String> {
     let tc = through_conditions;
-    let mut sets = Sets::new(vars.count, vars.n_in + time as usize);
+    let time = time || slots != Slots::Fixed;
+    let slot_base = vars.n_in + 1;
+    let slot_member = |index: usize| match slots { Slots::Fixed => None, Slots::Any => Some(slot_base), Slots::Each(_) => Some(slot_base + index) };
+    let members = vars.n_in + time as usize + match slots { Slots::Fixed => 0, Slots::Any => 1, Slots::Each(count) => count };
+    let mut sets = Sets::new(vars.count, members);
     if time && !function.params.is_empty() { sets.insert(vars.f(0), vars.n_in); }
     let words = sets.words;
     let name = &function.name;
@@ -305,6 +326,7 @@ fn dependence(function: &Function, vars: &Vars, through_conditions: bool, time: 
                     }
                     for index in first..first + length {
                         if space == STATE { acc[index / 64] |= 1 << (index % 64); }
+                        if space == SLOTS { if let Some(member) = slot_member(index) { acc[member / 64] |= 1 << (member % 64); } }
                         if let Some(cell) = vars.cell(space, index) { or_into(&mut acc, sets.get(cell)); }
                     }
                     changed |= sets.add(vars.f(s.fd[0]), &acc, None);
@@ -350,20 +372,10 @@ impl Pattern {
     }
     pub fn nonzeros(&self) -> usize { self.col.len() }
     pub fn row(&self, i: usize) -> &[usize] { &self.col[self.row_start[i]..self.row_start[i + 1]] }
-    pub fn widest_row(&self) -> usize { (0..self.rows).map(|i| self.row(i).len()).max().unwrap_or(0) }
     pub fn position(&self, i: usize, j: usize) -> Option<usize> {
         self.row(i).binary_search(&j).ok().map(|k| self.row_start[i] + k)
     }
     pub fn contains(&self, i: usize, j: usize) -> bool { self.position(i, j).is_some() }
-    /// Spread row-compressed values into a dense row-major `rows × cols` array.
-    pub fn dense(&self, values: &[f64], dense: &mut [f64]) {
-        dense[..self.rows * self.cols].fill(0.0);
-        for i in 0..self.rows {
-            for p in self.row_start[i]..self.row_start[i + 1] {
-                dense[i * self.cols + self.col[p]] = values[p];
-            }
-        }
-    }
 }
 
 /// Which outputs of `function` can depend on which states. With `through_conditions` the answer
@@ -385,8 +397,6 @@ pub struct Colouring {
     /// the group of each column
     pub colour: Vec<usize>,
     pub count: usize,
-    /// no grouping can have fewer groups than the widest row has entries
-    pub lower_bound: usize,
 }
 
 /// Greedy colouring of the column-intersection graph, the best of four vertex orders.
@@ -458,7 +468,7 @@ pub fn colour(pattern: &Pattern) -> Colouring {
         }
         if count < best.1 { best = (colour, count); }
     }
-    Colouring { colour: best.0, count: best.1, lower_bound: pattern.widest_row() }
+    Colouring { colour: best.0, count: best.1 }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -543,7 +553,13 @@ fn assigned(function: &Function, n_out: usize) -> Result<Assigned, String> {
 // the transform
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode { Jvp, Jacobian }
+enum Mode {
+    Jvp,
+    Jacobian,
+    /// `Jvp` with the time and the slots as inputs too, and the slots, the state and the f64
+    /// result as outputs: see `tangent`. The number of slots.
+    Tangent(usize),
+}
 
 #[derive(Clone, Copy)]
 enum Coef { One, Neg, Mul(usize), NegMul(usize), Div(usize) }
@@ -553,6 +569,8 @@ type Comp = (Option<usize>, Option<usize>, usize);
 
 struct Builder<'a> {
     pool: &'a mut Vec<f64>,
+    /// how many of the constants are the model's own: the ones looked up here are after them
+    given: usize,
     prologue: Vec<Ins>,
     body: Vec<Ins>,
     nf: usize,
@@ -567,23 +585,15 @@ struct Builder<'a> {
     spare: Vec<usize>,
 }
 
-fn ins(op: i64, a: usize, b: usize, c: usize, d: usize, e: usize) -> Ins {
-    Ins { op: op as u8, a: a as i32, b: b as i32, c: c as i32, d: d as i32, e: e as i32, target: 0 }
-}
+fn ins(op: i64, a: usize, b: usize, c: usize, d: usize, e: usize) -> Ins { Ins::new(op, [a, b, c, d, e].map(|v| v as i32)) }
 
 impl Builder<'_> {
     fn reg(&mut self) -> usize { self.nf += 1; self.nf - 1 }
-    fn pool_index(&mut self, value: f64) -> usize {
-        match self.pool.iter().position(|v| v.to_bits() == value.to_bits()) {
-            Some(index) => index,
-            None => { self.pool.push(value); self.pool.len() - 1 }
-        }
-    }
     /// A register that holds `value` for the whole call.
     fn constant(&mut self, value: f64) -> usize {
         if let Some((_, register)) = self.constants.iter().find(|(bits, _)| *bits == value.to_bits()) { return *register; }
         let register = self.reg();
-        let index = self.pool_index(value);
+        let index = crate::model::own_constant(self.pool, self.given, value);
         self.prologue.push(ins(CONST, register, index, 0, 0, 0));
         self.constants.push((value.to_bits(), register));
         register
@@ -711,6 +721,7 @@ impl Builder<'_> {
             COS => { self.op(NEG, p0, p0, 0); (Coef::Mul(p0), Coef::One) }
             TAN => { let one = self.constant(1.0); self.op(MUL, p0, r, r); self.op(ADD, p0, p0, one); (Coef::Mul(p0), Coef::One) }
             EXP => (Coef::Mul(r), Coef::One),
+            EXPM1 => { self.op(EXP, p0, x, 0); (Coef::Mul(p0), Coef::One) }
             LOG => (self.recip(x, k), Coef::One),
             ATAN => { let one = self.constant(1.0); self.op(MUL, p0, x, x); self.op(ADD, p0, p0, one); (self.recip(p0, k), Coef::One) }
             ASIN | ACOS => {
@@ -771,10 +782,6 @@ impl Builder<'_> {
     }
 }
 
-fn operand(i: &mut Ins, k: usize) -> &mut i32 {
-    match k { 0 => &mut i.a, 1 => &mut i.b, 2 => &mut i.c, 3 => &mut i.d, _ => &mut i.e }
-}
-
 /// Remove the copies the transform leaves between registers that are each assigned once: most
 /// tangents of a sparse sum or of a MOV are another register's tangent unchanged, and a tangent
 /// times one is the other factor. `own` is the first register the transform added; `early` marks
@@ -785,18 +792,15 @@ fn forward_copies(code: &mut Vec<Ins>, registers: usize, own: usize, early: &[bo
     let mut writers = vec![0u32; registers];
     if has_parameter { writers[0] += 1; }
     for i in code.iter() {
-        let mut copy = *i;
-        for (k, role) in ROLES[i.op as usize].bytes().enumerate() {
-            if role == b'F' { writers[*operand(&mut copy, k) as usize] += 1; }
-        }
+        for &(k, kind) in i.writes() { if kind == 0 { writers[i.operands()[k as usize] as usize] += 1; } }
     }
     // without loops every read of a register comes after its assignment in program order, so one pass is enough
     let assigned_once = |r: usize| writers[r] == 1 && (r >= own || !early[r]);
     let mut alias: Vec<u32> = (0..registers as u32).collect();
     code.retain_mut(|i| {
-        for (k, role) in ROLES[i.op as usize].bytes().enumerate() {
-            if role == b'f' { let r = operand(i, k); *r = alias[*r as usize] as i32; }
-        }
+        let mut values = i.operands();
+        for &(k, kind) in i.reads() { if kind == 0 { values[k as usize] = alias[values[k as usize] as usize] as i32; } }
+        *i = i.with(values);
         let source = match i.op as i64 {
             MOV => Some(i.b),
             MUL if Some(i.b as usize) == one => Some(i.c),
@@ -821,16 +825,18 @@ struct Derived {
     pattern: Pattern,
 }
 
-fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, mode: Mode) -> Result<Derived, String> {
+fn derive(function: &Function, pool: &mut Vec<f64>, given: usize, n_in: usize, n_out: usize, mode: Mode) -> Result<Derived, String> {
     let name = &function.name;
     let wrap = |e: String| if e.starts_with(name.as_str()) { e } else { format!("{name}: {e}") };
-    let vars = Vars::new(function, n_in, n_out)?;
-    let smooth = dependence(function, &vars, false, false).map_err(wrap)?;
+    // with slots as inputs their tangents are in memory beside them, as the state's are
+    let slot_tangents = match mode { Mode::Tangent(n_slot) => Some(n_slot), _ => None };
+    let vars = Vars::with(function, n_in, n_out, slot_tangents.is_none())?;
+    let smooth = dependence_on(function, &vars, false, false, if slot_tangents.is_some() { Slots::Any } else { Slots::Fixed }).map_err(wrap)?;
     let pattern = Pattern::from_sets(&smooth, &vars);
     let shapes: Vec<Shape> = function.code.iter().map(shape).collect::<Result<_, _>>().map_err(wrap)?;
 
     // `can`: the tangent components a variable can carry. One per state it depends on, or just one (the seed direction).
-    let universe = if mode == Mode::Jvp { 1 } else { n_in };
+    let universe = if mode == Mode::Jacobian { n_in } else { 1 };
     let can = if mode == Mode::Jacobian { smooth.clone() } else {
         let mut one = Sets::new(vars.count, 1);
         for v in 0..vars.count { if !smooth.is_empty(v) { one.insert(v, 0); } }
@@ -839,6 +845,10 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
     };
     // `need`: the components that reach an output (or a written state), found backwards
     let mut need = Sets::new(vars.count, universe);
+    if slot_tangents.is_some() && function.ret_kind == 1 {
+        let all = can.get(vars.f(function.ret as i32)).to_vec();
+        need.add(vars.f(function.ret as i32), &all, None);
+    }
     loop {
         let mut changed = false;
         for (i, s) in function.code.iter().zip(&shapes).rev() {
@@ -860,7 +870,7 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
                 Kind::Store | Kind::StoreX => {
                     let (space, first, length) = if s.kind == Kind::Store { (i.a, i.b as usize, 1) } else { (i.a, i.b as usize, i.c as usize) };
                     let value = vars.f(s.fs[0]);
-                    if space == SLOTS {
+                    if space == SLOTS && slot_tangents.is_none() {
                         for index in first..first + length {
                             let wanted = need.get(vars.cell(space, index).unwrap()).to_vec();
                             changed |= need.add(value, &wanted, Some(can.get(value)));
@@ -876,9 +886,9 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
         if !changed { break; }
     }
     // tangent registers: one per variable and component that is both possible and needed
-    let mut b = Builder { pool, prologue: Vec::new(), body: Vec::new(), nf: function.nf, nb: function.nb + 1, constants: Vec::new(),
+    let mut b = Builder { given: given.min(pool.len()), pool, prologue: Vec::new(), body: Vec::new(), nf: function.nf, nb: function.nb + 1, constants: Vec::new(),
                           zero_index: 0, p: [0; 3], l: [0; 2], r: [0; 2], cb: function.nb, spare: Vec::new() };
-    b.zero_index = b.pool_index(0.0);
+    b.zero_index = crate::model::own_constant(b.pool, b.given, 0.0);
     b.p = [b.reg(), b.reg(), b.reg()];
     b.l = [b.reg(), b.reg()];
     b.r = [b.reg(), b.reg()];
@@ -900,8 +910,15 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
 
     let jacobian = mode == Mode::Jacobian;
     let refuse = |i: &Ins, why: &str| -> String { format!("{name}: cannot differentiate {} ({why})", name_of(i.op)) };
+    // The tangent of an f64 result is stored where the function ends. So that every way out comes
+    // by there, the body is one block and a RET inside it leaves that block.
+    let result_tangent = slot_tangents.filter(|_| function.ret_kind == 1);
+    let mut depth = 0usize;
     for (i, s) in function.code.iter().zip(&shapes) {
         match s.kind {
+            Kind::Open => { depth += 1; b.body.push(*i); }
+            Kind::End => { depth = depth.saturating_sub(1); b.body.push(*i); }
+            Kind::Ret if result_tangent.is_some() => b.body.push(ins(BR, depth, 0, 0, 0, 0)),
             Kind::Pure if i.op as i64 == SINCOS => {
                 let (d1, d2, x) = (i.a as usize, i.b as usize, i.c as usize);
                 let (t1, t2) = (tan[d1].clone(), tan[d2].clone());
@@ -977,6 +994,8 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
                     let dt = first[d] + k;
                     if space == STATE && !jacobian {
                         b.body.push(ins(LOAD, dt, STATE as usize, n_in + index, 0, 0));
+                    } else if let (SLOTS, Some(n_slot)) = (space, slot_tangents) {
+                        b.body.push(ins(LOAD, dt, SLOTS as usize, n_slot + index, 0, 0));
                     } else if space == STATE {
                         if *component as usize == index { let one = b.constant(1.0); b.op(MOV, dt, one, 0); } else { b.zero(dt); }
                     } else {
@@ -992,6 +1011,10 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
                     let source = match at(value, seed) { Some(t) => t, None => b.constant(0.0) };
                     b.body.push(ins(STORE, STATE as usize, n_in + index, source, 0, 0));
                     continue;
+                }
+                if let (SLOTS, Some(n_slot)) = (space, slot_tangents) {
+                    let source = match at(value, seed) { Some(t) => t, None => b.constant(0.0) };
+                    b.body.push(ins(STORE, SLOTS as usize, n_slot + index, source, 0, 0));
                 }
                 if space == OUT && !jacobian {
                     let source = match at(value, seed) { Some(t) => t, None => b.constant(0.0) };
@@ -1011,7 +1034,11 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
             }
             Kind::LoadX => {
                 let (d, space, base, length, index) = (i.a as usize, i.b, i.c as usize, i.d as usize, i.e as usize);
-                if space != STATE {
+                if let (SLOTS, Some(n_slot)) = (space, slot_tangents) {
+                    // before the instruction itself, which may overwrite its index register
+                    if !tan[d].is_empty() { b.body.push(ins(LOADX, first[d], SLOTS as usize, n_slot + base, length, index)); }
+                    b.body.push(*i);
+                } else if space != STATE {
                     if (base..base + length).any(|k| vars.cell(space, k).is_some_and(|cell| !tan[cell].is_empty())) {
                         return Err(refuse(i, "it reads, with a computed index, cells that the function has written state-dependent values to"));
                     }
@@ -1041,12 +1068,13 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
                 if (base..base + length).any(|k| space != STATE && vars.cell(space, k).is_some_and(|cell| !tan[cell].is_empty())) {
                     return Err(refuse(i, "it writes, with a computed index, cells whose state-dependent values the function reads back"));
                 }
-                if space == SLOTS {
+                if space == SLOTS && slot_tangents.is_none() {
                     b.body.push(*i);
                 } else if !jacobian {
                     let source = match at(value, seed) { Some(t) => t, None => b.constant(0.0) };
                     b.body.push(*i);
-                    b.body.push(ins(STOREX, space as usize, (if space == STATE { n_in } else { n_out }) + base, length, index, source));
+                    let shift = match space { STATE => n_in, OUT => n_out, _ => slot_tangents.unwrap() };
+                    b.body.push(ins(STOREX, space as usize, shift + base, length, index, source));
                 } else {
                     if space == STATE { return Err(refuse(i, "the function writes the state, which the one-pass Jacobian does not support")); }
                     if (base..base + length).any(|k| !pattern.row(k).is_empty()) {
@@ -1075,34 +1103,81 @@ fn derive(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize, m
             b.prologue.push(ins(STORE, OUT as usize, n_out + index, zero, 0, 0));
         }
     }
+    if let Some(n_slot) = slot_tangents {
+        // the seed of the time, after the zeros above
+        if !function.params.is_empty() {
+            if let Some(register) = at(vars.f(0), seed) { b.prologue.push(ins(LOAD, register, SLOTS as usize, 2 * n_slot, 0, 0)); }
+        }
+    }
     let mut code = std::mem::take(&mut b.prologue);
+    if let Some(n_slot) = result_tangent {
+        code.push(ins(BLOCK, 0, 0, 0, 0, 0));
+        code.append(&mut b.body);
+        code.push(ins(END, 0, 0, 0, 0, 0));
+        let source = match at(vars.f(function.ret as i32), seed) { Some(t) => t, None => zero };
+        code.push(ins(STORE, SLOTS as usize, 2 * n_slot + 1, source, 0, 0));
+    }
     code.append(&mut b.body);
     let one = b.constants.iter().find(|(bits, _)| *bits == 1.0f64.to_bits()).map(|(_, register)| *register);
     forward_copies(&mut code, b.nf, function.nf, &facts.read_early, !function.params.is_empty(), one);
-    let derived_name = format!("{name}.{}", if jacobian { "jacobian" } else { "jvp" });
+    let derived_name = format!("{name}.{}", match mode { Mode::Jacobian => "jacobian", Mode::Jvp => "jvp", Mode::Tangent(_) => "tangent" });
     link(&derived_name, &mut code)?;
     Ok(Derived {
-        function: Function { name: derived_name, params: function.params.clone(), nf: b.nf, nv: 0, nb: b.nb, ret_kind: function.ret_kind, ret: function.ret, code },
+        function: Function { name: derived_name, params: function.params.clone(), nf: b.nf, nv: 0, made: false, nb: b.nb, ret_kind: function.ret_kind, ret: function.ret, code },
         pattern,
     })
-}
-
-/// The function and a Jacobian-vector product in one pass: the result reads `[y (n_in), seed (n_in)]`
-/// from the state space and writes `[f (n_out), J·seed (n_out)]` to the output space. Constants the
-/// rules need are appended to `pool`. A function that writes the state writes the tangent of what it
-/// wrote over the seed. LOADX and STOREX are differentiated when they address the state or the
-/// output, and when they address slots that carry no tangent; otherwise this returns an error.
-pub fn jvp(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize) -> Result<Function, String> {
-    Ok(derive(function, pool, n_in, n_out, Mode::Jvp)?.function)
 }
 
 /// The function and its whole Jacobian in one pass: the result reads `[y (n_in)]` from the state
 /// space and writes `[f (n_out), values]` to the output space, the values being the entries of the
 /// returned pattern in row-compressed order. Errors on a function that writes the state or stores
 /// a state-dependent output through a computed index.
-pub fn jacobian(function: &Function, pool: &mut Vec<f64>, n_in: usize, n_out: usize) -> Result<(Function, Pattern), String> {
-    let derived = derive(function, pool, n_in, n_out, Mode::Jacobian)?;
+pub fn jacobian(function: &Function, pool: &mut Vec<f64>, given: usize, n_in: usize, n_out: usize) -> Result<(Function, Pattern), String> {
+    let derived = derive(function, pool, given, n_in, n_out, Mode::Jacobian)?;
     Ok((derived.function, derived.pattern))
+}
+
+/// The function and its tangent for one direction in everything it reads and writes, in one pass:
+/// the time, the state, the slots, the output and an f64 result. The derived function reads
+/// `[y (n_state), seed (n_state)]` from the state space and `[slots (n_slot), seed (n_slot), seed
+/// of the time]` from the slots, and writes the tangent of whatever the function writes beside it:
+/// of a slot at `n_slot + index`, of a state at `n_state + index`, of an output at `n_out +
+/// index`, and of an f64 result at slot `2 n_slot + 1`. What the function leaves alone keeps its
+/// seed, so the three memories after the call are the tangent of the model's memories after it.
+/// Values and control flow are those of the function itself, bit for bit.
+pub fn tangent(function: &Function, pool: &mut Vec<f64>, given: usize, n_state: usize, n_out: usize, n_slot: usize) -> Result<Function, String> {
+    Ok(derive(function, pool, given, n_state, n_out, Mode::Tangent(n_slot))?.function)
+}
+
+/// Something a function writes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Cell { Slot(usize), State(usize), Out(usize), Result }
+
+/// What each thing a function writes can depend on through arithmetic (the dependence a
+/// derivative follows; conditions are not followed).
+pub struct Flow {
+    n_state: usize,
+    /// per cell the function writes: the members its value can depend on. A member is a state
+    /// (`0..n_state`), the time (`n_state`) or a slot (after those).
+    pub writes: Vec<(Cell, Vec<u32>)>,
+}
+
+impl Flow {
+    /// The slot a member stands for, if it is one.
+    pub fn slot(&self, member: u32) -> Option<usize> { (member as usize).checked_sub(self.n_state + 1) }
+}
+
+/// The flow of one function with `n_state` states, `n_out` outputs and `n_slot` slots.
+pub fn flow(function: &Function, n_state: usize, n_out: usize, n_slot: usize) -> Result<Flow, String> {
+    let vars = Vars::new(function, n_state, n_out)?;
+    let sets = dependence_on(function, &vars, false, false, Slots::Each(n_slot))?;
+    let mut writes: Vec<(Cell, Vec<u32>)> = vars.slot.iter().map(|(&slot, &variable)| (Cell::Slot(slot), sets.members(variable))).collect();
+    writes.extend((0..n_state).map(|j| (Cell::State(j), sets.members(vars.state(j)))));
+    writes.extend((0..n_out).map(|i| (Cell::Out(i), sets.members(vars.out(i)))));
+    if function.ret_kind == 1 { writes.push((Cell::Result, sets.members(vars.f(function.ret as i32)))); }
+    writes.retain(|(_, members)| !members.is_empty());
+    writes.sort();
+    Ok(Flow { n_state, writes })
 }
 
 /// What an output of a function can vary with, besides the slots.
@@ -1132,86 +1207,71 @@ pub fn varies(function: &Function, n_in: usize, n_out: usize) -> Result<Vec<Vari
 // ------------------------------------------------------------------------------------------------
 // a function's Jacobian, ready to evaluate
 
-/// The derivative functions of one model function and the buffers to run them. Create it before
-/// the executors: it appends functions to the model.
+/// The Jacobian of one model function by column groups, for a function whose whole Jacobian
+/// cannot be had in one pass: its product function and the buffers to run it. Create it before
+/// the executors: it appends the function to the model.
 pub struct Jacobian {
-    pub n_in: usize,
-    pub n_out: usize,
-    /// the function that was differentiated
-    pub fid: usize,
-    /// its `jvp`
+    n_in: usize,
+    n_out: usize,
+    /// the product function: reads `[y (n_in), seed (n_in)]` from the state space and writes
+    /// `[f (n_out), J·seed (n_out)]` to the output space. A function that writes the state
+    /// writes the tangent of what it wrote over the seed.
     pub jvp_fid: usize,
-    /// its one-pass `jacobian`, or why there is none
-    pub jacobian_fid: Result<usize, String>,
-    /// every way an output can depend on a state: the layout of `compressed` and `by_columns`
+    /// every way an output can depend on a state: the layout of `compressed`
     pub pattern: Pattern,
-    /// the entries a derivative can be non-zero in, a subset of `pattern`: the layout of `one_pass`
-    pub smooth: Pattern,
-    /// the column groups of `pattern`
-    pub colouring: Colouring,
-    /// per entry of `smooth`: what its value can vary with (empty when there is no one-pass function)
-    pub entry_varies: Vec<Varies>,
     seeds: Vec<f64>,
-    /// per group, and per column: (row, position in the values)
+    /// per group: (row, position in the values)
     by_colour: Vec<Vec<(u32, u32)>>,
-    by_column: Vec<Vec<(u32, u32)>>,
     point: Vec<f64>,
     out: Vec<f64>,
     values: Vec<f64>,
-    wide: Vec<f64>,
 }
 
 impl Jacobian {
     /// Differentiate `model.functions[fid]` as a function of `n_in` states with `n_out` outputs.
+    /// Constants the rules need are appended to the model's. LOADX and STOREX are differentiated
+    /// when they address the state or the output, and when they address slots that carry no
+    /// tangent; otherwise this returns an error.
     pub fn new(model: &mut Model, fid: usize, n_in: usize, n_out: usize) -> Result<Jacobian, String> {
         let function = &model.functions[fid];
         let pattern = pattern(function, n_in, n_out, true)?;
+        crate::par::mark("stiff: pattern");
         let colouring = colour(&pattern);
-        let derived = derive(function, &mut model.pool, n_in, n_out, Mode::Jvp)?;
-        let one_pass = jacobian(function, &mut model.pool, n_in, n_out);
-        let smooth = derived.pattern;
-        let jvp_fid = model.functions.len();
+        crate::par::mark("stiff: colouring");
+        let derived = derive(function, &mut model.pool, model.given, n_in, n_out, Mode::Jvp)?;
+        crate::par::mark("stiff: product function");
         model.functions.push(derived.function);
-        let mut entry_varies = Vec::new();
-        if let Ok((function, _)) = &one_pass { entry_varies = varies(function, n_in, n_out + smooth.nonzeros())?.split_off(n_out); }
-        debug_assert!(one_pass.is_err() || entry_varies.len() == smooth.nonzeros());
-        let jacobian_fid = one_pass.map(|(function, _)| { model.functions.push(function); model.functions.len() - 1 });
         let mut seeds = vec![0.0; colouring.count * n_in];
         let mut by_colour = vec![Vec::new(); colouring.count];
-        let mut by_column = vec![Vec::new(); n_in];
         for j in 0..n_in { seeds[colouring.colour[j] * n_in + j] = 1.0; }
         for i in 0..n_out {
-            for p in pattern.row_start[i]..pattern.row_start[i + 1] {
-                let j = pattern.col[p];
-                by_colour[colouring.colour[j]].push((i as u32, p as u32));
-                by_column[j].push((i as u32, p as u32));
-            }
+            for p in pattern.row_start[i]..pattern.row_start[i + 1] { by_colour[colouring.colour[pattern.col[p]]].push((i as u32, p as u32)); }
         }
         Ok(Jacobian {
-            n_in, n_out, fid, jvp_fid, jacobian_fid, seeds, by_colour, by_column,
-            point: vec![0.0; 2 * n_in], out: vec![0.0; 2 * n_out], values: vec![0.0; pattern.nonzeros()], wide: vec![0.0; n_out + smooth.nonzeros()],
-            pattern, smooth, colouring, entry_varies,
+            n_in, n_out, jvp_fid: model.functions.len() - 1, seeds, by_colour,
+            point: vec![0.0; 2 * n_in], out: vec![0.0; 2 * n_out], values: vec![0.0; pattern.nonzeros()], pattern,
         })
     }
 
-    /// The Jacobian of the model's `evaluate` with respect to the state.
-    pub fn of_evaluate(model: &mut Model) -> Result<Jacobian, String> {
-        let (fid, n) = (model.entry.evaluate, model.n_state);
-        Jacobian::new(model, fid, n, n)
+    /// What the stiffness engine needs of `evaluate` where its whole Jacobian can be had in one
+    /// pass: that function (added to the model), its pattern, and which entries vary. None where
+    /// it cannot be, with the model as it was: `new` then says whether the function can be
+    /// differentiated at all.
+    pub fn in_one_pass(model: &mut Model) -> Result<Option<(usize, Pattern, Vec<Varies>)>, String> {
+        let (function, n) = (&model.functions[model.entry.evaluate], model.n_state);
+        let constants = model.pool.len();
+        let Ok((derived, smooth)) = jacobian(function, &mut model.pool, model.given, n, n) else {
+            model.pool.truncate(constants);
+            return Ok(None);
+        };
+        crate::par::mark("stiff: Jacobian function");
+        let entry_varies = varies(&derived, n, n + smooth.nonzeros())?.split_off(n);
+        model.functions.push(derived);
+        Ok(Some((model.functions.len() - 1, smooth, entry_varies)))
     }
 
-    /// `f(t, y)` into `value` and `J(t, y)·seed` into `product`, with one run of the jvp function.
-    #[allow(clippy::too_many_arguments)]
-    pub fn jvp<E: Exec>(&mut self, model: &Model, exec: &mut E, t: f64, slots: &mut [f64], y: &[f64], seed: &[f64], value: &mut [f64], product: &mut [f64]) {
-        let (n_in, n_out) = (self.n_in, self.n_out);
-        self.point[..n_in].copy_from_slice(&y[..n_in]);
-        self.point[n_in..].copy_from_slice(&seed[..n_in]);
-        exec.call(model, self.jvp_fid, t, slots, &mut self.point, &mut self.out);
-        value[..n_out].copy_from_slice(&self.out[..n_out]);
-        product[..n_out].copy_from_slice(&self.out[n_out..]);
-    }
-
-    /// The Jacobian from one jvp run per column group; values in the order of `self.pattern`.
+    /// The Jacobian from one run of the product function per column group; values in the order
+    /// of `self.pattern`.
     pub fn compressed<E: Exec>(&mut self, model: &Model, exec: &mut E, t: f64, slots: &mut [f64], y: &[f64]) -> &[f64] {
         let (n_in, n_out) = (self.n_in, self.n_out);
         self.point[..n_in].copy_from_slice(&y[..n_in]);
@@ -1222,35 +1282,8 @@ impl Jacobian {
         }
         &self.values
     }
-
-    /// The Jacobian from one jvp run per state; values in the order of `self.pattern`.
-    pub fn by_columns<E: Exec>(&mut self, model: &Model, exec: &mut E, t: f64, slots: &mut [f64], y: &[f64]) -> &[f64] {
-        let (n_in, n_out) = (self.n_in, self.n_out);
-        self.point[..n_in].copy_from_slice(&y[..n_in]);
-        self.point[n_in..].fill(0.0);
-        for (j, entries) in self.by_column.iter().enumerate() {
-            self.point[n_in + j] = 1.0;
-            exec.call(model, self.jvp_fid, t, slots, &mut self.point, &mut self.out);
-            self.point[n_in + j] = 0.0;
-            for &(row, position) in entries { self.values[position as usize] = self.out[n_out + row as usize]; }
-        }
-        &self.values
-    }
-
-    /// The Jacobian from one run of the one-pass function; values in the order of `self.smooth`.
-    /// Panics when there is no such function (`jacobian_fid` says why).
-    pub fn one_pass<E: Exec>(&mut self, model: &Model, exec: &mut E, t: f64, slots: &mut [f64], y: &[f64]) -> &[f64] {
-        let fid = *self.jacobian_fid.as_ref().expect("one-pass Jacobian");
-        self.point[..self.n_in].copy_from_slice(&y[..self.n_in]);
-        exec.call(model, fid, t, slots, &mut self.point, &mut self.wide);
-        &self.wide[self.n_out..]
-    }
-
-    /// `f(t, y)` as computed by the latest `compressed`, `by_columns` or `jvp` call.
-    pub fn value(&self) -> &[f64] { &self.out[..self.n_out] }
-    /// `f(t, y)` as computed by the latest `one_pass` call.
-    pub fn one_pass_value(&self) -> &[f64] { &self.wide[..self.n_out] }
 }
 
 #[cfg(test)]
+#[path = "ad/tests.rs"] // (said in full: this file is named by its path in `prep.rs`, and its modules are then looked for beside it)
 mod tests;

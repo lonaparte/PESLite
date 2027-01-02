@@ -10,13 +10,12 @@
 //! and from the interpreter's count (`decide`); no size decides anything. Both back ends decide
 //! here and differ only in how they make code.
 
-use crate::model::{link, Function, Ins};
+use crate::model::{control, link, Function, Ins};
 use crate::ops::*;
 
-fn operands(i: &Ins) -> [i32; 5] { [i.a, i.b, i.c, i.d, i.e] }
-
-/// Whether an instruction decides where control goes next. The instruction after one starts a "part".
-pub fn control(op: i64) -> bool { matches!(op, IF | ELSE | END | BLOCK | LOOP | BR | BRIF | RET) }
+/// Whether a part starts at `pc`: control arrives at a part from the control instruction before
+/// it; after a BR or RET it does not arrive at all.
+fn starts_part(code: &[Ins], pc: usize) -> bool { pc == 0 || (control(code[pc - 1].op as i64) && !matches!(code[pc - 1].op as i64, BR | RET)) }
 
 /// What has to be put back in memory before a call can be run again from its start.
 ///
@@ -51,6 +50,8 @@ impl Again {
             STORE => store(i.a, i.b),
             VSTORE => { store(i.a, i.b); store(i.a, i.b + 1); }
             STOREX => if self.looped || (i.b..i.b + i.c).any(|index| self.read.contains(&(i.a, index))) { self.possible = false; }
+            // what the host did cannot be undone, and a second run would call it again
+            CALL => self.possible = false,
             IF => self.open.push((false, Some(i.target as usize - 1))),
             ELSE => if let Some(arm) = self.open.last_mut() { arm.1 = Some(i.target as usize - 1); }
             BLOCK => self.open.push((false, None)),
@@ -81,9 +82,7 @@ pub fn cut(function: &Function, reached: &[u8]) -> Function {
     let mut again = Again { possible: true, read: Default::default(), back: Vec::new(), looped: false, open: Vec::new(), loops: 0 };
     let mut pc = 0;
     while pc < code.len() && again.possible {
-        // control arrives at a part from the control instruction before it; after a BR or RET it does not arrive at all
-        let starts_part = pc == 0 || (control(code[pc - 1].op as i64) && !matches!(code[pc - 1].op as i64, BR | RET));
-        if starts_part && reached.get(pc).copied().unwrap_or(0) == 0 {
+        if starts_part(code, pc) && reached.get(pc).copied().unwrap_or(0) == 0 {
             // Where the arm ends that the part is in. For the arm of an IF that is known, and
             // nothing of the part is looked at: cutting costs what is kept, not what is left out.
             let end = match again.open.last() {
@@ -118,7 +117,7 @@ pub fn cut(function: &Function, reached: &[u8]) -> Function {
     // the places are read at the start into registers after the function's own
     let back = &again.back[..parts.last().map_or(0, |part| part.2)];
     let saved = |place: usize| (function.nf + place) as i32;
-    let ins = |op: i64, a: i32, b: i32, c: i32| Ins { op: op as u8, a, b, c, d: 0, e: 0, target: 0 };
+    let ins = |op: i64, a: i32, b: i32, c: i32| Ins::new(op, [a, b, c, 0, 0]);
     let mut short: Vec<Ins> = back.iter().enumerate().map(|(k, &(space, index))| ins(LOAD, saved(k), space, index)).collect();
     let (mut next, mut pc) = (0, 0);
     while pc < code.len() {
@@ -137,23 +136,22 @@ pub fn cut(function: &Function, reached: &[u8]) -> Function {
     // parameters are the first of their kind and stay so.
     let reals = function.params.iter().filter(|&&p| p != b'b').count() as i32;
     let mut named = [(0..reals).collect::<Vec<i32>>(), (0..function.params.len() as i32 - reals).collect(), Vec::new()];
-    let kind = |role: u8| match role { b'F' | b'f' => Some(0), b'B' | b'b' => Some(1), b'V' | b'v' => Some(2), _ => None };
     for i in &short {
-        for (role, r) in ROLES[i.op as usize].bytes().zip(operands(i)) { if let Some(kind) = kind(role) { named[kind].push(r); } }
+        for &(k, kind) in i.reads().iter().chain(i.writes()) { named[kind as usize].push(i.operands()[k as usize]); }
     }
     if function.ret_kind > 0 { named[function.ret_kind as usize - 1].push(function.ret as i32); }
     for registers in &mut named { registers.sort_unstable(); registers.dedup(); }
     let rename = |kind: usize, r: i32| named[kind].binary_search(&r).expect("a register that is named") as i32;
     for i in short.iter_mut() {
-        let mut values = operands(i);
-        for (k, role) in ROLES[i.op as usize].bytes().enumerate() { if let Some(kind) = kind(role) { values[k] = rename(kind, values[k]); } }
-        *i = Ins { op: i.op, a: values[0], b: values[1], c: values[2], d: values[3], e: values[4], target: 0 };
+        let mut values = i.operands();
+        for &(k, kind) in i.reads().iter().chain(i.writes()) { values[k as usize] = rename(kind as usize, values[k as usize]); }
+        *i = i.with(values);
     }
     let ret = if function.ret_kind > 0 { rename(function.ret_kind as usize - 1, function.ret as i32) as usize } else { 0 };
     let mut short = Function {
         name: function.name.clone(), params: function.params.clone(),
         nf: named[0].len().max(1), nb: named[1].len().max(1), nv: named[2].len(),
-        ret_kind: function.ret_kind, ret, code: short,
+        ret_kind: function.ret_kind, ret, code: short, made: function.made,
     };
     link(&short.name, &mut short.code).expect("a function cut down keeps the structure of the full one");
     short
@@ -168,6 +166,11 @@ pub struct Rates {
     pub price: Option<f64>,
     /// how long the model has been worked on: loading it, preparing it, running it
     pub elapsed: f64,
+    /// the longest function the price was measured on, in instructions given to the compiler
+    pub longest: usize,
+    /// making the code takes the time of the thread that runs the model: there is no other thread
+    /// to make it, or none that is free
+    pub own: bool,
 }
 
 impl Rates {
@@ -181,7 +184,19 @@ impl Rates {
     /// longer than the model has been worked on in all, so that a wrong guess never more than
     /// doubles what has been spent. Short code is in order almost at once, long code only when
     /// much has gone before; there is no size at which the rule changes.
-    fn ahead(&self, price: f64, size: usize) -> bool { price * size as f64 <= self.elapsed }
+    ///
+    /// The price is what compiling took per instruction for functions up to the longest it was
+    /// measured on. Compiling one function is not linear in its length: a compiler handles the
+    /// state of every register at every construct, and a longer function has more of both, so
+    /// beyond what was measured the time can grow with the square of the length. Where the guess
+    /// takes the running thread's own time (`own`), that is what it is held against: a price that
+    /// says too little there stops the run for the difference, and a guess has nothing to set
+    /// against it. On a thread that would otherwise be idle the same mistake costs processor
+    /// time that nobody waited for, and the price is taken as it is.
+    fn ahead(&self, price: f64, size: usize) -> bool {
+        let beyond = if self.own { (size as f64 / self.longest.max(1) as f64).max(1.0) } else { 1.0 };
+        price * size as f64 * beyond <= self.elapsed
+    }
 }
 
 /// What `decide` found worth compiling.
@@ -235,12 +250,70 @@ pub fn decide(function: &Function, kept: &mut Vec<u8>, windows: &[Vec<u8>], lost
     if let Some(price) = rates.price { if rates.paid(price, size, total) || first && rates.ahead(price, size) { return Some(Code::Whole); } }
     let news = join(kept, windows);
     if news.is_empty() { return None; }
-    let short = cut(function, kept);
-    if rates.price.is_some_and(|price| !rates.paid(price, short.code.len(), lost)) {
-        for place in news { kept[place] = 0; }
-        return None;
+    // A cut that cannot pay is not made. Cutting takes far longer per instruction than
+    // interpreting it did (sets of the places read, registers renumbered, the code linked), so a
+    // look at a function of which a large part has just run once cost several times what that
+    // call had. The cut function has at least the parts that are new, each up to and with the
+    // instruction that ends it: control only comes to a part through the start of every arm
+    // around it, so `cut` keeps every part an interpreter marked. Those are counted in no time,
+    // and the decision is the same as with the cut made.
+    let code = &function.code;
+    let part = |place: usize| code[place..].iter().position(|i| control(i.op as i64)).map_or(code.len() - place, |end| end + 1);
+    let least: usize = news.iter().filter(|&&place| place < code.len() && starts_part(code, place)).map(|&place| part(place)).sum();
+    let pays = |size: usize| rates.price.is_none_or(|price| rates.paid(price, size, lost));
+    let short = pays(least).then(|| cut(function, kept)).filter(|short| pays(short.code.len()));
+    if short.is_none() { for place in news { kept[place] = 0; } }
+    short.map(Code::Parts)
+}
+
+/// One look at a function that was asked for, for both back ends: what to compile of it now, if
+/// anything. `function`: the function, or the form of its class; `set_up`: it is the one that
+/// sets a run up; `work`: `lost` and `total` as `decide` has them; `looked`: asked once the
+/// price is known whether the function has been looked at with it before, and told so that it
+/// has been now. In a test of the exits (`stress`: a seed, another for every look) it is what has
+/// run of the function with parts left out at random, and then the parts that code is cut down
+/// to are given as well, which are not `kept`.
+#[allow(clippy::too_many_arguments)]
+pub fn look(function: &Function, set_up: bool, kept: &mut Vec<u8>, windows: &[Vec<u8>], work: [u64; 2], rates: &Rates, looked: impl FnOnce() -> bool, stress: Option<u64>) -> (Option<Code>, Option<Vec<u8>>) {
+    let Some(seed) = stress else {
+        // (no guess for the function that sets a run up: a run calls it once)
+        let first = rates.price.is_some() && !looked() && !set_up;
+        return (decide(function, kept, windows, work[0], work[1], rates, first), None);
+    };
+    join(kept, windows);
+    let reached = forget(kept, seed);
+    ((!kept.is_empty()).then(|| Code::Parts(cut(function, &reached))), Some(reached))
+}
+
+/// What a look leaves of a function: whether it is settled (its code is all of it, or every
+/// part of it that has an end: it is not asked for again); whether `lost` starts again from
+/// nothing, its code being new; and `next`, when it is asked for again: with no code now, when
+/// the interpreter has done as much again (in a test of the exits, at once).
+pub fn after(code: Option<&Code>, lost: u64, stress: bool) -> (bool, bool, u64) {
+    match code {
+        None => (false, false, if stress { 0 } else { 2 * lost }),
+        Some(Code::Whole) => (true, false, 0),
+        Some(Code::Parts(short)) => (!short.code.iter().any(|i| i.op as i64 == EXIT), true, 0),
     }
-    Some(Code::Parts(short))
+}
+
+/// Which of the functions that wait is decided on while nothing is known of the price; the
+/// others wait until its code has told it. A model with states spends its time in the
+/// derivative, which every step calls several times: that one it is, and what its calls have
+/// run (which is what gets compiled, unasked) is a fair sample of the model's code. A model
+/// without states has no such function: there it is the one called most often, of equals the
+/// one asked for first. `waiting`: the functions in the order they were asked for, each with
+/// how often it has been called.
+pub fn unpriced(states: bool, derivative: usize, mut waiting: impl DoubleEndedIterator<Item = (usize, u64)>) -> Option<usize> {
+    if states { waiting.find(|&(fid, _)| fid == derivative) } else { waiting.rev().max_by_key(|&(_, calls)| calls) }.map(|(fid, _)| fid)
+}
+
+/// The next of a sequence of numbers that look random, for the tests that choose at random.
+pub fn random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let z = (*state ^ (*state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// For a test of the exits: `kept` with parts left out at random (one in two, four, eight or
@@ -248,12 +321,7 @@ pub fn decide(function: &Function, kept: &mut Vec<u8>, windows: &[Vec<u8>], lost
 /// `seed`. Code made from it leaves calls all the time and at all places.
 pub fn forget(kept: &[u8], seed: u64) -> Vec<u8> {
     let mut state = seed;
-    let mut next = move || {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
+    let mut next = move || random(&mut state);
     let one_in = 2 << (next() % 4);
     kept.iter().map(|&mark| if mark != 0 && next() % one_in == 0 { 0 } else { mark }).collect()
 }
@@ -288,14 +356,14 @@ pub fn damage(short: &mut Function, fault: Fault, choose: impl FnOnce(usize) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::interp::Interp;
     use crate::model::Model;
 
     /// A function with nested conditionals, a block left early, a counted loop and all three kinds
     /// of register; memory: slots 0..4 in, state 0..2, out 0..3.
-    fn sample() -> Model {
+    pub(crate) fn sample() -> Model {
         let code: Vec<[i64; 6]> = vec![
             [LOAD, 1, 0, 0, 0, 0],            // f1 = slots[0]
             [LOAD, 2, 0, 1, 0, 0],            // f2 = slots[1]
@@ -371,6 +439,16 @@ mod tests {
         model
     }
 
+    /// The sample with slot 2 read through an index, raised by one and stored, before the first conditional.
+    fn indexed() -> Model {
+        let mut model = sample();
+        let ins = |op: i64, a: i32, b: i32, c: i32, d: i32, e: i32| Ins { op: op as u8, a, b, c, d, e, target: 0 };
+        // f3 is 0 and f4 is 1 there: slots[2 + 0] + 1
+        for (k, i) in [ins(LOADX, 5, 0, 2, 2, 3), ins(ADD, 5, 5, 4, 0, 0), ins(STORE, 0, 2, 5, 0, 0)].into_iter().enumerate() { model.functions[0].code.insert(5 + k, i); }
+        link("f", &mut model.functions[0].code).unwrap();
+        model
+    }
+
     /// The exits of a cut-down function are exactly where control would enter a part that did not run.
     #[test]
     fn exits_where_nothing_ran() {
@@ -412,6 +490,14 @@ mod tests {
         let unknown = early(Ins { op: STOREX as u8, a: 1, b: 0, c: 2, d: 3, e: 4, target: 0 });
         let short = cut(&unknown.functions[0], &reached);
         assert_eq!((exits(&short), short.code.len()), (0, unknown.functions[0].code.len()));
+        // a slot read through an index and then stored: read at the start, stored back before every exit (and stored once by the function)
+        let indexed = indexed();
+        let mut reached = interp.record(0).to_vec();
+        for _ in 0..3 { reached.insert(5, 0); }
+        let short = cut(&indexed.functions[0], &reached);
+        assert_eq!(exits(&short), 4);
+        assert!(short.code[0].op as i64 == LOAD && (short.code[0].b, short.code[0].c) == (0, 2));
+        assert_eq!(short.code.iter().filter(|i| i.op as i64 == STORE && (i.a, i.b) == (0, 2)).count(), 4 + 1);
     }
 
     /// Cut a function down to what some calls reached and run the cut-down function on other
@@ -423,7 +509,7 @@ mod tests {
         let inputs: [[f64; 4]; 6] = [[1.0, 2.0, 0.0, 3.0], [-3.0, 2.0, 0.0, 0.0], [2.0, 1.0, 0.0, 2.0], [2.0, 1.0, 1.0, 5.0], [0.5, 0.5, 0.0, 1.0], [1.0, 2.0, 0.0, 0.0]];
         let (y, out) = ([0.75, -1.5], [9.0, 9.0, 9.0]);
         let (mut taken, mut finished) = (0, 0);
-        for model in [sample(), stored] {
+        for model in [sample(), stored, indexed()] {
             // every choice of calls that came before, as the record the function is cut down by
             for seen in 0u32..(1 << inputs.len()) {
                 let mut recorder = Interp::new(&model);
@@ -452,6 +538,106 @@ mod tests {
         assert!(taken > 200 && finished > 200, "{taken} exits taken, {finished} calls finished without one");
     }
 
+    /// A function with a loop (slot 0: how many rounds) and a part that only runs when slot 2 is
+    /// not zero: cut down to what a call without that part reaches, a call that comes to the part
+    /// leaves with memory as it found it, and run again gives what the whole function gives.
+    fn a_loop_left_in_its_second_round(code: &[[i64; 6]]) {
+        let flat: Vec<String> = code.iter().flatten().map(|v| v.to_string()).collect();
+        let text = format!(
+            r#"{{"n_state": 1, "n_slot": 3, "pool": ["0.0", "1.0"],
+                "functions": [{{"name": "f", "params": "f", "nf": 10, "nb": 5, "ret": ["f", 9], "code": [{}]}},
+                              {{"name": "nothing", "params": "f", "nf": 1, "nb": 1, "ret": ["", 0], "code": []}}],
+                "entry": {{"init": 1, "evaluate": 1, "sync": 1, "reconcile": -1, "units": [], "actions": []}},
+                "run": {{"end": 1.0, "output_period": 0.1, "dt": 0.01, "time_eps": 1e-10, "action_times": [], "stop_on_trip": false}},
+                "records": [{{"name": "f", "columns": [], "width": 1, "fid": 0}}], "slot_names": []}}"#, flat.join(", "));
+        let model = Model::parse(&text).expect("test model");
+        let call = |interp: &mut Interp, model: &Model, slots: &mut Vec<f64>| -> (f64, bool) {
+            let (mut y, mut out) = (vec![0.0], vec![0.0]);
+            let result = interp.call(model, 0, 0.0, slots, &mut y, &mut out);
+            (result, interp.left)
+        };
+        // the usual call: three rounds, the seldom part never
+        let mut recorder = Interp::new(&model);
+        call(&mut recorder, &model, &mut vec![3.0, 10.0, 0.0]);
+        let mut short = Model::parse(&text).unwrap();
+        short.functions[0] = cut(&model.functions[0], recorder.record(0));
+        // (the seldom part, and what follows the loop's END: the loop is only left by its branch)
+        assert_eq!(exits(&short.functions[0]), 2);
+        // a call that comes to it: the whole function in one go, and the cut-down one followed by the call run again
+        let mut whole = vec![3.0, 10.0, 1.0];
+        let expected = call(&mut Interp::new(&model), &model, &mut whole);
+        assert_ne!(whole[1], 10.0, "the whole function stores to slot 1");
+        let mut slots = vec![3.0, 10.0, 1.0];
+        let (_, left) = call(&mut Interp::new(&short), &short, &mut slots);
+        assert!(left, "the call comes to the part that is not there");
+        assert_eq!(slots, [3.0, 10.0, 1.0], "memory as the call found it");
+        let again = call(&mut Interp::new(&model), &model, &mut slots);
+        assert_eq!((again.0, &slots), (expected.0, &whole));
+    }
+
+    /// In a loop the text is no guide to what was read before it was stored: here the store to
+    /// slot 1 comes first in the text, and runs in the second round, after the first round has
+    /// read the slot. A call that leaves in the second round must have put the slot back.
+    #[test]
+    fn a_store_before_its_read_in_the_text_of_a_loop() {
+        a_loop_left_in_its_second_round(&[
+            [CONST, 1, 0, 0, 0, 0],           // f1 = 0, the round
+            [CONST, 2, 1, 0, 0, 0],           // f2 = 1
+            [LOAD, 3, 0, 0, 0, 0],            // f3 = slots[0]: how many rounds
+            [CONST, 9, 0, 0, 0, 0],           // f9 = 0, the sum
+            [BLOCK, 0, 0, 0, 0, 0],
+            [LOOP, 0, 0, 0, 0, 0],
+            [LT, 0, 1, 3, 0, 0], [NOT, 1, 0, 0, 0, 0], [BRIF, 1, 1, 0, 0, 0],
+            [LE, 2, 2, 1, 0, 0],              //   b2: not the first round
+            [IF, 2, 0, 0, 0, 0],
+            [ADD, 4, 1, 9, 0, 0],
+            [STORE, 0, 1, 4, 0, 0],           //     slots[1] = round + sum
+            [END, 0, 0, 0, 0, 0],
+            [LT, 3, 1, 2, 0, 0],              //   b3: the first round
+            [IF, 3, 0, 0, 0, 0],
+            [LOAD, 5, 0, 1, 0, 0],            //     the sum takes slots[1] as the call found it
+            [ADD, 9, 9, 5, 0, 0],
+            [END, 0, 0, 0, 0, 0],
+            [LOAD, 6, 0, 2, 0, 0], [F2B, 4, 6, 0, 0, 0], [AND, 4, 4, 2, 0, 0],
+            [IF, 4, 0, 0, 0, 0],              //   the part that seldom runs: after the store
+            [ADD, 9, 9, 2, 0, 0],
+            [END, 0, 0, 0, 0, 0],
+            [ADD, 1, 1, 2, 0, 0],
+            [BR, 0, 0, 0, 0, 0],
+            [END, 0, 0, 0, 0, 0],
+            [END, 0, 0, 0, 0, 0],
+            [STORE, 2, 0, 9, 0, 0],
+        ]);
+    }
+
+    /// What a part inside a loop has to put back is only known where the loop ends: here the
+    /// store to slot 1 follows the seldom part in the text, and has run (in the first round)
+    /// when the second round comes to the part.
+    #[test]
+    fn a_store_after_the_part_that_leaves_in_the_text_of_a_loop() {
+        a_loop_left_in_its_second_round(&[
+            [CONST, 1, 0, 0, 0, 0],           // f1 = 0, the round
+            [CONST, 2, 1, 0, 0, 0],           // f2 = 1
+            [LOAD, 3, 0, 0, 0, 0],            // f3 = slots[0]: how many rounds
+            [LOAD, 9, 0, 1, 0, 0],            // f9 = slots[1], the sum starts with it
+            [BLOCK, 0, 0, 0, 0, 0],
+            [LOOP, 0, 0, 0, 0, 0],
+            [LT, 0, 1, 3, 0, 0], [NOT, 1, 0, 0, 0, 0], [BRIF, 1, 1, 0, 0, 0],
+            [LE, 2, 2, 1, 0, 0],              //   b2: not the first round
+            [LOAD, 6, 0, 2, 0, 0], [F2B, 4, 6, 0, 0, 0], [AND, 4, 4, 2, 0, 0],
+            [IF, 4, 0, 0, 0, 0],              //   the part that seldom runs: before the store
+            [ADD, 9, 9, 2, 0, 0],
+            [END, 0, 0, 0, 0, 0],
+            [ADD, 4, 1, 9, 0, 0],
+            [STORE, 0, 1, 4, 0, 0],           //   slots[1] = round + sum, in every round
+            [ADD, 1, 1, 2, 0, 0],
+            [BR, 0, 0, 0, 0, 0],
+            [END, 0, 0, 0, 0, 0],
+            [END, 0, 0, 0, 0, 0],
+            [STORE, 2, 0, 9, 0, 0],
+        ]);
+    }
+
     /// What is compiled when: nothing of a function called once unless it is cheap, the parts a
     /// later call reached when they have paid or cost next to nothing, the whole function when
     /// that has, and never a part that ran once in a long while.
@@ -467,11 +653,16 @@ mod tests {
         };
         let usual = window(&[1.0, 2.0, 0.0, 0.0]);
         let rare = window(&[2.0, 1.0, 0.0, 2.0]);
-        let rates = |price: Option<f64>, elapsed: f64| Rates { pace: 1.0, price, elapsed };
+        let rates = |price: Option<f64>, elapsed: f64| Rates { pace: 1.0, price, elapsed, longest: size, own: true };
         let parts = |code: Option<Code>| match code { Some(Code::Parts(short)) => exits(&short), Some(Code::Whole) => 0, None => usize::MAX };
         // called once (no window), price known: the whole function if that is cheap, else nothing
         assert!(matches!(decide(function, &mut Vec::new(), &[], 0, 0, &rates(Some(1.0), size as f64), true), Some(Code::Whole)));
         assert!(decide(function, &mut Vec::new(), &[], 0, 0, &rates(Some(1.0), size as f64 - 1.0), true).is_none());
+        // a function twice as long as any the price was measured on is held against twice the price
+        assert!(decide(function, &mut Vec::new(), &[], 0, 0, &Rates { longest: size / 2, ..rates(Some(1.0), 2.0 * size as f64 - 1.0) }, true).is_none());
+        assert!(matches!(decide(function, &mut Vec::new(), &[], 0, 0, &Rates { longest: size / 2, ..rates(Some(1.0), 2.0 * size as f64) }, true), Some(Code::Whole)));
+        // (on a thread of its own the price is taken as it is)
+        assert!(matches!(decide(function, &mut Vec::new(), &[], 0, 0, &Rates { longest: 1, own: false, ..rates(Some(1.0), size as f64) }, true), Some(Code::Whole)));
         // nothing compiled yet: what a later call reached, without asking the price
         let mut kept = Vec::new();
         assert_eq!(parts(decide(function, &mut kept, &[usual.clone()], 10, 10, &rates(None, 0.0), true)), 4);
