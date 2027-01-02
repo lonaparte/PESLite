@@ -15,7 +15,7 @@ import struct
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly import kernel
 from peslite.assembly import kernel_ir as ir
 
@@ -26,7 +26,7 @@ REFUSED = {}
 
 
 def _simulation(name):
-    return peslite.validate_model(peslite.load(EXAMPLES / f"{name}.pes"))
+    return peslite.validate_model(peslite.load(DEMOS / f"{name}.pes"))
 
 
 def _decode(data):
@@ -43,7 +43,7 @@ def _decode(data):
     return header, codes
 
 
-@pytest.mark.parametrize("name", sorted(path.stem for path in EXAMPLES.glob("*.pes")))
+@pytest.mark.parametrize("name", sorted(path.stem for path in DEMOS.glob("*.pes")))
 def test_every_example_is_translated_or_refused_for_a_named_construct(name):
     simulation = _simulation(name)
     try:
@@ -58,17 +58,17 @@ def test_every_example_is_translated_or_refused_for_a_named_construct(name):
     assert header["n_state"] > 0 and header["records"] and len(header["slot_names"]) == header["n_slot"]
     entry = header["entry"]
     # (what a measurement sums over time between events: only the examples that average a power have it)
-    averaged = ("wpt-lcc-example", "wpt-ss-example", "wpt-load-example", "wpt-phase-shift-example", "wpt-scc-example")
+    averaged = ("wpt-lcc-demo", "wpt-ss-demo", "wpt-load-demo", "wpt-phase-shift-demo", "wpt-scc-demo")
     assert ("accumulate" in entry, "reseed" in entry) == (name in averaged,) * 2
     # (diodes that commutate at instants the state decides; a step an error estimate chooses)
     events = entry.get("events") or {}
-    commutating = ("wpt-load-example", "wpt-phase-shift-example", "wpt-scc-example")
-    assert bool(events) == (name in commutating) and ("adaptive" in header["run"]) == (name == "cigre-14-example")
+    commutating = ("wpt-load-demo", "wpt-phase-shift-demo", "wpt-scc-demo")
+    assert bool(events) == (name in commutating) and ("adaptive" in header["run"]) == (name == "cigre-14-demo")
     # (a phase-shift modulator's switches: the kernel's routine on places of their own, its sizes as the export has them)
     schedules = [external for external in header.get("externals", ()) if "schedule" in external]
-    assert len(schedules) == (name in ("wpt-phase-shift-example", "wpt-scc-example"))
+    assert len(schedules) == (name in ("wpt-phase-shift-demo", "wpt-scc-demo"))
     for external in schedules:
-        assert external["schedule"] == {"modes": 4, "pulses": 2, "words": 2, "groups": int(name == "wpt-phase-shift-example")}
+        assert external["schedule"] == {"modes": 4, "pulses": 2, "words": 2, "groups": int(name == "wpt-phase-shift-demo")}
     assert (header["run"]["dt"] == 0) == ("adaptive" in header["run"])
     used = [entry["init"], entry["evaluate"], entry["sync"], *entry["actions"],
             *(entry[part] for part in ("accumulate", "reseed") if part in entry),
@@ -94,7 +94,7 @@ def test_every_example_is_translated_or_refused_for_a_named_construct(name):
 @pytest.fixture(scope="module")
 def exported(tmp_path_factory):
     """The C++ text of an example that the kernel runs, and the export's description of its loop."""
-    result = _simulation("buck-open-loop-example").export("cpp", tmp_path_factory.mktemp("export"), name="case")
+    result = _simulation("buck-open-loop-demo").export("cpp", tmp_path_factory.mktemp("export"), name="case")
     text = result.files[0].read_text("utf-8")
     kernel.Model(text, loop=result.loop).translate()
     return text, result.loop
@@ -163,7 +163,7 @@ def test_what_the_kernel_does_not_hold_is_left_out_only_where_it_is_a_text(expor
 @pytest.fixture(scope="module")
 def commutating(tmp_path_factory):
     """The C++ text of an example whose diodes commutate at instants the state decides, and its loop's description."""
-    result = _simulation("wpt-load-example").export("cpp", tmp_path_factory.mktemp("export"), name="case")
+    result = _simulation("wpt-load-demo").export("cpp", tmp_path_factory.mktemp("export"), name="case")
     return result.files[0].read_text("utf-8"), result.loop
 
 
@@ -187,7 +187,7 @@ def test_commutating_diodes_other_than_the_kernels_are_refused(commutating, item
 def test_an_adaptive_step_other_than_the_kernels_is_refused(tmp_path):
     """The Dormand-Prince pair is taken with the settings the export gives; another pair, or one beside a step limit,
     is refused."""
-    result = _simulation("cigre-14-example").export("cpp", tmp_path, name="case")
+    result = _simulation("cigre-14-demo").export("cpp", tmp_path, name="case")
     text = result.files[0].read_text("utf-8")
     run = kernel.Model(text, loop=result.loop).translate()["run"]
     assert run["adaptive"] == {"atol": 1e-6, "rtol": 1e-8, "safety": 0.9, "error": 1.0} and run["dt"] == 0
@@ -296,7 +296,7 @@ def test_the_exports_integrators_and_commutations_are_the_kernels(exported, comm
     commutate as the kernel has them: what the export prints for them is the kernel's, statement for statement."""
     found = re.search(r"    inline void step\(double& t, double h\) \{.*?\n    \}\s*void integrate\(.*?(?=\n    \}\n)", exported[0], re.S)
     assert re.fullmatch(re.escape(INTEGRATOR).replace("DT", r"([-+\w.]+)"), " ".join(found[0].split()))
-    result = _simulation("cigre-14-example").export("cpp", tmp_path, name="case")
+    result = _simulation("cigre-14-demo").export("cpp", tmp_path, name="case")
     pair = re.search(r"\n    double adaptive_error = .*?\n    void integrate\(.*?\n    \}\n", result.files[0].read_text("utf-8"), re.S)
     assert re.fullmatch(template(DP45), " ".join(pair[0].split()))
     found = re.search(r"\n    class Commutation \{\n.*?\n    \};\n", commutating[0], re.S)
@@ -307,7 +307,7 @@ def test_a_step_limit_is_handed_to_the_kernel(tmp_path):
     """Averaged DCM asks for steps of at most a tenth of the switching period. The model has the cap as a function
     of its own (`limit`): the kernel shows it is never below the step with the values a run has, or refuses the model
     (test_kernel_parameters.py)."""
-    params = peslite.load(EXAMPLES / "buck-example.pes", **{"simulation.solver.dt": 12.5e-6})
+    params = peslite.load(DEMOS / "buck-demo.pes", **{"simulation.solver.dt": 12.5e-6})
     result = peslite.validate_model(params).export("cpp", tmp_path, name="case")
     model = kernel.Model(result.files[0].read_text("utf-8"), loop=result.loop).translate()
     assert model["functions"][model["entry"]["limit"]]["name"] == "limit"
@@ -316,7 +316,7 @@ def test_a_step_limit_is_handed_to_the_kernel(tmp_path):
 @pytest.fixture(scope="module")
 def predictive(tmp_path_factory):
     """The C++ text of an example with a predictive controller."""
-    result = _simulation("mpc-vsc-matrices-example").export("cpp", tmp_path_factory.mktemp("export"), name="case")
+    result = _simulation("mpc-vsc-matrices-demo").export("cpp", tmp_path_factory.mktemp("export"), name="case")
     return result.files[0].read_text("utf-8"), result.loop
 
 

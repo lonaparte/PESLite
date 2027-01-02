@@ -198,8 +198,8 @@ def test_end_to_end_attachment_in_existing_buck_circuit(tmp_path):
     import peslite
     from pathlib import Path
 
-    examples = Path(__file__).resolve().parents[1] / "examples"
-    params = peslite.load(examples / "buck-open-loop-example.pes", **{
+    demos = Path(__file__).resolve().parents[1] / "examples" / "demos"
+    params = peslite.load(demos / "buck-open-loop-demo.pes", **{
         "simulation.t_end": 2.0e-4,
         "simulation.solver.linearisations": 0,
         "simulation.output.signals": 1,
@@ -230,7 +230,7 @@ def test_committed_pwm_edges_apply_online_switching_heat_once(tmp_path):
     from pathlib import Path
 
     params = peslite.load(Path(__file__).resolve().parents[1]
-                          / "examples" / "buck-open-loop-example.pes", **{
+                          / "examples" / "demos" / "buck-open-loop-demo.pes", **{
         "units.converter.bridge.model": "switching",
         "simulation.t_end": 70.0e-6,
         "simulation.output.period": 2.5e-6,
@@ -268,7 +268,7 @@ def test_averaged_bridge_warns_instead_of_inventing_switching_edges(tmp_path):
     from pathlib import Path
 
     params = peslite.load(Path(__file__).resolve().parents[1]
-                          / "examples" / "buck-open-loop-example.pes", **{
+                          / "examples" / "demos" / "buck-open-loop-demo.pes", **{
         "simulation.t_end": 70.0e-6,
         "simulation.solver.linearisations": 0,
     }).replace(**{

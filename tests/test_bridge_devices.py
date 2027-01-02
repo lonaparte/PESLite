@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.components import FullBridge, HalfBridge, ThreePhaseBridge, make_bridge
 from peslite.solver import netlist as nl
 from peslite.solver.model import ConfigError, Model
@@ -12,7 +12,7 @@ from test_converter_stages import _bridge_configuration
 
 
 def _custom_case():
-    return peslite.load(EXAMPLES / "buck-open-loop-example.pes").replace(**{
+    return peslite.load(DEMOS / "buck-open-loop-demo.pes").replace(**{
         "units.converter.bridge.model": "switching",
         "units.converter.bridge.lower_controlled": False,
         "units.converter.bridge.switch_resistance": 0.035,
@@ -56,7 +56,7 @@ def test_bridge_topologies_share_independent_device_resistance(topology):
 
 
 def test_device_resistance_defaults_are_ideal():
-    params = peslite.load(EXAMPLES / "buck-open-loop-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-open-loop-demo.pes").replace(**{
         "units.converter.bridge.model": "switching",
         "units.converter.bridge.lower_controlled": False,
     })

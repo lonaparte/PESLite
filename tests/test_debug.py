@@ -9,7 +9,7 @@ import numpy as np
 import peslite
 import pytest
 
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.addons.functions.debug import (
     DebugOperation, DebugPlan, StepTrace, _analyses, _stage_response, debug_loops, execute_debug,
     loop_stages, parse_debug_text, parse_operation, prepare_debug, read_debug_plan, zoom_plan,
@@ -17,7 +17,7 @@ from peslite.addons.functions.debug import (
 from peslite.solver.model import ConfigError
 
 
-MODEL = EXAMPLES / "gfl-example.pes"
+MODEL = DEMOS / "gfl-demo.pes"
 
 
 def _bypass(*, policy="continue", probes=None, operations=()):
@@ -99,10 +99,10 @@ Test: sine
 
 
 @pytest.mark.parametrize(
-    "name", ("gfl-debug-example.pesdbg", "buck-control-injection-example.pesdbg"),
+    "name", ("gfl-debug-demo.pesdbg", "buck-control-injection-demo.pesdbg"),
 )
 def test_bundled_debug_plans_use_the_generic_overlay(name):
-    path = EXAMPLES / "debug" / name
+    path = DEMOS.parent / "debug_examples" / name
     plan = read_debug_plan(path)
     model = (path.parent / plan.model).resolve()
 
@@ -227,7 +227,7 @@ def test_loop_gain_analysis_applies_the_feedback_sign_at_a_generic_cut():
 
 
 def test_tracking_policy_uses_the_loop_tracking_law():
-    model = EXAMPLES / "gfm-psc-example.pes"
+    model = DEMOS / "gfm-psc-demo.pes"
     params = peslite.load(model, **{
         "simulation.t_end": 0.0005,
         "simulation.energy_check": "off",
@@ -414,7 +414,7 @@ def test_event_policy_and_phasor_source_use_generic_plan_validation():
     assert len(prepared.params.events) < len(params.events)
     assert all(event.t <= params.simulation.initial.t for event in prepared.params.events.values())
 
-    buck = peslite.load(EXAMPLES / "buck-example.pes")
+    buck = peslite.load(DEMOS / "buck-demo.pes")
     phasor = DebugPlan(
         operations=(
             DebugOperation("disconnect", source="converter.references.voltage",
@@ -429,7 +429,7 @@ def test_event_policy_and_phasor_source_use_generic_plan_validation():
 
 
 def test_loop_experiments_are_declared_once_and_run_through_debug_plans(tmp_path):
-    model = EXAMPLES / "buck-example.pes"
+    model = DEMOS / "buck-demo.pes"
     params = peslite.load(model, **{
         "simulation.energy_check": "off",
         "simulation.progress.enable": 0,
@@ -462,11 +462,11 @@ def test_loop_experiments_are_declared_once_and_run_through_debug_plans(tmp_path
 
 def test_loop_experiment_coordinates_cover_dq_phase_and_grid_forming_controls():
     gfl = loop_stages(peslite.Simulation(peslite.load(MODEL)))
-    gfm = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "gfm-psc-example.pes")))
-    vsg = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "gfm-vsg-example.pes")))
-    matching = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "gfm-matching-example.pes")))
-    mpc_dc = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "mpc-buck-example.pes")))
-    mpc_ac = loop_stages(peslite.Simulation(peslite.load(EXAMPLES / "mpc-vsc-example.pes")))
+    gfm = loop_stages(peslite.Simulation(peslite.load(DEMOS / "gfm-psc-demo.pes")))
+    vsg = loop_stages(peslite.Simulation(peslite.load(DEMOS / "gfm-vsg-demo.pes")))
+    matching = loop_stages(peslite.Simulation(peslite.load(DEMOS / "gfm-matching-demo.pes")))
+    mpc_dc = loop_stages(peslite.Simulation(peslite.load(DEMOS / "mpc-buck-demo.pes")))
+    mpc_ac = loop_stages(peslite.Simulation(peslite.load(DEMOS / "mpc-vsc-demo.pes")))
     assert [stage.channel.coordinate for stage in gfl] == ["d", "q", "scalar", "phase"]
     assert [stage.channel.name for stage in gfm] == ["active_power"]
     assert [stage.channel.name for stage in vsg] == ["active_power", "reactive_power"]
@@ -497,7 +497,7 @@ def test_loop_experiment_coordinates_cover_dq_phase_and_grid_forming_controls():
 
 
 def test_rewired_reference_uses_the_same_graph_read_path_during_logging(tmp_path):
-    model = EXAMPLES / "buck-example.pes"
+    model = DEMOS / "buck-demo.pes"
     params = peslite.load(model, **{
         "simulation.t_end": 0.0002,
         "simulation.energy_check": "off",
@@ -519,7 +519,7 @@ def test_rewired_reference_uses_the_same_graph_read_path_during_logging(tmp_path
 
 
 def test_control_update_recording_observes_without_changing_the_final_state(tmp_path):
-    model = EXAMPLES / "buck-example.pes"
+    model = DEMOS / "buck-demo.pes"
     params = peslite.load(model, **{
         "simulation.t_end": 0.0002,
         "simulation.energy_check": "off",

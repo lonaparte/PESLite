@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import ConfigError, from_dict, read_tree
 from peslite.assembly import ADC, MeasurementPorts
 from peslite.assembly.adc import PortMeasurement
@@ -16,7 +16,7 @@ from peslite.solver.energy import Port
 
 
 def load_case(model="pwm_averaging", link="ss", rms=True):
-    tree = read_tree(EXAMPLES / ("wpt-example.pes" if link == "ss" else "wpt-lcc-example.pes"))
+    tree = read_tree(DEMOS / ("wpt-demo.pes" if link == "ss" else "wpt-lcc-demo.pes"))
     charger = tree["units"]["charger"]
     for side, window in (("primary", 12e-6), ("secondary", 15e-6)):
         unit = charger[side]

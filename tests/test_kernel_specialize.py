@@ -13,7 +13,7 @@ import math
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly import kernel
 from peslite.assembly import kernel_ir as ir
 
@@ -38,7 +38,7 @@ class Trap(Exception):
 @pytest.fixture(scope="module")
 def export(tmp_path_factory):
     """The C++ text of a small example, the frame the bodies are translated in, and its loop's description."""
-    simulation = peslite.validate_model(peslite.load(EXAMPLES / "port-injection-example.pes"))
+    simulation = peslite.validate_model(peslite.load(DEMOS / "port-injection-demo.pes"))
     result = simulation.export("cpp", tmp_path_factory.mktemp("export"), name="case")
     return result.files[0].read_text("utf-8"), result.loop
 

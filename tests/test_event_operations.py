@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import ConfigError, from_dict, read_tree, to_dict
 from peslite.components import RLBranch, SeriesRLC
 from peslite.assembly.elements import ELEMENT_TYPES, Element
@@ -15,7 +15,7 @@ from peslite.solver import netlist as nl
 
 
 def _tree():
-    return read_tree(EXAMPLES / "gfl-example.pes")
+    return read_tree(DEMOS / "gfl-demo.pes")
 
 
 def _load(tree, name="load", **values):

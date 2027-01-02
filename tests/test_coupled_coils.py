@@ -235,9 +235,9 @@ def test_compensation_capacitor_joins_independent_coil_network(tmp_path):
 
 
 def test_existing_wpt_configuration_is_unchanged():
-    from conftest import EXAMPLES
+    from conftest import DEMOS
 
-    params = peslite.load(EXAMPLES / "wpt-ss-example.pes")
+    params = peslite.load(DEMOS / "wpt-ss-demo.pes")
     simulation = peslite.Simulation(params)
     assert "charger.link" in simulation.system.model.names
     assert not simulation.energy_problems

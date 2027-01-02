@@ -15,21 +15,21 @@ from pathlib import Path
 import pytest
 
 import peslite
-from conftest import EXAMPLES, ROOT
+from conftest import DEMOS, ROOT
 from test_kernel_runtime import BUILD_TIMEOUT, KERNEL, NODE_RUN, WASM, _kernel, _run, _tables
 
 pytestmark = pytest.mark.long
 
 # Controller parameters of each example, changed together.
 CHANGES = {
-    "buck-example": {"units.converter.ctrl.loops.DCVoltageControl.kp": 0.33,
+    "buck-demo": {"units.converter.ctrl.loops.DCVoltageControl.kp": 0.33,
                      "units.converter.ctrl.loops.InductorCurrentControl.ki": 33.0,
                      "units.converter.ctrl.references.voltage": 26.0},
-    "gfl-example": {"units.vsc.ctrl.loops.SRFPLL.kp_pu": 22.0, "units.vsc.ctrl.loops.CurrentLoop.bandwidth": 250.0,
+    "gfl-demo": {"units.vsc.ctrl.loops.SRFPLL.kp_pu": 22.0, "units.vsc.ctrl.loops.CurrentLoop.bandwidth": 250.0,
                     "units.vsc.ctrl.loops.DCVoltageControl.ki": 99.0, "units.vsc.protection.overcurrent.limit_pu": 1.3},
-    "cigre-14-example": {"units.vsg.ctrl.loops.PSC.k_p_pu": 20.0, "units.vsg.ctrl.loops.VirtualImpedance.x_v_pu": 0.33,
+    "cigre-14-demo": {"units.vsg.ctrl.loops.PSC.k_p_pu": 20.0, "units.vsg.ctrl.loops.VirtualImpedance.x_v_pu": 0.33,
                          "units.vsg.ctrl.references.v_ref_pu": 1.05},
-    "wpt-load-example": {"units.charger.primary.ctrl.loops.PowerControl.kp": 2e-4,
+    "wpt-load-demo": {"units.charger.primary.ctrl.loops.PowerControl.kp": 2e-4,
                          "units.charger.primary.ctrl.loops.PowerControl.ki": 0.66,
                          "units.charger.primary.ctrl.references.power": 550.0},
 }
@@ -46,7 +46,7 @@ def binaries():
 def _model(name, path, selected=(), **values):
     """Example `name` made into a kernel model at `path`: with `values` for its parameters, and `selected` open."""
     from peslite.assembly import kernel
-    simulation = peslite.validate_model(peslite.load(EXAMPLES / f"{name}.pes", **values))
+    simulation = peslite.validate_model(peslite.load(DEMOS / f"{name}.pes", **values))
     path.write_bytes(kernel.compile_simulation(simulation, name=name, selected=selected))
     return path
 
@@ -93,21 +93,21 @@ def test_changed_controller_parameters_give_the_bytes_of_a_model_made_with_them(
 
 def test_a_prepared_copy_and_kept_code_are_those_of_the_values(binaries, tmp_path):
     """The values are part of the model's name: a copy or code kept for one set of values is never found for another."""
-    tunable = _model("gfl-example", tmp_path / "tunable.pesk", ("tunable",))
+    tunable = _model("gfl-demo", tmp_path / "tunable.pesk", ("tunable",))
     cache = tmp_path / "cache"
-    first, second = CHANGES["gfl-example"], {"units.vsc.ctrl.loops.SRFPLL.kp_pu": 18.0}
+    first, second = CHANGES["gfl-demo"], {"units.vsc.ctrl.loops.SRFPLL.kp_pu": 18.0}
     said, kept = _kernel(binaries, tunable, tmp_path / "a", "--cache", cache, *_sets(first))
     assert said["cache"] == "stored", said
     said, again = _kernel(binaries, tunable, tmp_path / "b", "--cache", cache, *_sets(first))
     assert said["cache"] == "hit" and again == kept, said
     said, other = _kernel(binaries, tunable, tmp_path / "c", "--cache", cache, *_sets(second))
     assert said["cache"] == "stored" and not said["code"].startswith("hit"), said
-    _, fresh = _kernel(binaries, _model("gfl-example", tmp_path / "fresh.pesk", **second), tmp_path / "d", "--no-cache")
+    _, fresh = _kernel(binaries, _model("gfl-demo", tmp_path / "fresh.pesk", **second), tmp_path / "d", "--no-cache")
     assert _alike(other, fresh)
 
 
 def test_what_needs_a_new_model_is_refused_saying_why(binaries, tmp_path):
-    tunable = _model("gfl-example", tmp_path / "tunable.pesk", ("tunable",))
+    tunable = _model("gfl-demo", tmp_path / "tunable.pesk", ("tunable",))
     # a parameter of the electrical network
     said = _refusal(binaries, tunable, "--set", "units.vsc.ac_filter.l_f=2e-4")
     assert "units.vsc.ac_filter.l_f is kept as a number: the electrical network is built with it; changing it needs a new model" in said
@@ -127,11 +127,11 @@ def test_what_needs_a_new_model_is_refused_saying_why(binaries, tmp_path):
 def test_the_step_limit_is_shown_with_the_values_of_the_run(binaries, tmp_path):
     """Averaged DCM asks for steps of at most a tenth of the switching period (5 us): a step that is longer is refused,
     in a model made with it and in one that is set to it."""
-    said = _refusal(binaries, _model("buck-example", tmp_path / "made.pesk", **{"simulation.solver.dt": 12.5e-6}))
+    said = _refusal(binaries, _model("buck-demo", tmp_path / "made.pesk", **{"simulation.solver.dt": 12.5e-6}))
     assert "a step limit that can be 0.000005, below the step 0.0000125" in said
-    tunable = _model("buck-example", tmp_path / "tunable.pesk", ("tunable",))
+    tunable = _model("buck-demo", tmp_path / "tunable.pesk", ("tunable",))
     assert "a step limit that can be 0.000005, below the step 0.0000125" in _refusal(binaries, tunable, "--set", "simulation.solver.dt=1.25e-5")
-    _, made = _kernel(binaries, _model("buck-example", tmp_path / "fresh.pesk", **{"simulation.solver.dt": 5e-6}), tmp_path / "m", "--no-cache")
+    _, made = _kernel(binaries, _model("buck-demo", tmp_path / "fresh.pesk", **{"simulation.solver.dt": 5e-6}), tmp_path / "m", "--no-cache")
     assert _alike(_kernel(binaries, tunable, tmp_path / "s", "--no-cache", "--set", "simulation.solver.dt=5e-6")[1], made)
 
 
@@ -146,9 +146,9 @@ def library(binaries):
 
 def test_the_package_runs_a_model_with_other_values(binaries, library, tmp_path):
     """kernel_host: the native library runs the tunable model with values, and refuses what the program refuses."""
-    tunable = _model("gfl-example", tmp_path / "tunable.pesk", ("tunable",)).read_bytes()
-    library.run_model(tunable, None, tmp_path / "set", values=CHANGES["gfl-example"])
-    _, made = _kernel(binaries, _model("gfl-example", tmp_path / "fresh.pesk", **CHANGES["gfl-example"]), tmp_path / "made", "--no-cache")
+    tunable = _model("gfl-demo", tmp_path / "tunable.pesk", ("tunable",)).read_bytes()
+    library.run_model(tunable, None, tmp_path / "set", values=CHANGES["gfl-demo"])
+    _, made = _kernel(binaries, _model("gfl-demo", tmp_path / "fresh.pesk", **CHANGES["gfl-demo"]), tmp_path / "made", "--no-cache")
     assert _alike(_tables(tmp_path / "set"), made)
     with pytest.raises(ValueError, match="kept as a number"):
         library.with_values(tunable, {"units.vsc.ac_filter.l_f": 2e-4})
@@ -158,7 +158,7 @@ def test_a_stop_in_a_run_of_the_package_is_an_exception(binaries, library, tmp_p
     """A check of the parameters that fails in the middle of a run (the example's action setting a duty above one)
     ends the run there: Python gets the condition as an exception, and goes on (the next run is whole)."""
     from peslite.assembly import kernel
-    simulation = peslite.validate_model(peslite.load(EXAMPLES / "buck-open-loop-example.pes"))
+    simulation = peslite.validate_model(peslite.load(DEMOS / "buck-open-loop-demo.pes"))
     result = simulation.export("cpp", tmp_path / "export", name="case")
     text = result.files[0].read_text("utf-8")
     old = "parameters.param_units_converter_ctrl_references_duty = 0.6;"
@@ -177,10 +177,10 @@ def test_a_stop_in_a_run_of_the_package_is_an_exception(binaries, library, tmp_p
 def test_the_browser_kernel_gives_the_same_bytes_with_values(binaries, tmp_path):
     if shutil.which("node") is None:
         pytest.skip("node is not installed")
-    tunable = _model("gfl-example", tmp_path / "tunable.pesk", ("tunable",))
-    _, reference = _kernel(binaries, tunable, tmp_path / "native", "--no-cache", *_sets(CHANGES["gfl-example"]))
+    tunable = _model("gfl-demo", tmp_path / "tunable.pesk", ("tunable",))
+    _, reference = _kernel(binaries, tunable, tmp_path / "native", "--no-cache", *_sets(CHANGES["gfl-demo"]))
     values = tmp_path / "values.json"
-    values.write_text(json.dumps(CHANGES["gfl-example"]))
+    values.write_text(json.dumps(CHANGES["gfl-demo"]))
     for engine in ("interpreter", "generated"):
         _run(["node", NODE_RUN, WASM, tunable, tmp_path / engine, engine, values])
         assert _tables(tmp_path / engine) == reference, f"the browser kernel ({engine}) differs from the native one"

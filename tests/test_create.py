@@ -12,7 +12,7 @@ import pytest
 
 import peslite
 import peslite.cli as cli_module
-from conftest import EXAMPLES, ROOT
+from conftest import DEMOS, ROOT
 
 
 @pytest.mark.parametrize("name,relative,class_name", [
@@ -32,7 +32,7 @@ def test_create_uses_the_requested_name_and_existing_addon_paths(
     assert payload["output"]["directory"] == str(target.parent)
     text = target.read_text(encoding="utf-8")
     if class_name is None:
-        assert text == (EXAMPLES / "templates/template.pes").read_text(encoding="utf-8")
+        assert text == (DEMOS.parent / "templates/template.pes").read_text(encoding="utf-8")
         assert peslite.load(target).simulation.t_end > 0.0
         assert not (tmp_path / "PESaddons").exists()
     else:

@@ -76,12 +76,12 @@ def test_time_axis_uses_engineering_units(times, expected_unit, expected):
     assert scaled == pytest.approx(expected)
 
 
-def test_cli_runs_then_plots_named_waveforms(examples, tmp_path, monkeypatch):
+def test_cli_runs_then_plots_named_waveforms(demos, tmp_path, monkeypatch):
     monkeypatch.setattr(plotting.shutil, "which", lambda _program: None)
     out = tmp_path / "named-output"
 
     status = main([
-        str(examples / "gfl-example.pes"),
+        str(demos / "gfl-demo.pes"),
         "--set", "simulation.t_end=0.0001",
         "--set", "simulation.solver.linearisations=0",
         "--out", str(out),
@@ -106,5 +106,5 @@ def test_cli_resolves_the_plot_addon_before_simulation(monkeypatch, capsys):
     )
 
     with pytest.raises(SystemExit, match="2"):
-        main(["gfl-example", "--plot", "vsc.dclink.u_C"])
+        main(["gfl-demo", "--plot", "vsc.dclink.u_C"])
     assert "--plot: plot addon unavailable" in capsys.readouterr().err

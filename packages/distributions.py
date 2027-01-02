@@ -248,11 +248,12 @@ def check(directory: str | Path = "dist") -> None:
     required: dict[str, list[str]] = {
         "peslite-core": [
             "peslite/addons/addons.toml",
+            "peslite/assembly/switch_schedule.cpp",
             "share/peslite/examples/templates/template.pes",
         ],
         "peslite": [
-            "share/peslite/examples/gfl-example.pes",
-            "share/peslite/examples/debug/gfl-debug-example.pesdbg",
+            "share/peslite/examples/demos/gfl-demo.pes",
+            "share/peslite/examples/debug_examples/gfl-debug-demo.pesdbg",
         ],
         "peslite-gui": [
             "peslite/gui/legacy_yaml.py",

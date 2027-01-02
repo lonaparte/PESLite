@@ -9,7 +9,7 @@ import pytest
 
 import peslite
 import peslite.components
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.components import (
     AveragingModel,
     FullBridge,
@@ -190,7 +190,7 @@ def test_switching_dead_time_compensation_preconditions_the_command_before_physi
 
 
 def test_unit_applies_dead_time_compensation_from_its_adc_measurement(monkeypatch):
-    params = peslite.load(EXAMPLES / "gfl-example.pes").replace(**{
+    params = peslite.load(DEMOS / "gfl-demo.pes").replace(**{
         "units.vsc.pwm.dead_time": 1.0e-5,
         "units.vsc.pwm.dead_time_compensation": True,
     })

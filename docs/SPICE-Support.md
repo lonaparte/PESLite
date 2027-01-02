@@ -1,8 +1,8 @@
 # SPICE Support
 
 The `spice` addon reads and writes SPICE-style `.cir` netlists. The standard `peslite`
-installation includes the addon. Run `peslite gfl-example2.cir` to try the netlist version
-of `gfl-example.pes`.
+installation includes the addon. Run `peslite gfl-demo.cir` to try the netlist version
+of `gfl-demo.pes`.
 
 ## Create and convert files
 

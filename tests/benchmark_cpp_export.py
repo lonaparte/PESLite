@@ -34,10 +34,10 @@ METRICS = (
 )
 DEFAULTS: dict[str, Any] = {
     "cases": {
-        "two_machine": "examples/two-converters-example.pes",
-        "wpt": "examples/wpt-example.pes",
-        "cigre-14-example": "examples/cigre-14-example.pes",
-        "cable_gfl": "examples/cable-gfl-example.pes",
+        "two_machine": "examples/demos/two-converters-demo.pes",
+        "wpt": "examples/demos/wpt-demo.pes",
+        "cigre-14-demo": "examples/demos/cigre-14-demo.pes",
+        "cable_gfl": "examples/demos/cable-gfl-demo.pes",
     },
     "t_end": 0.5,
     "output_period": 1.0e-3,

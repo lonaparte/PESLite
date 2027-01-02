@@ -16,7 +16,7 @@ from peslite.assembly.imperix import build_project
 from peslite.components.bridge import make_topology
 from peslite.control import VSCController
 from peslite.cli import main
-from conftest import EXAMPLES
+from conftest import DEMOS
 from test_cpp_export import _compiler, _run_generated
 
 pytestmark = pytest.mark.long
@@ -27,7 +27,7 @@ def _sample(t, **values):
 
 
 def _simulation(name="buck"):
-    p = peslite.load(EXAMPLES / f"{name.removesuffix('-slow-terminal')}-example.pes")
+    p = peslite.load(DEMOS / f"{name.removesuffix('-slow-terminal')}-demo.pes")
     values = {"simulation.solver.linearisations": 0, "simulation.initial.states": {}}
     from peslite.assembly.syntax import _unit_items
     for key, unit in _unit_items(p.units):
@@ -498,7 +498,7 @@ def test_one_hardware_clock_cannot_have_conflicting_frequencies(name, settings, 
 def test_manual_nested_unit_clocks_use_the_existing_parameter_paths(name, tmp_path):
     sim = _simulation(name)
     clocks = {f"units.{key}.pwm.f_sw": f"CLK{index + 1}" for index, key in enumerate(sim.units)}
-    # Explicit loop periods in these examples need bindings; inherited ones do not.
+    # Explicit loop periods in these demos need bindings; inherited ones do not.
     for key, unit in sim.units.items():
         for loop, params in unit.cfg.ctrl.loops.items():
             field = f"ctrl.loops.{loop}.period"
@@ -1470,7 +1470,7 @@ def test_cli_help_describes_imperix_elf_export(capsys):
 def test_cli_sidecar_and_backend_option_routing(tmp_path, capsys):
     sim = _simulation()
     case = tmp_path / "case.pes"
-    case.write_text((EXAMPLES / "buck-example.pes").read_text(encoding="utf-8"),
+    case.write_text((DEMOS / "buck-demo.pes").read_text(encoding="utf-8"),
                     encoding="utf-8")
     case.with_suffix(".imperix.json").write_text(json.dumps(_mapping(sim)), encoding="utf-8")
     assert main(["export", str(case), "--imperix", "--imperix-source-only",

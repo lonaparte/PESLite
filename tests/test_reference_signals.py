@@ -121,8 +121,8 @@ def test_signal_preparation_preserves_the_standard_mapping_errors(tree):
         from_dict(tree)
 
 
-def _signal_case(examples, *, reference="duty", signal="duty_profile"):
-    tree = read_tree(examples / "buck-open-loop-example.pes")
+def _signal_case(demos, *, reference="duty", signal="duty_profile"):
+    tree = read_tree(demos / "buck-open-loop-demo.pes")
     tree["events"] = {}
     tree["signals"] = {
         signal: {
@@ -175,8 +175,8 @@ def _evaluate_control_graph(ctrl, t, measurement):
 
 @pytest.mark.parametrize("model", ("pwm_averaging", "averaging"))
 @pytest.mark.parametrize("values", ((24.0, 24.24), (12.0, 36.0)), ids=("small", "large"))
-def test_voltage_reference_signal_crosses_cascaded_dc_loops(examples, model, values):
-    tree = read_tree(examples / "buck-example.pes")
+def test_voltage_reference_signal_crosses_cascaded_dc_loops(demos, model, values):
+    tree = read_tree(demos / "buck-demo.pes")
     tree["events"] = {}
     converter = tree["units"]["converter"]
     converter.setdefault("bridge", {})["model"] = model
@@ -197,8 +197,8 @@ def test_voltage_reference_signal_crosses_cascaded_dc_loops(examples, model, val
 @pytest.mark.parametrize("size", ("small", "large"))
 @pytest.mark.parametrize("level", ("inner", "outer"))
 def test_vsc_reference_signal_reaches_inner_and_outer_control_levels(
-        examples, model, size, level):
-    tree = read_tree(examples / "gfl-example.pes")
+        demos, model, size, level):
+    tree = read_tree(demos / "gfl-demo.pes")
     tree["events"] = {}
     vsc = tree["units"]["vsc"]
     vsc.setdefault("bridge", {})["model"] = model
@@ -227,8 +227,8 @@ def test_vsc_reference_signal_reaches_inner_and_outer_control_levels(
 
 
 @pytest.mark.parametrize("values", ((4.0, 4.04), (1.0, 7.0)), ids=("small", "large"))
-def test_reference_signal_reaches_a_predictive_current_loop(examples, values):
-    tree = read_tree(examples / "mpc-buck-example.pes")
+def test_reference_signal_reaches_a_predictive_current_loop(demos, values):
+    tree = read_tree(demos / "mpc-buck-demo.pes")
     tree["events"] = {}
     _bind_table_reference(tree, "converter", "current", values)
     ctrl = peslite.Simulation(from_dict(tree)).unit("converter").ctrl
@@ -241,19 +241,19 @@ def test_reference_signal_reaches_a_predictive_current_loop(examples, values):
 
 
 @pytest.mark.parametrize(
-    "example,unit,reference,outer,inner,inner_port,small,large",
+    "demo,unit,reference,outer,inner,inner_port,small,large",
     (
-        ("wpt-ss-example.pes", "charger.primary", "power", "PowerControl",
+        ("wpt-ss-demo.pes", "charger.primary", "power", "PowerControl",
          "ResonantModulation", "modulation", (1200.0, 1212.0), (200.0, 2500.0)),
-        ("wpt-lcc-example.pes", "charger.secondary", "power", "PhasePowerControl",
+        ("wpt-lcc-demo.pes", "charger.secondary", "power", "PhasePowerControl",
          "ResonantModulation", "phase", (-500.0, -505.0), (-100.0, -1000.0)),
     ),
     ids=("primary", "secondary"),
 )
 @pytest.mark.parametrize("size", ("small", "large"))
 def test_reference_signal_crosses_nested_wpt_control_levels(
-        examples, example, unit, reference, outer, inner, inner_port, small, large, size):
-    tree = read_tree(examples / example)
+        demos, demo, unit, reference, outer, inner, inner_port, small, large, size):
+    tree = read_tree(demos / demo)
     tree["events"] = {}
     values = small if size == "small" else large
     _bind_table_reference(tree, unit, reference, values)
@@ -314,19 +314,19 @@ def _reference_event_equivalence(
 @pytest.mark.parametrize("size", ("small", "large"))
 @pytest.mark.parametrize("case", ("dc_voltage", "predictive_current", "vsc_current"))
 def test_reference_signal_matches_set_event_across_converter_control_levels(
-        examples, case, size, tmp_path):
+        demos, case, size, tmp_path):
     if case == "dc_voltage":
-        tree = read_tree(examples / "buck-example.pes")
+        tree = read_tree(demos / "buck-demo.pes")
         tree["events"] = {}
         values = (24.0, 24.24) if size == "small" else (12.0, 36.0)
         arguments = ("converter", "voltage", values, "converter.voltage_reference")
     elif case == "predictive_current":
-        tree = read_tree(examples / "mpc-buck-example.pes")
+        tree = read_tree(demos / "mpc-buck-demo.pes")
         tree["events"] = {}
         values = (4.0, 4.04) if size == "small" else (1.0, 7.0)
         arguments = ("converter", "current", values, "converter.current_reference")
     else:
-        tree = read_tree(examples / "gfl-example.pes")
+        tree = read_tree(demos / "gfl-demo.pes")
         tree["units"]["vsc"]["ctrl"]["loops"].pop("DCVoltageControl")
         tree["events"] = {
             "connect_vsc": {"type": "connect", "target": "vsc", "t": 0.0, "ramp": 0.0},
@@ -339,22 +339,22 @@ def test_reference_signal_matches_set_event_across_converter_control_levels(
 
 
 @pytest.mark.parametrize(
-    "example,unit,values,log_name",
+    "demo,unit,values,log_name",
     (
-        ("wpt-ss-example.pes", "charger.primary", (1200.0, 1212.0),
+        ("wpt-ss-demo.pes", "charger.primary", (1200.0, 1212.0),
          "charger.primary.power_reference"),
-        ("wpt-lcc-example.pes", "charger.secondary", (-500.0, -505.0),
+        ("wpt-lcc-demo.pes", "charger.secondary", (-500.0, -505.0),
          "charger.secondary.power_reference"),
-        ("wpt-ss-example.pes", "charger.primary", (200.0, 2500.0),
+        ("wpt-ss-demo.pes", "charger.primary", (200.0, 2500.0),
          "charger.primary.power_reference"),
-        ("wpt-lcc-example.pes", "charger.secondary", (-100.0, -1000.0),
+        ("wpt-lcc-demo.pes", "charger.secondary", (-100.0, -1000.0),
          "charger.secondary.power_reference"),
     ),
     ids=("primary-small", "secondary-small", "primary-large", "secondary-large"),
 )
 def test_reference_signal_matches_set_event_in_nested_wpt_control(
-        examples, example, unit, values, log_name, tmp_path):
-    tree = read_tree(examples / example)
+        demos, demo, unit, values, log_name, tmp_path):
+    tree = read_tree(demos / demo)
     tree["events"] = {}
     tree["simulation"]["solver"]["dt"] = 100.0e-9
     tree["simulation"].setdefault("output", {})["period"] = 1.0e-6
@@ -365,18 +365,18 @@ def test_reference_signal_matches_set_event_in_nested_wpt_control(
 
 @pytest.mark.long
 @pytest.mark.parametrize(
-    "example,unit,loop,targets",
+    "demo,unit,loop,targets",
     (
-        ("wpt-ss-example.pes", "charger.primary", "PowerControl",
+        ("wpt-ss-demo.pes", "charger.primary", "PowerControl",
          (1200.0, 1260.0, 1800.0)),
-        ("wpt-lcc-example.pes", "charger.secondary", "PhasePowerControl",
+        ("wpt-lcc-demo.pes", "charger.secondary", "PhasePowerControl",
          (-500.0, -525.0, -800.0)),
     ),
     ids=("primary", "secondary"),
 )
 def test_nested_wpt_tracks_small_and_large_arbitrary_reference_signals(
-        examples, example, unit, loop, targets, tmp_path):
-    tree = read_tree(examples / example)
+        demos, demo, unit, loop, targets, tmp_path):
+    tree = read_tree(demos / demo)
     tree["events"] = {}
     for side in ("primary", "secondary"):
         _unit_section(tree, f"charger.{side}").setdefault("bridge", {})["model"] = "averaging"
@@ -407,8 +407,8 @@ def test_nested_wpt_tracks_small_and_large_arbitrary_reference_signals(
         assert mean == pytest.approx(target, rel=0.005)
 
 
-def test_inline_signal_uses_the_existing_sampled_reference_boundary(examples):
-    params = from_dict(_signal_case(examples))
+def test_inline_signal_uses_the_existing_sampled_reference_boundary(demos):
+    params = from_dict(_signal_case(demos))
     simulation = peslite.Simulation(params)
     ctrl = simulation.unit("converter").ctrl
     measurement = _dc_measurement(vin=48.0)
@@ -426,8 +426,8 @@ def test_inline_signal_uses_the_existing_sampled_reference_boundary(examples):
     }
 
 
-def test_signal_binding_uses_the_normal_reference_unit_conversion(examples):
-    tree = read_tree(examples / "gfm-psc-example.pes")
+def test_signal_binding_uses_the_normal_reference_unit_conversion(demos):
+    tree = read_tree(demos / "gfm-psc-demo.pes")
     tree["signals"] = {
         "power": {"type": "table", "time": [0.0, 1.0], "value": [0.0, 1.0e6]},
     }
@@ -451,16 +451,16 @@ def test_signal_binding_uses_the_normal_reference_unit_conversion(examples):
     assert not changed._reference_bindings
 
 
-def test_table_values_reuse_the_control_type_reference_validation(examples):
-    tree = _signal_case(examples)
+def test_table_values_reuse_the_control_type_reference_validation(demos):
+    tree = _signal_case(demos)
     tree["signals"]["duty_profile"]["value"] = [0.2, 1.1, 0.4]
 
     with pytest.raises(ConfigError, match=r"signals\.duty_profile reaches 1\.1 during the run:.*duty"):
         from_dict(tree)
 
 
-def test_integer_references_require_held_integer_tables(examples):
-    tree = read_tree(examples / "wpt-phase-shift-example.pes")
+def test_integer_references_require_held_integer_tables(demos):
+    tree = read_tree(demos / "wpt-phase-shift-demo.pes")
     tree["events"] = {}
     tree["signals"] = {
         "modes": {
@@ -487,8 +487,8 @@ def test_integer_references_require_held_integer_tables(examples):
         from_dict(tree)
 
 
-def test_static_reference_errors_are_not_attributed_to_a_bound_table(examples):
-    tree = read_tree(examples / "wpt-phase-shift-example.pes")
+def test_static_reference_errors_are_not_attributed_to_a_bound_table(demos):
+    tree = read_tree(demos / "wpt-phase-shift-demo.pes")
     tree["events"] = {}
     tree["signals"] = {"widths": {"time": [0.0, 0.001], "value": [0.2, 0.4]}}
     references = tree["units"]["charger"]["primary"]["ctrl"]["references"]
@@ -502,8 +502,8 @@ def test_static_reference_errors_are_not_attributed_to_a_bound_table(examples):
         from_dict(tree)
 
 
-def test_initial_time_and_set_events_follow_one_reference_path(examples):
-    tree = _signal_case(examples)
+def test_initial_time_and_set_events_follow_one_reference_path(demos):
+    tree = _signal_case(demos)
     tree["simulation"]["initial"] = {"t": 0.001}
     tree["events"] = {
         "constant": {
@@ -520,8 +520,8 @@ def test_initial_time_and_set_events_follow_one_reference_path(examples):
     assert not changed._reference_bindings
 
 
-def test_sampled_simulation_and_event_use_the_same_reference_binding(examples, tmp_path):
-    tree = _signal_case(examples)
+def test_sampled_simulation_and_event_use_the_same_reference_binding(demos, tmp_path):
+    tree = _signal_case(demos)
     tree["simulation"]["t_end"] = 0.003
     tree["simulation"]["output"]["signals"] = 1
     tree["events"] = {
@@ -543,8 +543,8 @@ def test_sampled_simulation_and_event_use_the_same_reference_binding(examples, t
     np.testing.assert_allclose(reference[after], 0.3, atol=1e-12)
 
 
-def test_reference_playback_is_restart_safe(examples, tmp_path):
-    tree = _signal_case(examples)
+def test_reference_playback_is_restart_safe(demos, tmp_path):
+    tree = _signal_case(demos)
     tree["simulation"]["t_end"] = 0.004
     params = from_dict(tree)
     whole = peslite.Simulation(params).run(out_dir=tmp_path / "whole")
@@ -561,8 +561,8 @@ def test_reference_playback_is_restart_safe(examples, tmp_path):
         assert resumed.final_states()[name] == pytest.approx(value, rel=1e-10, abs=1e-12)
 
 
-def test_continuous_graph_reads_the_table_at_its_existing_evaluation_time(examples):
-    tree = _signal_case(examples)
+def test_continuous_graph_reads_the_table_at_its_existing_evaluation_time(demos):
+    tree = _signal_case(demos)
     tree["units"]["converter"]["bridge"] = {"model": "averaging"}
     simulation = peslite.Simulation(from_dict(tree))
     ctrl = simulation.unit("converter").ctrl
@@ -573,8 +573,8 @@ def test_continuous_graph_reads_the_table_at_its_existing_evaluation_time(exampl
     assert ctrl.graph.references["duty"] == pytest.approx(0.4)
 
 
-def test_runtime_playback_error_names_the_bound_reference(examples):
-    tree = _signal_case(examples)
+def test_runtime_playback_error_names_the_bound_reference(demos):
+    tree = _signal_case(demos)
     tree["signals"]["duty_profile"]["extrapolation"] = "error"
     with pytest.raises(ConfigError, match=r"references\.duty: signals\.duty_profile: time 0\.008"):
         from_dict(tree)
@@ -585,8 +585,8 @@ def test_runtime_playback_error_names_the_bound_reference(examples):
         ctrl.graph.sample(0.005, _dc_measurement(vin=48.0))
 
 
-def test_parse_validation_catches_interpolation_overshoot(examples):
-    tree = _signal_case(examples)
+def test_parse_validation_catches_interpolation_overshoot(demos):
+    tree = _signal_case(demos)
     tree["signals"]["duty_profile"] = {
         "time": [0.0, 0.001, 0.002, 0.003],
         "value": [0.0, 1.0, 0.0, 1.0],
@@ -598,8 +598,8 @@ def test_parse_validation_catches_interpolation_overshoot(examples):
     assert from_dict(tree).unit("converter").ctrl._reference_bindings
 
 
-def test_repeated_signal_validation_uses_only_the_phases_reached_by_the_run(examples):
-    tree = _signal_case(examples)
+def test_repeated_signal_validation_uses_only_the_phases_reached_by_the_run(demos):
+    tree = _signal_case(demos)
     tree["signals"]["duty_profile"] = {
         "time": [0.0, 1.0, 2.0], "value": [0.2, 0.4, 1.2], "repeat": True,
     }
@@ -611,8 +611,8 @@ def test_repeated_signal_validation_uses_only_the_phases_reached_by_the_run(exam
         from_dict(tree)
 
 
-def test_signal_configuration_survives_dump_and_load(examples, tmp_path):
-    params = from_dict(_signal_case(examples))
+def test_signal_configuration_survives_dump_and_load(demos, tmp_path):
+    params = from_dict(_signal_case(demos))
     path = tmp_path / "signal.pes"
     peslite.dump(params, path)
     loaded = peslite.load(path)
@@ -621,8 +621,8 @@ def test_signal_configuration_survives_dump_and_load(examples, tmp_path):
     assert loaded.unit("converter").ctrl._reference_bindings["duty"](0.001) == pytest.approx(0.4)
 
 
-def test_reference_binding_is_part_of_configuration_equality(examples):
-    tree = _signal_case(examples)
+def test_reference_binding_is_part_of_configuration_equality(demos):
+    tree = _signal_case(demos)
     tree["signals"]["other"] = dict(tree["signals"]["duty_profile"])
     first = from_dict(tree)
     tree["units"]["converter"]["ctrl"]["references"]["duty"] = "signals.other"
@@ -670,15 +670,15 @@ def test_expression_helper_rejects_non_mathematical_python():
         )
 
 
-def test_unknown_reference_signal_is_rejected(examples):
-    tree = _signal_case(examples)
+def test_unknown_reference_signal_is_rejected(demos):
+    tree = _signal_case(demos)
     tree["units"]["converter"]["ctrl"]["references"]["duty"] = "signals.missing"
     with pytest.raises(ConfigError, match="unknown signal"):
         from_dict(tree)
 
 
-def test_bound_reference_is_not_a_tunable_initial_sample(examples, tmp_path):
-    params = from_dict(_signal_case(examples))
+def test_bound_reference_is_not_a_tunable_initial_sample(demos, tmp_path):
+    params = from_dict(_signal_case(demos))
     path = "units.converter.ctrl.references.duty"
     result = peslite.export(params, "cpp", tmp_path, variables=("common",))
     assert path not in {v.path for v in result.variables}

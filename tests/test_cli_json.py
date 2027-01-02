@@ -36,7 +36,7 @@ def test_ls_reports_only_simulation_results_in_the_current_output(tmp_path, monk
 
     output = tmp_path / "output"
     monkeypatch.setattr(cli, "_RESULTS", output)
-    completed = output / "gfl-example"
+    completed = output / "gfl-demo"
     completed.mkdir(parents=True)
     (completed / "summary.json").write_text(json.dumps({
         "status": "completed", "t_stop": 0.5, "wall_time": 1.25,
@@ -48,7 +48,7 @@ def test_ls_reports_only_simulation_results_in_the_current_output(tmp_path, monk
     assert code == 0 and payload["command"] == "ls"
     assert payload["output"]["directory"] == str(output.resolve())
     assert payload["results"] == [{
-        "name": "gfl-example",
+        "name": "gfl-demo",
         "directory": str(completed.resolve()),
         "summary": str((completed / "summary.json").resolve()),
         "status": "completed", "t_stop": 0.5, "wall_time": 1.25, "error": None,
@@ -57,7 +57,7 @@ def test_ls_reports_only_simulation_results_in_the_current_output(tmp_path, monk
 
 def test_validate_assembles_without_running_or_writing(capsys, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    code, payload = _command(capsys, "validate", "gfl-example")
+    code, payload = _command(capsys, "validate", "gfl-demo")
 
     assert code == payload["exit_code"] == 0
     assert payload["schema"] == "peslite.cli/v1"
@@ -74,7 +74,7 @@ def test_public_model_validation_returns_the_checked_unrun_assembly(monkeypatch)
         raise AssertionError("model validation started a simulation")
 
     monkeypatch.setattr(peslite.Simulation, "run", unexpected_run)
-    simulation = peslite.validate_model(peslite.load("examples/gfl-example.pes"))
+    simulation = peslite.validate_model(peslite.load("examples/demos/gfl-demo.pes"))
 
     assert simulation.result is None
     assert "vsc.dclink.u_C" in simulation.state_names()
@@ -90,16 +90,16 @@ def test_parameter_export_reuses_the_checked_model(monkeypatch, tmp_path):
 
     monkeypatch.setitem(EXPORTERS, "test", export_checked)
     result = peslite.export(
-        peslite.load("examples/gfl-example.pes"), "test", tmp_path, name="checked",
+        peslite.load("examples/demos/gfl-demo.pes"), "test", tmp_path, name="checked",
     )
 
     assert result.format == "test" and result.out_dir == tmp_path
 
 
 def test_inspect_states_returns_the_registered_names(capsys):
-    code, payload = _command(capsys, "inspect", "gfl-example", "--states")
+    code, payload = _command(capsys, "inspect", "gfl-demo", "--states")
 
-    expected = peslite.Simulation(peslite.load("examples/gfl-example.pes")).state_names()
+    expected = peslite.Simulation(peslite.load("examples/demos/gfl-demo.pes")).state_names()
     assert code == 0
     assert payload["state_count"] == len(payload["states"])
     assert payload["states"] == expected
@@ -107,17 +107,17 @@ def test_inspect_states_returns_the_registered_names(capsys):
 
 
 def test_inspect_defaults_to_every_view_and_accepts_combinations(capsys):
-    code, payload = _command(capsys, "inspect", "gfl-example")
+    code, payload = _command(capsys, "inspect", "gfl-demo")
     assert code == 0
     assert {"resolved", "states", "ph_report", "groups"} <= payload.keys()
 
-    code, payload = _command(capsys, "inspect", "gfl-example", "--resolved", "--states")
+    code, payload = _command(capsys, "inspect", "gfl-demo", "--resolved", "--states")
     assert code == 0
     assert "resolved" in payload and "states" in payload and "ph_report" not in payload
 
 
 def test_inspect_human_output_defaults_to_every_view(capsys):
-    assert peslite.main(["inspect", "gfl-example"]) == 0
+    assert peslite.main(["inspect", "gfl-demo"]) == 0
     output = capsys.readouterr().out
     assert "Resolved configuration:" in output
     assert "States:" in output
@@ -130,7 +130,7 @@ def test_inspect_exports_the_existing_electrical_groups_without_running(capsys, 
         raise AssertionError("inspection started a simulation")
 
     monkeypatch.setattr(peslite.Simulation, "run", unexpected_run)
-    code, payload = _command(capsys, "inspect", "two-converters-example", "--groups", "--states",
+    code, payload = _command(capsys, "inspect", "two-converters-demo", "--groups", "--states",
                              "--set", "simulation.solver.circuit_model=nodal")
     assert code == 0 and payload["groups"]
     report = payload["groups"][0]
@@ -142,7 +142,7 @@ def test_inspect_exports_the_existing_electrical_groups_without_running(capsys, 
 def test_run_json_is_the_only_stdout_and_uses_absolute_result_paths(capsys, tmp_path):
     out = tmp_path / "result"
     code, payload = _command(
-        capsys, "run", "gfl-example", "--pwm-averaging",
+        capsys, "run", "gfl-demo", "--pwm-averaging",
         "--set", "simulation.t_end=0.001",
         "--set", "simulation.solver.linearisations=0",
         "--out", str(out),
@@ -162,7 +162,7 @@ def test_run_json_is_the_only_stdout_and_uses_absolute_result_paths(capsys, tmp_
 
 def test_expected_trip_is_a_successful_run_with_diagnostics(capsys, tmp_path):
     code, payload = _command(
-        capsys, "run", "gfl-example",
+        capsys, "run", "gfl-demo",
         "--set", "units.vsc.protection.overcurrent.limit_pu=0.001",
         "--set", "events.connect_vsc.t=0",
         "--set", "events.connect_vsc.ramp=0",
@@ -194,20 +194,20 @@ def test_a_finished_run_is_reported_from_its_summary(capsys, tmp_path):
 
     # The run command and a model selected for it report and name their results in this way.
     out = tmp_path / "result"
-    assert peslite.main(["run", "gfl-example", "--pwm-averaging", "--out", str(out),
+    assert peslite.main(["run", "gfl-demo", "--pwm-averaging", "--out", str(out),
                          "--set", "simulation.t_end=0.001",
                          "--set", "simulation.solver.linearisations=0"]) == 0
     line = capsys.readouterr().out.splitlines()[-1]
     assert line.startswith("Completed: t = 0.001 s, wall = ") and ", RHS = " in line
     assert line.endswith(f", output = {out}")
-    config = Path("examples/gfl-example.pes")
-    assert cli.case_name(config) == "gfl-example"
-    assert cli.case_name(config, "pwm_averaging") == "gfl-example-pwm-averaging"
+    config = Path("examples/demos/gfl-demo.pes")
+    assert cli.case_name(config) == "gfl-demo"
+    assert cli.case_name(config, "pwm_averaging") == "gfl-demo-pwm-averaging"
 
 
 def test_adjusted_initial_state_uses_the_common_diagnostic_channel(capsys, tmp_path):
     code, payload = _command(
-        capsys, "run", "boost-example", "--switching",
+        capsys, "run", "boost-demo", "--switching",
         "--set", "simulation.initial.states.converter.branch_f.i=4.225",
         "--set", "simulation.t_end=1e-5",
         "--set", "simulation.solver.dt=5e-8",
@@ -229,16 +229,16 @@ def test_adjusted_initial_state_uses_the_common_diagnostic_channel(capsys, tmp_p
 
 def test_json_configuration_error_has_a_stable_envelope(capsys):
     code, payload = _command(
-        capsys, "validate", "gfl-example", "--set", "simulation.t_end=invalid",
+        capsys, "validate", "gfl-demo", "--set", "simulation.t_end=invalid",
     )
 
     assert code == payload["exit_code"] == 2
     assert payload["status"] == "error"
     assert payload["error"]["code"] == "configuration_error"
-    assert payload["config"].endswith("gfl-example.pes")
+    assert payload["config"].endswith("gfl-demo.pes")
     assert payload["output"] is None and payload["simulation"] is None
     assert peslite.main([
-        "validate", "gfl-example", "--set", "simulation.t_end=invalid"
+        "validate", "gfl-demo", "--set", "simulation.t_end=invalid"
     ]) == 2
     captured = capsys.readouterr()
     assert captured.err.startswith("peslite validate: error: ")
@@ -259,7 +259,7 @@ def test_json_malformed_configuration_is_an_input_error(capsys, tmp_path):
 
 def test_command_options_are_not_abbreviated(capsys):
     with pytest.raises(SystemExit, match="2"):
-        peslite.main(["validate", "gfl-example", "--jso"])
+        peslite.main(["validate", "gfl-demo", "--jso"])
 
     captured = capsys.readouterr()
     assert "unrecognized arguments: --jso" in captured.err
@@ -268,7 +268,7 @@ def test_command_options_are_not_abbreviated(capsys):
 def test_timeout_closes_output_and_reports_the_partial_run(capsys, tmp_path):
     out = tmp_path / "limited"
     code, payload = _command(
-        capsys, "run", "gfl-example", "--timeout", "1e-12", "--out", str(out),
+        capsys, "run", "gfl-demo", "--timeout", "1e-12", "--out", str(out),
     )
 
     assert code == payload["exit_code"] == 5
@@ -282,7 +282,7 @@ def test_timeout_closes_output_and_reports_the_partial_run(capsys, tmp_path):
 
 def test_rhs_limit_uses_the_same_lifecycle_path(capsys, tmp_path):
     code, payload = _command(
-        capsys, "run", "gfl-example", "--max-rhs", "1",
+        capsys, "run", "gfl-demo", "--max-rhs", "1",
         "--set", "simulation.solver.linearisations=0", "--out", str(tmp_path / "limited"),
     )
 
@@ -294,7 +294,7 @@ def test_rhs_limit_uses_the_same_lifecycle_path(capsys, tmp_path):
 
 def test_export_uses_the_same_structured_command_interface(capsys, tmp_path):
     out = tmp_path / "export"
-    code, payload = _command(capsys, "export", "buck-open-loop-example", "--out", str(out))
+    code, payload = _command(capsys, "export", "buck-open-loop-demo", "--out", str(out))
 
     assert code == 0 and payload["command"] == "export"
     assert payload["export"]["format"] == "cpp"
@@ -304,25 +304,25 @@ def test_export_uses_the_same_structured_command_interface(capsys, tmp_path):
 
 def test_export_reports_what_it_wrote_and_why_it_could_not(capsys, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert peslite.main(["export", "buck-example", "common"]) == 0
+    assert peslite.main(["export", "buck-demo", "common"]) == 0
     captured = capsys.readouterr()
     assert "warning: common keeps detected structure-sensitive parameters" in captured.err
-    assert captured.out == f"wrote {Path('export/buck-example/peslite.cpp')}\n"
-    for arguments, problem in ((["missing-example"], "configuration not found: missing-example"),
-                               (["buck-example", "no.such.parameter"], "no.such.parameter")):
+    assert captured.out == f"wrote {Path('export/buck-demo/peslite.cpp')}\n"
+    for arguments, problem in ((["missing-demo"], "configuration not found: missing-demo"),
+                               (["buck-demo", "no.such.parameter"], "no.such.parameter")):
         with pytest.raises(SystemExit, match="2"):
             peslite.main(["export", *arguments])
         captured = capsys.readouterr()
         assert captured.err.startswith("usage: peslite export")
         assert "peslite export: error: " in captured.err and problem in captured.err
-    assert peslite.main(["export", "buck-example", "--set", "simulation.t_end=invalid"]) == 2
+    assert peslite.main(["export", "buck-demo", "--set", "simulation.t_end=invalid"]) == 2
     assert capsys.readouterr().err.startswith("peslite export: error: ")
 
 
 def test_wasm_target_is_explicit_and_needs_no_native_compiler_fallback(capsys, tmp_path, monkeypatch):
     monkeypatch.delenv("WASI_SDK_PATH", raising=False)
     monkeypatch.setenv("PATH", str(tmp_path))
-    args = ("export", "buck-open-loop-example", "--wasm", "--out", str(tmp_path / "out"))
+    args = ("export", "buck-open-loop-demo", "--wasm", "--out", str(tmp_path / "out"))
     code, payload = _command(capsys, *args, "--imperix")
     assert code == 2 and "--imperix" in payload["error"]["message"]
     code, payload = _command(capsys, *args)

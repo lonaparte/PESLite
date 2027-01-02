@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import EXAMPLES, ROOT
+from conftest import DEMOS, ROOT
 
 pytestmark = pytest.mark.long
 
@@ -26,8 +26,8 @@ BINARIES = KERNEL / "target" / "release"
 WASM = ROOT / "src" / "peslite" / "gui" / "web" / "kernel" / "peslite-kernel.wasm"
 NODE_RUN = Path(__file__).with_name("kernel_node_run.mjs")
 # Examples the Python engine runs in about a second: held against it column by column.
-CHEAP = ("buck-open-loop-example", "cable-gfl-example", "magcomponent-wpt-example", "port-injection-example",
-         "reference-signal-example", "series-port-injection-example", "wpt-example")
+CHEAP = ("buck-open-loop-demo", "cable-gfl-demo", "magcomponent-wpt-demo", "port-injection-demo",
+         "reference-signal-demo", "series-port-injection-demo", "wpt-demo")
 
 
 # building the kernel takes minutes; the repository bounds other processes at two
@@ -50,7 +50,7 @@ def binaries():
 
 def _simulation(name):
     from peslite import cli
-    args = cli.export_arguments([str(EXAMPLES / f"{name}.pes")])[1]
+    args = cli.export_arguments([str(DEMOS / f"{name}.pes")])[1]
     config, params, model, interface_text = cli._load_command_params(args)
     return cli._assemble_command(params, config, args.json, interface_text), cli.case_name(config, model)
 
@@ -78,7 +78,7 @@ def _kernel(binary, model, out, *flags, **environment):
     return json.loads(line), _tables(Path(out))
 
 
-EXAMPLE_NAMES = sorted(path.stem for path in EXAMPLES.glob("*.pes"))
+DEMO_NAMES = sorted(path.stem for path in DEMOS.glob("*.pes"))
 
 
 def test_unit_tests():
@@ -96,7 +96,7 @@ def test_fuzzers(binaries, tmp_path):
     _run([binaries / "twinfuzz", tmp_path, "--seed", "2", "--faults"])
 
 
-@pytest.mark.parametrize("name", EXAMPLE_NAMES)
+@pytest.mark.parametrize("name", DEMO_NAMES)
 def test_every_way_of_running_gives_the_same_bytes(binaries, tmp_path, name):
     model = _translated(name, tmp_path)
     if model is None:
@@ -130,7 +130,7 @@ def test_a_parameter_the_export_checks_stops_the_model(binaries, tmp_path):
     the example's action setting a duty above one stops the model there, on either engine, saying the condition."""
     import peslite
     from peslite.assembly import kernel
-    simulation = peslite.validate_model(peslite.load(EXAMPLES / "buck-open-loop-example.pes"))
+    simulation = peslite.validate_model(peslite.load(DEMOS / "buck-open-loop-demo.pes"))
     result = simulation.export("cpp", tmp_path / "export", name="case")
     text = result.files[0].read_text("utf-8")
     old = "parameters.param_units_converter_ctrl_references_duty = 0.6;"
@@ -156,7 +156,7 @@ def _columns(path):
 def _python_tables(name, out):
     """The Python engine's tables of an example, with every digit the output can keep."""
     import peslite
-    simulation = peslite.validate_model(peslite.load(str(EXAMPLES / f"{name}.pes"), **{
+    simulation = peslite.validate_model(peslite.load(str(DEMOS / f"{name}.pes"), **{
         "simulation.output.precision": 17, "simulation.progress.enable": 0}))
     simulation.run(out_dir=str(out))
 
@@ -193,12 +193,12 @@ def test_the_kernel_agrees_with_the_python_engine(binaries, tmp_path, name):
 
 def test_the_browser_kernel_is_built_from_these_sources(binaries, tmp_path):
     """The committed WebAssembly kernel carries the build mark of the sources (`sh kernel/build-web.sh` after a change)."""
-    model = _translated("wpt-example", tmp_path)
+    model = _translated("wpt-demo", tmp_path)
     mark = json.loads(_run([binaries / "peslite-kernel", "prepare", model, tmp_path / "prepared.pesk"]).strip().splitlines()[-1])["build"]
     assert mark.encode() in WASM.read_bytes(), "kernel/src changed since peslite-kernel.wasm was built"
 
 
-@pytest.mark.parametrize("name", EXAMPLE_NAMES)
+@pytest.mark.parametrize("name", DEMO_NAMES)
 def test_the_browser_kernel_gives_the_same_bytes(binaries, tmp_path, name):
     if shutil.which("node") is None:
         pytest.skip("node is not installed")

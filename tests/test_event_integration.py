@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly import Event, register_event_type
 from peslite.solver import MultirateSolver, SolverStep
 from peslite.solver.model import Bag, Empty, Model
@@ -14,7 +14,7 @@ from peslite.solver.model import Bag, Empty, Model
 
 def _gfl(**changes):
     return peslite.load(
-        EXAMPLES / "gfl-example.pes",
+        DEMOS / "gfl-demo.pes",
         **{
             "simulation.energy_check": "off",
             "simulation.solver.linearisations": 0,
@@ -30,7 +30,7 @@ def _set(name, t, **values):
 @pytest.mark.parametrize("mode", ["pwm_averaging", "averaging"])
 @pytest.mark.parametrize("t0", [0.0, 0.0004])
 def test_initial_parameter_events_are_applied_before_restoring_control_state(mode, t0):
-    p = peslite.load(EXAMPLES / "buck-example.pes").replace(**{
+    p = peslite.load(DEMOS / "buck-demo.pes").replace(**{
         "units.converter.bridge.model": mode,
         "simulation.initial.t": t0,
         "simulation.initial.states.converter.ctrl.DCVoltageControl.integral": 0.25,
@@ -82,7 +82,7 @@ def test_connection_commands_are_initialized_once_after_assembly(name, monkeypat
         return connect(link, on, t, ramp)
 
     monkeypatch.setattr(DCLink, "connect", record)
-    p = peslite.load(EXAMPLES / f"{name}-example.pes")
+    p = peslite.load(DEMOS / f"{name}-demo.pes")
     sim = peslite.Simulation(p)
     assert not calls
     sim._apply_initial(p.simulation.initial.t)
@@ -451,7 +451,7 @@ def test_run_continued_across_an_event_matches_the_whole_run(tmp_path):
     whole = peslite.Simulation(_gfl(**changes)).run(out_dir=tmp_path / "whole")
     peslite.Simulation(_gfl(**changes)).run(event_t, out_dir=tmp_path / "first")
     continued_params = peslite.load(
-        EXAMPLES / "gfl-example.pes",
+        DEMOS / "gfl-demo.pes",
         initial=tmp_path / "first" / "states.csv",
         **{"simulation.energy_check": "off", "simulation.solver.linearisations": 0, **changes},
     )

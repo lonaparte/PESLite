@@ -18,7 +18,7 @@ temporary directory.
 
 ## Export
 
-Use `peslite export` with a simulation file or bundled example:
+Use `peslite export` with a simulation file or bundled demo:
 
 ```bash
 peslite export case.pes simulation.t_end units.vsc.ctrl.references.p_ref_pu
@@ -128,9 +128,9 @@ thresholds and numerical timing/solver settings. The same paths apply to AC, DC 
 You can select one field, a section, `all`, or `common`:
 
 ```bash
-peslite export buck-example elements.load units.converter.filter
-peslite export wpt-example all
-peslite export buck-example common
+peslite export buck-demo elements.load units.converter.filter
+peslite export wpt-demo all
+peslite export buck-demo common
 ```
 
 Leaf converters also expose `units.<name>.connected`, the initial connection command. Select it

@@ -5,28 +5,28 @@ as ordinary sampled control loops. They use the same typed connections, ADC, act
 start-up and saved-state mechanisms as other loops. The converter adapters support
 `switching`, `pwm_averaging` and `averaging`.
 
-## Run the examples
+## Run the demos
 
 ```bash
-peslite mpc-buck-example --pwm-averaging
-peslite mpc-buck-example --averaging
-peslite mpc-buck-example --switching
-peslite mpc-vsc-example --pwm-averaging
-peslite mpc-vsc-example --averaging
-peslite mpc-vsc-example --switching
-peslite mpc-vsc-matrices-example --pwm-averaging
+peslite mpc-buck-demo --pwm-averaging
+peslite mpc-buck-demo --averaging
+peslite mpc-buck-demo --switching
+peslite mpc-vsc-demo --pwm-averaging
+peslite mpc-vsc-demo --averaging
+peslite mpc-vsc-demo --switching
+peslite mpc-vsc-matrices-demo --pwm-averaging
 ```
 
-`mpc-buck-example` regulates the inductor current of a synchronous Buck using CCS-MPC. It
+`mpc-buck-demo` regulates the inductor current of a synchronous Buck using CCS-MPC. It
 includes current-reference and load changes. Its output voltage follows the load and current;
-this example does not add an outer voltage regulator.
+this demo does not add an outer voltage regulator.
 
-`mpc-vsc-example` uses FCS-MPC to track a three-phase converter's current reference. The
+`mpc-vsc-demo` uses FCS-MPC to track a three-phase converter's current reference. The
 controller chooses one of the eight binary three-leg commands, including both zero vectors.
 Each chosen command follows the bridge model's ordinary actuation timing. Binary duties produce
 held bridge states, so the ideal FCS command has the same bridge voltage in every model.
 
-`mpc-vsc-matrices-example` uses CCS-MPC with full, unequal Q, R and S matrices, current and duty
+`mpc-vsc-matrices-demo` uses CCS-MPC with full, unequal Q, R and S matrices, current and duty
 constraints, a reference event and the same converter timing path.
 
 ## Configuration and units
@@ -96,7 +96,7 @@ The three-phase current limits bound alpha and beta independently; they are not 
 peak or current-magnitude limits. Input and rate penalties use dimensionless duty ratios.
 Choose weights with these scales in mind; they do not normalize quantities automatically.
 
-The three-phase loop obtains frame and frequency through its typed graph inputs; the example
+The three-phase loop obtains frame and frequency through its typed graph inputs; the demo
 connects them to `SRFPLL`. Existing frequency, ROCOF, overcurrent and voltage protection remains
 owned by the unit.
 
@@ -132,7 +132,7 @@ tracking_weight:
 For `PredictiveCurrentControl`, Q, R and S are all 1-by-1. For
 `ThreePhasePredictiveCurrentControl`, Q is 2-by-2 for the alpha-beta current error, while R and S
 are 3-by-3 for the three bridge-leg commands. PESLite validates the dimensions and matrix
-properties when the loop is constructed. The bundled `mpc-vsc-matrices-example` shows complete
+properties when the loop is constructed. The bundled `mpc-vsc-matrices-demo` shows complete
 Q, R and S matrices in a runnable controller.
 
 Start with `tracking_weight: 1.0`, `input_weight: 0.0` and `rate_weight: 0.01`. Increase Q to

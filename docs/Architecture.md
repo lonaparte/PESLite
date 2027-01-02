@@ -7,7 +7,7 @@ configuration to run with different bridge and solver implementations.
 ## Interface versioning
 
 PESLite versions its Python, command-line and simulation-file interfaces with the software release.
-Every bundled simulation example declares its target release in the first comment line. Before
+Every bundled simulation demo declares its target release in the first comment line. Before
 version 1.0, any `0.x.x` release may change an interface; a project that depends on an exact
 interface must use the matching PESLite version.
 

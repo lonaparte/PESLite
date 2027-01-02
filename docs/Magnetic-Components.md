@@ -35,18 +35,18 @@ For temperature-dependent winding resistance, set `temperature_source`,
 `temperature_coefficient_per_K` and `temperature_reference_K`. The source is an ordinary public
 temperature signal; the magnetic model remains independent of the thermal model that provides it.
 
-## Example
+## Demo example
 
-The bundled `magcomponent-wpt-example` connects a two-winding `MagComponent` between ordinary
+The bundled `magcomponent-wpt-demo` connects a two-winding `MagComponent` between ordinary
 source and receiver buses. The magnetic component supplies the winding coupling, while excitation
 and loading remain ordinary electrical components. Run it in the same way as the other bundled
 cases:
 
 ```bash
-peslite magcomponent-wpt-example
+peslite magcomponent-wpt-demo
 ```
 
-The complete component definition is kept in the example file rather than duplicated here.
+The complete component definition is kept in the demo file rather than duplicated here.
 
 ## `magport` addon
 

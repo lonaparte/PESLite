@@ -13,7 +13,7 @@ import peslite
 import pytest
 from scipy.linalg import expm
 
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.addons.functions.online_analysis import small_signal, small_signal_report
 from peslite.assembly.adc import ADC, MeasurementPorts
 from peslite.defaults import DEFAULT_LINEARIZATION_RELATIVE_STEP
@@ -193,7 +193,7 @@ class _Feedback:
 
 
 def _params(**overrides):
-    return peslite.load(EXAMPLES / "buck-example.pes", **{
+    return peslite.load(DEMOS / "buck-demo.pes", **{
         "simulation.t_end": 0.01, "simulation.energy_check": "off",
         "simulation.output.states": False, "simulation.output.signals": False,
         "simulation.output.energy": False, "simulation.progress.enable": False,
@@ -527,7 +527,7 @@ def test_split_error_map_does_not_expand_to_a_slow_waveform_beat_period(gfl):
 
 
 def test_resonant_forcing_is_declared_by_the_loop_not_by_device_name():
-    params = peslite.load(EXAMPLES / "wpt-example.pes")
+    params = peslite.load(DEMOS / "wpt-demo.pes")
     sim = peslite.Simulation(params)
     loop = SimulationTransition(sim, frame_frequency=0.0, repeat_forcing=True)
     forcing = 1.0 / params.unit("charger.primary").ctrl.references.frequency

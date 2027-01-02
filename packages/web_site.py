@@ -152,8 +152,8 @@ def requirements(settings: dict, peslite: str, chain: list[str], target: Path) -
             for name in chain for path in (target / name).glob("*.whl")]
 
 
-def _examples(chain: list[str], target: Path) -> list[str]:
-    """Copy the simulation files and debug plans that the distributions install as examples."""
+def _demos(chain: list[str], target: Path) -> list[str]:
+    """Copy the simulation files and debug plans that the distributions install as demos."""
     names = []
     for path in sorted(distributions.data_files(chain)):
         if path.suffix in (".pes", ".cir", ".pesdbg"):
@@ -241,16 +241,20 @@ def build(out: Path, settings: dict, peslite: str = "source") -> dict:
         # browser from mixing cached files of two builds.
         staging = Path(temporary) / "app"
         staging.mkdir()
-        for path in sorted(WEB.glob("*.mjs")):
-            shutil.copy2(path, staging)
+        for source in distributions.selections()["peslite-gui"]:
+            path = ROOT / source
+            if path.is_relative_to(WEB) and path.suffix in {".mjs", ".wasm", ".bin"}:
+                target = staging / path.relative_to(WEB)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
         install = requirements(settings, peslite, chain, staging)
-        examples = _examples(chain, staging / "examples")
-        if browser["open-first"] not in examples:
-            raise SystemExit(f"[browser] open-first names no example: {browser['open-first']}")
+        demos = _demos(chain, staging / "examples")
+        if browser["open-first"] not in demos:
+            raise SystemExit(f"[browser] open-first names no demo: {browser['open-first']}")
         config = {
             **origins, "requirements": install,
             "packages": [name for name in packages if name not in on_demand],
-            "onDemand": on_demand, "examples": "./examples/", "toolchain": toolchain,
+            "onDemand": on_demand, "demos": "./examples/", "toolchain": toolchain,
             "results": _constant(ROOT / "src/peslite/defaults.py", "DEFAULT_OUTPUT_DIRECTORY"),
             "database": browser["database"], "openFirst": browser["open-first"],
             "compiledProgramsBytes": browser["compiled-programs-mib"] * 1024 * 1024,
@@ -259,7 +263,7 @@ def build(out: Path, settings: dict, peslite: str = "source") -> dict:
         }
         config["version"] = _digest(staging, config)
         (staging / "examples/manifest.json").write_text(
-            json.dumps({"version": config["version"], "files": examples}, indent=1), "utf-8")
+            json.dumps({"version": config["version"], "files": demos}, indent=1), "utf-8")
         (staging / "config.mjs").write_text(
             "// Written by packages/web_site.py: this build's sources and settings.\n"
             + "".join(f"export const {key} = {json.dumps(value)};\n"
@@ -282,7 +286,7 @@ def build(out: Path, settings: dict, peslite: str = "source") -> dict:
         (site / ".nojekyll").write_text("", "utf-8")  # GitHub Pages: serve every file as it is
         info = {"peslite": _project_version(), "commit": _commit(), "app": app,
                 "python": {"from": peslite, "install": install}, "sources": origins,
-                "toolchain": toolchain, "browser": browser, "examples": len(examples),
+                "toolchain": toolchain, "browser": browser, "demos": len(demos),
                 "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         (site / "version.json").write_text(json.dumps(info, indent=1) + "\n", "utf-8")
         if out.exists():
@@ -303,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
     info = build(args.out, load_settings(args.settings), args.peslite)
     size = sum(path.stat().st_size for path in args.out.rglob("*") if path.is_file())
-    print(f"wrote {args.out} ({size / 1e6:.1f} MB, {info['examples']} examples, {info['app']}, "
+    print(f"wrote {args.out} ({size / 1e6:.1f} MB, {info['demos']} demos, {info['app']}, "
           f"PESLite from {args.peslite}) in {time.perf_counter() - started:.0f} s")
     for name, url in info["sources"].items():
         print(f"  {name}: {url}")

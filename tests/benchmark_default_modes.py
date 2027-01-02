@@ -1,7 +1,7 @@
-"""Benchmark every bundled example with the principal averaged configurations.
+"""Benchmark every bundled demo with the principal averaged configurations.
 
 This is deliberately not a pytest module: timings are machine dependent and the complete default
-simulation lengths take several minutes.  It preserves every example setting except the bridge
+simulation lengths take several minutes.  It preserves every demo setting except the bridge
 model and the explicitly named solver choices below.  Temporary result files are removed.
 
 Run from the repository root with::
@@ -52,11 +52,11 @@ def _scale(name: str, reference: np.ndarray) -> float:
 
 
 def main() -> int:
-    examples = sorted((ROOT / "examples").glob("*-example.pes"))
+    demos = sorted((ROOT / "examples" / "demos").glob("*-demo.pes"))
     rows: list[dict[str, float | int | str]] = []
     with tempfile.TemporaryDirectory(prefix=".benchmark-default-modes-", dir=ROOT) as temporary:
         output_root = Path(temporary)
-        for path in examples:
+        for path in demos:
             base = load(path)
             reference = None
             for case, settings in CASES.items():
@@ -82,7 +82,7 @@ def main() -> int:
                 else:
                     error = _errors(reference, states, _scale)
                 row = {
-                    "example": path.stem,
+                    "demo": path.stem,
                     "case": case,
                     "t_end": params.simulation.t_end,
                     "wall_time": result.wall_time,
@@ -101,11 +101,11 @@ def main() -> int:
                     flush=True,
                 )
 
-    print("\n| example | case | wall | CPU | RHS | rejected | max scaled | RMS scaled | worst state |")
+    print("\n| demo | case | wall | CPU | RHS | rejected | max scaled | RMS scaled | worst state |")
     print("|---|---|---:|---:|---:|---:|---:|---:|---|")
     for row in rows:
         print(
-            f"| {row['example']} | {row['case']} | {row['wall_time']:.3f} s | "
+            f"| {row['demo']} | {row['case']} | {row['wall_time']:.3f} s | "
             f"{row['cpu_time']:.3f} s | {row['n_rhs']:,} | {row['rejected']:,} | "
             f"{row['max_scaled']:.3e} | {row['rms_scaled']:.3e} | {row['worst_state']} |"
         )

@@ -37,10 +37,10 @@ PESLite requires Python 3.11.0 or newer.
 
 ## Quick start
 
-Run a bundled example:
+Run a bundled demo:
 
 ```bash
-peslite gfl-example
+peslite gfl-demo
 ```
 
 Run `case.pes` from the current directory:

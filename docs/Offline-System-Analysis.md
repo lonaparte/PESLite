@@ -47,8 +47,8 @@ shunt_stimulus -- pcc
 
 For the corresponding component parameters, a voltage injection names `inlet` and `bus`; a current
 injection names only `bus`. Omitting `inlet` from a voltage injection requests automatic insertion
-at a bus that already joins exactly two ports. The bundled `series-port-injection-example` and
-`port-injection-example` are complete simulation files.
+at a bus that already joins exactly two ports. The bundled `series-port-injection-demo` and
+`port-injection-demo` are complete simulation files.
 
 A positive series source enforces `V_bus - V_inlet = +injection`. A positive shunt stimulus flows
 into the network. Since component port current is positive into the component,
@@ -79,7 +79,7 @@ Use a `.pesdbg` plan to cut an existing `ControlGraph` edge and connect a test s
 graph assembly checks the source type, target type and connection ownership before simulation:
 
 ```text
-model: ../buck-open-loop-example.pes
+model: ../buck-open-loop-demo.pes
 
 @debug
 Test: sine
@@ -99,7 +99,7 @@ effective: converter.DutyModulation.duty
 
 The disconnected producer remains available to probes, while the test source drives the consumer.
 The same mechanism applies to scalar and complex control signals; unsupported type conversions are
-rejected rather than inferred. See the bundled `buck-control-injection-example.pesdbg`.
+rejected rather than inferred. See the bundled `buck-control-injection-demo.pesdbg`.
 
 ## Recording and signal alignment
 

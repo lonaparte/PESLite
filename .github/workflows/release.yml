@@ -240,7 +240,7 @@ jobs:
       - name: Test installed CLI
         run: |
           peslite --help
-          peslite inspect gfl-example --states > /tmp/peslite-states.txt
+          peslite inspect gfl-demo --states > /tmp/peslite-states.txt
           test -s /tmp/peslite-states.txt
           head -n 10 /tmp/peslite-states.txt
 
@@ -360,6 +360,6 @@ jobs:
       - name: Verify PyPI CLI
         run: |
           peslite --help
-          peslite inspect gfl-example --states > /tmp/peslite-states.txt
+          peslite inspect gfl-demo --states > /tmp/peslite-states.txt
           test -s /tmp/peslite-states.txt
           head -n 10 /tmp/peslite-states.txt

@@ -11,7 +11,7 @@ import pytest
 import peslite
 from peslite.assembly.syntax import from_dict, read_initial
 from peslite.solver.model import Bag, Empty, Model
-from test_cpp_parameters import _case as _example, _compare_run, _compile, _table
+from test_cpp_parameters import _case as _demo, _compare_run, _compile, _table
 from test_phase_shift import _phase_shift, _ps_tree
 from test_scc import CASES, _case, _commanded
 from test_wpt_rectifier import LCC, LCC_S, MULTI, SS, _rectifier, _tree
@@ -108,12 +108,12 @@ def test_both_sccs_and_carried_commands_use_the_same_native_path(tmp_path):
     _compare_run(params, binary, {}, tmp_path / 'run', rtol=3e-7, atol=2e-6)
 
 
-@pytest.mark.parametrize('example,unit,reference', [
+@pytest.mark.parametrize('demo,unit,reference', [
     ('gfl', 'vsc', 'id_ref_pu'), ('buck', 'converter', 'voltage'),
     ('wpt', 'charger.primary', 'phase'),
 ])
-def test_auxiliary_registers_follow_the_existing_converter_transport(example, unit, reference, tmp_path):
-    params = _example(example, 'switching').replace(**{
+def test_auxiliary_registers_follow_the_existing_converter_transport(demo, unit, reference, tmp_path):
+    params = _demo(demo, 'switching').replace(**{
         f'units.{unit}.ctrl.outputs': {'monitor': 'references.' + reference},
     })
     params = params.replace(**{'simulation.t_end': max(40e-6, 3 * params.unit(unit).pwm.load_period)})

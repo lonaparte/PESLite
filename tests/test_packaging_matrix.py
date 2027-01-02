@@ -82,6 +82,7 @@ def test_code_distributions_own_disjoint_source_files():
     assert Path("src/peslite/addons/components/coupled_coils.py") not in set().union(
         *owned.values()
     )
+    assert Path("src/peslite/assembly/switch_schedule.cpp") in owned["peslite-core"]
     assert Path("src/peslite/components/cable.py") in owned["peslite-core"]
     assert Path("src/peslite/gui/legacy_yaml.py") in owned["peslite-gui"]
     assert Path("src/peslite/gui/service.py") in owned["peslite-gui"]
@@ -133,7 +134,7 @@ def test_templates_and_cases_have_distinct_owners():
         distributions = json.load(handle)["distributions"]
     assert distributions["peslite-core"]["files"] == ["examples/templates/*"]
     assert distributions["peslite"]["files"] == [
-        "examples/*.pes", "examples/*.cir", "examples/debug/*.pesdbg",
+        "examples/demos/*.pes", "examples/demos/*.cir", "examples/debug_examples/*.pesdbg",
         "src/peslite/addons/functions/grid_code_defaults.json",
         "src/peslite/addons/grid_code/*.json",
     ]

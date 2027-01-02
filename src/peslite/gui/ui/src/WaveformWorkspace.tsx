@@ -97,7 +97,7 @@ function PlotCanvas({
       ctx.scale(ratio, ratio);
 
       const style = getComputedStyle(element);
-      const color = (name: string) => style.getPropertyValue(`--pes-${name}`).trim() || '#888';
+      const color = (name: string) => style.getPropertyValue(`--pes-${name}`).trim();
       ctx.fillStyle = color('surface-content');
       ctx.fillRect(0, 0, width, height);
 

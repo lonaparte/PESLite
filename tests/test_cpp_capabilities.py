@@ -5,7 +5,7 @@ import pytest
 import peslite
 from peslite.addons.functions.magport import write_magport
 from peslite.assembly.syntax import from_dict
-from conftest import EXAMPLES
+from conftest import DEMOS
 from test_cpp_export import _compiler, _final_csv, _run_generated
 
 pytestmark = pytest.mark.long
@@ -15,7 +15,7 @@ def test_generated_cpp_matches_the_open_loop_buck(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "buck-open-loop-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-open-loop-demo.pes").replace(**{
         "simulation.t_end": 2.0e-3,
         "simulation.output.states": True,
         "simulation.output.signals": False,
@@ -34,7 +34,7 @@ def test_cpp_matches_phase_shift_wpt_through_the_common_control_path(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "wpt-phase-shift-example.pes").replace(**{
+    params = peslite.load(DEMOS / "wpt-phase-shift-demo.pes").replace(**{
         "simulation.t_end": 50.0e-6,
         "simulation.output.states": True,
         "simulation.output.signals": False,

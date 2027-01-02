@@ -68,13 +68,13 @@ def test_native_host_preview_does_not_execute_addons(tmp_path):
 
 
 def test_netlist_preview_preserves_the_source_and_reuses_the_run_path(tmp_path):
-    from conftest import EXAMPLES
+    from conftest import DEMOS
     from peslite.assembly.syntax import parse_native_text, read_simulation_file
     from peslite.gui.host import Host, WorkspaceError
     from peslite.gui.service import discover_cases
 
     model = tmp_path / "model.cir"
-    text = (EXAMPLES / "gfl-example2.cir").read_text()
+    text = (DEMOS / "gfl-demo.cir").read_text()
     model.write_text(text)
     host = Host(tmp_path)
     try:
@@ -107,10 +107,10 @@ def test_native_preview_detection_does_not_depend_on_section_order(tmp_path):
 
 def test_debug_plan_is_a_workspace_file_and_previews_its_model(tmp_path):
     from shutil import copyfile
-    from conftest import EXAMPLES
+    from conftest import DEMOS
     from peslite.gui.host import Host
 
-    copyfile(EXAMPLES / "gfl-example.pes", tmp_path / "case.pes")
+    copyfile(DEMOS / "gfl-demo.pes", tmp_path / "case.pes")
     text = (
         "model: case.pes\n\n@debug\n"
         "Test: constant\n  value: 0.1\n\n"
@@ -147,10 +147,10 @@ def test_debug_plan_is_a_workspace_file_and_previews_its_model(tmp_path):
 
 def test_debug_report_actions_reuse_the_cli_debug_commands(tmp_path):
     from shutil import copyfile
-    from conftest import EXAMPLES
+    from conftest import DEMOS
     from peslite.gui.host import Host
 
-    copyfile(EXAMPLES / "buck-example.pes", tmp_path / "case.pes")
+    copyfile(DEMOS / "buck-demo.pes", tmp_path / "case.pes")
     report = tmp_path / "output/case/debug/261120T1030-000/report.json"
     report.parent.mkdir(parents=True)
     report.write_text(json.dumps({

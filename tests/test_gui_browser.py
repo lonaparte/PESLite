@@ -17,7 +17,7 @@ pytestmark = pytest.mark.ui
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "src/peslite/gui/web"
-BUCK = ROOT / "examples/buck-example.pes"
+BUCK = ROOT / "examples/demos/buck-demo.pes"
 
 
 @pytest.fixture
@@ -347,24 +347,26 @@ def test_the_site_builder_writes_a_static_site_that_downloads_the_rest(builder, 
     assert f'<meta name="peslite-runtime" content="{info["app"]}/">' in html
     assert "__PESLITE_TOKEN__" not in html and "in your browser</title>" in html
     assert "<noscript>" in html
-    # Only the page, its workers, the wheels and the examples: the rest is downloaded.
+    # Only the page, its workers, the wheels and the demos: the rest is downloaded.
     assert sorted(path.name for path in site.iterdir()) == sorted(
         [".nojekyll", "index.html", info["app"], "version.json"])
     app = site / info["app"]
     assert {path.name for path in app.glob("*.mjs")} == {
         "config.mjs", *(path.name for path in WEB.glob("*.mjs"))}
+    for asset in (WEB / "kernel").iterdir():
+        assert (app / "kernel" / asset.name).read_bytes() == asset.read_bytes()
     # The settings reach the workers as constants; a worker resolves what its build serves.
     config = dict(line.removeprefix("export const ").removesuffix(";").split(" = ", 1)
                   for line in (app / "config.mjs").read_text("utf-8").splitlines()[1:])
     config = {key: json.loads(value) for key, value in config.items()}
     origins = builder.sources(settings)
     assert config == {
-        **origins, "version": info["app"].removeprefix("app-"), "examples": "./examples/",
+        **origins, "version": info["app"].removeprefix("app-"), "demos": "./examples/",
         "requirements": ["peslite-core/peslite_core-1.0-py3-none-any.whl",
                          "peslite/peslite-1.0-py3-none-any.whl",
                          "peslite-gui/peslite_gui-1.0-py3-none-any.whl"],
         "packages": ["numpy", "scipy", "pyyaml"], "onDemand": ["matplotlib"], "results": "output",
-        "toolchain": config["toolchain"], "database": "peslite", "openFirst": "buck-example.pes",
+        "toolchain": config["toolchain"], "database": "peslite", "openFirst": "demos/buck-demo.pes",
         "compiledProgramsBytes": 256 * 1024 * 1024, "resultsIntervalMs": 500,
         "logCharacters": LOG_CHARACTERS,
     }
@@ -372,7 +374,8 @@ def test_the_site_builder_writes_a_static_site_that_downloads_the_rest(builder, 
     version = json.loads((site / "version.json").read_text("utf-8"))
     assert version["sources"] == origins and version["python"]["from"] == "source"
     manifest = json.loads((app / "examples/manifest.json").read_text("utf-8"))
-    assert {"buck-example.pes", "gfl-example2.cir", "debug/gfl-debug-example.pesdbg",
+    assert {"demos/buck-demo.pes", "demos/gfl-demo.cir", "demos/gfl-demo.pes",
+            "debug_examples/gfl-debug-demo.pesdbg",
             "templates/template.pes"} <= set(manifest["files"])
     assert all(Path(name).suffix in (".pes", ".cir", ".pesdbg") for name in manifest["files"])
     assert all((app / "examples" / name).is_file() for name in manifest["files"])

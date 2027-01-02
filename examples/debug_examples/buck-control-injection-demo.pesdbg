@@ -1,4 +1,4 @@
-model: ../buck-open-loop-example.pes
+model: ../demos/buck-open-loop-demo.pes
 state_policy: continue
 
 @debug

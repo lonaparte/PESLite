@@ -5,7 +5,7 @@ performance assertions. Run a short sweep with::
 
     python -B tests/benchmark_averaging_solvers.py --t-end 0.3
 
-Omit ``--t-end`` for the complete three-second example. Temporary CSV files are removed when the
+Omit ``--t-end`` for the complete three-second demo. Temporary CSV files are removed when the
 benchmark finishes.
 """
 
@@ -79,7 +79,7 @@ def _errors(reference: np.ndarray, candidate: np.ndarray,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--t-end", type=float, default=None,
-                        help="optional shorter stop time; default: the complete example")
+                        help="optional shorter stop time; default: the complete demo")
     parser.add_argument("--case", action="append", choices=tuple(CASES),
                         help="run only this case; repeat to select several cases")
     args = parser.parse_args()
@@ -87,7 +87,7 @@ def main() -> int:
     if "fixed-rk4" not in selected:
         selected = ("fixed-rk4", *selected)
 
-    base = load(ROOT / "examples" / "gfl-example.pes").replace(
+    base = load(ROOT / "examples" / "demos" / "gfl-demo.pes").replace(
         **{"units.vsc.bridge.model": "averaging"}
     )
     rows: list[dict[str, float | int | str]] = []

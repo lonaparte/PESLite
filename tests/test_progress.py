@@ -15,13 +15,13 @@ def _progress(*args):
     output = io.StringIO()
     with redirect_stdout(output):
         assert peslite.main([
-            "gfl-example", "--pwm-averaging",
+            "gfl-demo", "--pwm-averaging",
             "--set", "simulation.t_end=0.01",
             "--set", "simulation.solver.linearisations=0",
             *args,
         ]) == 0
     return [line for line in output.getvalue().splitlines()
-            if line.startswith("Simulating gfl-example ")]
+            if line.startswith("Simulating gfl-demo ")]
 
 
 def test_watch_prints_quantities_on_each_progress_update(tmp_path):
@@ -56,23 +56,23 @@ def test_interactive_cli_uses_one_progress_bar_unless_disabled(tmp_path):
     output = _Terminal()
     with redirect_stdout(output):
         assert peslite.main([
-            "gfl-example", "--pwm-averaging",
+            "gfl-demo", "--pwm-averaging",
             "--set", "simulation.t_end=0.002",
             "--set", "simulation.solver.linearisations=0",
             "--out", str(tmp_path / "shown"),
         ]) == 0
-    assert "\rSimulating gfl-example [" in output.getvalue()
+    assert "\rSimulating gfl-demo [" in output.getvalue()
     assert "100.0%" in output.getvalue()
 
     output = _Terminal()
     with redirect_stdout(output):
         assert peslite.main([
-            "gfl-example", "--pwm-averaging", "--no-progress",
+            "gfl-demo", "--pwm-averaging", "--no-progress",
             "--set", "simulation.t_end=0.002",
             "--set", "simulation.solver.linearisations=0",
             "--out", str(tmp_path / "hidden"),
         ]) == 0
-    assert "Simulating gfl-example" not in output.getvalue()
+    assert "Simulating gfl-demo" not in output.getvalue()
 
 
 def test_watch_values_match_result_columns_and_states(gfl, monkeypatch, tmp_path):
@@ -140,10 +140,10 @@ def test_progress_period_is_not_a_configuration_field(gfl):
 
 def test_watch_needs_progress_lines(gfl, capsys, tmp_path):
     with pytest.raises(SystemExit):
-        peslite.main(["gfl-example", "--watch", "vsc.vdc_pu"])
+        peslite.main(["gfl-demo", "--watch", "vsc.vdc_pu"])
     assert "add --progress" in capsys.readouterr().err
     with pytest.raises(SystemExit):  # the same rule for the row selection of a restart
-        peslite.main(["inspect", "gfl-example", "--initial-time", "0.5", "--resolved"])
+        peslite.main(["inspect", "gfl-demo", "--initial-time", "0.5", "--resolved"])
     assert "add --initial FILE" in capsys.readouterr().err
 
     params = gfl(**{"simulation.progress.watch": ["vsc.vdc_pu"]})

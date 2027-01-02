@@ -16,7 +16,7 @@ import numpy as np
 import yaml
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import from_dict, read_tree, to_dict
 from peslite.components import Bag, Port
 from peslite.assembly.elements import Element
@@ -205,7 +205,7 @@ def test_native_time_signals_match_python(tmp_path, case):
     compiler = _compiler()
     if not compiler:
         pytest.skip("a C++17 compiler is required")
-    tree = read_tree(EXAMPLES / f"{case}-example.pes")
+    tree = read_tree(DEMOS / f"{case}-demo.pes")
     tree["simulation"]["t_end"] = 0.004
     tree["simulation"]["output"].update(precision=17, signals=True)
     if case == "gfl":
@@ -241,7 +241,7 @@ def test_native_reference_limits_follow_runtime_duration(tmp_path, outside, erro
     compiler = _compiler()
     if not compiler:
         pytest.skip("a C++17 compiler is required")
-    tree = read_tree(EXAMPLES / "reference-signal-example.pes")
+    tree = read_tree(DEMOS / "reference-signal-demo.pes")
     tree["signals"]["duty_profile"] = {"time": [0.0, 0.001], "value": [0.3, 0.8],
                                        "extrapolation": outside}
     tree["simulation"]["t_end"] = 0.0005
@@ -285,7 +285,7 @@ def test_native_reference_table_boundaries(tmp_path):
 
 def _quick(mode: str):
     solver = ("adaptive", "DP45") if mode == "averaging" else ("fixed", "rk4")
-    return peslite.load(EXAMPLES / "gfl-example.pes").replace(**{
+    return peslite.load(DEMOS / "gfl-demo.pes").replace(**{
         "units.vsc.bridge.model": mode,
         "simulation.solver.type": solver[0],
         "simulation.solver.method": solver[1],
@@ -425,7 +425,7 @@ def test_generated_cpp_matches_dc_dead_time_compensation(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "buck-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-demo.pes").replace(**{
         "units.converter.bridge.type": "full_bridge",
         "units.converter.bridge.lower_controlled": True,
         "units.converter.pwm.dead_time": 1.0e-6,
@@ -611,7 +611,7 @@ def test_native_continuous_control_feedback_checks_convergence(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["units"]["vsc"]["bridge"] = {"model": "averaging"}
     tree["units"]["vsc"]["ctrl"] = {
         "loops": {"_AffineFeedback[a]": {"gain": 0.25, "bias": 1.0},
@@ -711,12 +711,12 @@ def test_native_rms_trip_matches_python_on_either_independent_side(mode, side, t
         assert a[key] == b[key]
 
 
-def test_native_loaded_example_regulates_power_across_the_load_step(tmp_path):
+def test_native_loaded_demo_regulates_power_across_the_load_step(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "wpt-load-example.pes", **{"simulation.output.precision": 17})
-    _, native, python = _run_generated(params, tmp_path / "load-example", compiler)
+    params = peslite.load(DEMOS / "wpt-load-demo.pes", **{"simulation.output.precision": 17})
+    _, native, python = _run_generated(params, tmp_path / "load-demo", compiler)
     actual, expected = (
         np.genfromtxt(directory / "ctrl.charger.primary.csv", delimiter=",", names=True,
                       deletechars="") for directory in (native, python)
@@ -756,7 +756,7 @@ def test_native_vsc_uses_the_same_measurement_binding_and_rms(mode, method, tmp_
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "gfl-example.pes").replace(**{
+    params = peslite.load(DEMOS / "gfl-demo.pes").replace(**{
         "units.vsc.bridge.model": mode,
         "units.vsc.pwm.method": method,
         "units.vsc.meas.sources": {"u_g": "grid.voltage", "i_c": "vsc.branch_f.i"},
@@ -782,7 +782,7 @@ def test_native_vsc_uses_the_same_measurement_binding_and_rms(mode, method, tmp_
 
 def _quick_gfm(mode: str):
     solver = ("adaptive", "DP45") if mode == "averaging" else ("fixed", "rk4")
-    return peslite.load(EXAMPLES / "gfm-psc-example.pes").replace(**{
+    return peslite.load(DEMOS / "gfm-psc-demo.pes").replace(**{
         "units.vsc.bridge.model": mode,
         "units.vsc.ctrl.loops.PSC.power_filter.enable": 1,
         "units.vsc.ctrl.loops.PSC.power_filter.bandwidth": 5.0,
@@ -809,8 +809,8 @@ def test_python_export_api_uses_export_run(tmp_path, monkeypatch):
 
 def test_cli_export_preserves_mode_name_and_emits_one_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert peslite.main(["export", str(EXAMPLES / "gfl-example.pes"), "--averaging"]) == 0
-    project = tmp_path / "export/gfl-example-averaging"
+    assert peslite.main(["export", str(DEMOS / "gfl-demo.pes"), "--averaging"]) == 0
+    project = tmp_path / "export/gfl-demo-averaging"
     source = project / "peslite.cpp"
     assert tuple(project.iterdir()) == (source,)
     text = source.read_text()
@@ -821,8 +821,8 @@ def test_cli_export_preserves_mode_name_and_emits_one_file(tmp_path, monkeypatch
 
 def test_cli_export_all_variables(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert peslite.main(["export", str(EXAMPLES / "gfl-example.pes"), "all"]) == 0
-    source = (tmp_path / "export/gfl-example/peslite.cpp").read_text()
+    assert peslite.main(["export", str(DEMOS / "gfl-demo.pes"), "all"]) == 0
+    source = (tmp_path / "export/gfl-demo/peslite.cpp").read_text()
     assert "param_simulation_t_end" in source
     assert "param_units_vsc_ctrl_references_p_ref_pu" in source
     assert '"__PESLITE_RUNTIME_PARAMETER_1__"' in source
@@ -940,7 +940,7 @@ def test_generated_cpp_uses_public_ports_for_scalar_converters(
             "simulation.solver.method": "DP45",
             "simulation.solver.max_step": 1e-4,
         })
-    params = peslite.load(EXAMPLES / "buck-example.pes").replace(**changes)
+    params = peslite.load(DEMOS / "buck-demo.pes").replace(**changes)
     project = tmp_path / f"{bridge_type}-{mode}"
     _source_path, cpp_out, python_out = _run_generated(params, project, compiler)
 
@@ -962,7 +962,7 @@ def test_generated_cpp_reuses_common_adc_and_protection_for_dc_converter(tmp_pat
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "buck-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-demo.pes").replace(**{
         "units.converter.meas.average": ["current", "voltage", "vin"],
         "units.converter.meas.window": 50.0e-6,
         "units.converter.protection.overcurrent.enable": 1,
@@ -992,7 +992,7 @@ def test_generated_cpp_matches_independent_control_adc_and_pwm_offsets(tmp_path)
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "gfl-example.pes").replace(**{
+    params = peslite.load(DEMOS / "gfl-demo.pes").replace(**{
         "units.vsc.ctrl.offset": 10.0e-6,
         "units.vsc.meas.period": 25.0e-6,
         "units.vsc.meas.offset": 5.0e-6,
@@ -1028,7 +1028,7 @@ def test_generated_cpp_matches_python_for_adaptive_dcm(mode, tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "buck-example.pes").replace(**{
+    params = peslite.load(DEMOS / "buck-demo.pes").replace(**{
         "units.converter.bridge.model": mode,
         "elements.load.r": 600.0,
         "simulation.solver.type": "adaptive",
@@ -1051,20 +1051,20 @@ def test_generated_cpp_matches_python_for_adaptive_dcm(mode, tmp_path):
     assert max(abs(actual[key] - expected[key]) for key in expected) <= 2e-8 * scale
 
 
-@pytest.mark.parametrize(("example", "mode"), (
-    ("boost-example.pes", "switching"),
-    ("boost-example.pes", "pwm_averaging"),
-    ("boost-example.pes", "averaging"),
-    ("buck-boost-example.pes", "switching"),
-    ("buck-boost-example.pes", "pwm_averaging"),
-    ("buck-boost-example.pes", "averaging"),
+@pytest.mark.parametrize(("demo", "mode"), (
+    ("boost-demo.pes", "switching"),
+    ("boost-demo.pes", "pwm_averaging"),
+    ("boost-demo.pes", "averaging"),
+    ("buck-boost-demo.pes", "switching"),
+    ("buck-boost-demo.pes", "pwm_averaging"),
+    ("buck-boost-demo.pes", "averaging"),
 ))
 def test_generated_cpp_matches_open_dc_converter_compositions(
-        example, mode, tmp_path):
+        demo, mode, tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / example)
+    params = peslite.load(DEMOS / demo)
     changes = {
         f"units.{name}.bridge.model": mode
         for name in params.units
@@ -1081,7 +1081,7 @@ def test_generated_cpp_matches_open_dc_converter_compositions(
     if mode == "averaging":
         changes["simulation.solver.max_step"] = 1.0e-4
     params = params.replace(**changes)
-    project = tmp_path / f"{Path(example).stem}-{mode}"
+    project = tmp_path / f"{Path(demo).stem}-{mode}"
     _source, cpp_out, python_out = _run_generated(params, project, compiler)
 
     expected = _final_csv(python_out / "states.csv")
@@ -1111,7 +1111,7 @@ def test_generated_cpp_matches_composite_wpt_with_independent_clocks(mode, tmp_p
             "simulation.solver.method": "DP45",
             "simulation.solver.max_step": 50.0e-9,
         })
-    params = peslite.load(EXAMPLES / "wpt-example.pes").replace(**changes)
+    params = peslite.load(DEMOS / "wpt-demo.pes").replace(**changes)
     source, cpp_out, python_out = _run_generated(
         params, tmp_path / f"wpt-{mode}", compiler
     )
@@ -1133,7 +1133,7 @@ def test_generated_cpp_matches_wpt_power_feedback_and_reference_step(case, mode,
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / f"wpt-{case}-example.pes").replace(**{
+    params = peslite.load(DEMOS / f"wpt-{case}-demo.pes").replace(**{
         "units.charger.primary.bridge.model": mode,
         "units.charger.secondary.bridge.model": mode,
         "events.power_step.t": 40.0e-6,
@@ -1174,7 +1174,7 @@ def test_generated_cpp_uses_electrical_port_power_in_scalar_feedback(case, mode,
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / f"{case}-example.pes").replace(**{
+    params = peslite.load(DEMOS / f"{case}-demo.pes").replace(**{
         "units.converter.bridge.model": mode,
         "units.converter.meas.average": ["power"],
         "units.converter.ctrl": {
@@ -1225,7 +1225,7 @@ def test_generated_cpp_matches_composite_wpt_switching_events(tmp_path):
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
     from peslite.assembly.syntax import read_tree
-    tree = read_tree(EXAMPLES / "wpt-example.pes")
+    tree = read_tree(DEMOS / "wpt-demo.pes")
     for side in ("primary", "secondary"):
         tree["units"]["charger"][side]["bridge"] = {"model": "pwm_averaging"}
     tree["events"] = {
@@ -1256,7 +1256,7 @@ def test_generated_cpp_runs_custom_cable_equations_with_a_range_bound(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **{
+    params = peslite.load(DEMOS / "cable-gfl-demo.pes", **{
         "units.vsc.bridge.model": "pwm_averaging",
         "simulation.t_end": 0.01,
         "simulation.solver.linearisations": 0,
@@ -1293,7 +1293,7 @@ def test_generated_cpp_bergeron_history_matches_python(tmp_path):
     compiler = _compiler()
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
-    params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **{
+    params = peslite.load(DEMOS / "cable-gfl-demo.pes", **{
         "elements.cable1.model": "bergeron",
         "elements.cable1.g_per_km": 0.0,
         "elements.cable1.r_per_km": 0.0,
@@ -1396,7 +1396,7 @@ def test_generated_cpp_runs_discrete_black_box_state_updates(tmp_path, initial, 
         pytest.skip("no C++17 compiler installed")
     model = {"type": "test_discrete_black_box", "increment": 1.0, "initial": 0.0}
     if initial is None:
-        params = peslite.load(EXAMPLES / "buck-example.pes").replace(**{
+        params = peslite.load(DEMOS / "buck-demo.pes").replace(**{
             "elements.model": {**model, "period": 5.0e-5},
             "units.converter.meas.sources": {"voltage": "model.y"},
             "simulation.t_end": t_end,
@@ -1443,7 +1443,7 @@ def test_generic_cpp_fallback_lowers_custom_equations_and_state_branches(tmp_pat
     if compiler is None:
         pytest.skip("no C++17 compiler installed")
     from peslite.assembly.syntax import read_tree
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["elements"] = {"conditional": {
         "type": "test_conditional_element",
         "bus": "pcc",
@@ -1589,7 +1589,7 @@ def test_output_stages_share_symbolic_network_elimination(monkeypatch, tmp_path)
 
     monkeypatch.setattr(cpp._SymbolicFactors, "__init__", counted_factor)
     monkeypatch.setattr(cpp._ModelGenerator, "_trace_dynamic_netlist", counted_trace)
-    params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **{
+    params = peslite.load(DEMOS / "cable-gfl-demo.pes", **{
         "simulation.progress.enable": False,
         "simulation.energy_check": "off",
     })
@@ -1604,7 +1604,7 @@ def test_source_phasor_cache_returns_the_uncached_waveform(tmp_path, monkeypatch
     compiler = _compiler()
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
-    params = peslite.load(EXAMPLES / "gfl-example.pes").replace(**{
+    params = peslite.load(DEMOS / "gfl-demo.pes").replace(**{
         "simulation.t_end": 0.004,
         "units.vsc.bridge.model": "switching",
         "events.connect_vsc.t": 0.0,

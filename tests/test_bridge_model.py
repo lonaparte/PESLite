@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import ConfigError, _unit_items, read_tree
 from peslite.assembly.syntax import parse_native_text
 from peslite.components.pwm import modulator_type
@@ -43,21 +43,21 @@ def _supports_model(unit, model):
 
 
 def test_pwm_averaging_is_the_default_bridge_model():
-    assert _models("gfl-example") == {"vsc": "pwm_averaging"}
-    assert _models("gfm-psc-example") == {"vsc": "pwm_averaging"}
+    assert _models("gfl-demo") == {"vsc": "pwm_averaging"}
+    assert _models("gfm-psc-demo") == {"vsc": "pwm_averaging"}
 
 
-@pytest.mark.parametrize("name", ["gfl-example", "gfm-psc-example", "two-converters-example"])
+@pytest.mark.parametrize("name", ["gfl-demo", "gfm-psc-demo", "two-converters-demo"])
 def test_switching_flag_selects_every_unit(name):
     assert set(_models(name, "--switching").values()) == {"switching"}
 
 
-@pytest.mark.parametrize("name", ["gfl-example", "gfm-psc-example", "two-converters-example"])
+@pytest.mark.parametrize("name", ["gfl-demo", "gfm-psc-demo", "two-converters-demo"])
 def test_pwm_averaging_flag_selects_every_unit(name):
     assert set(_models(name, "--pwm-averaging").values()) == {"pwm_averaging"}
 
 
-@pytest.mark.parametrize("name", ["gfl-example", "gfm-psc-example", "two-converters-example"])
+@pytest.mark.parametrize("name", ["gfl-demo", "gfm-psc-demo", "two-converters-demo"])
 def test_averaging_flag_selects_every_unit(name):
     assert set(_models(name, "--averaging").values()) == {"averaging"}
 
@@ -65,7 +65,7 @@ def test_averaging_flag_selects_every_unit(name):
 @pytest.mark.parametrize("flag", ["--pwm-averaging", "--averaging"])
 def test_bridge_flag_keeps_an_incompatible_unit_with_a_warning(flag):
     with pytest.warns(UserWarning, match="PhaseShiftModulator.*keeping bridge.model"):
-        resolved = _resolved("wpt-phase-shift-example", flag)
+        resolved = _resolved("wpt-phase-shift-demo", flag)
 
     assert resolved["units"]["charger"]["primary"]["bridge"]["model"] == "switching"
     assert (resolved["simulation"]["solver"]["type"],
@@ -75,7 +75,7 @@ def test_bridge_flag_keeps_an_incompatible_unit_with_a_warning(flag):
 @pytest.mark.parametrize("flag", ["--switching", "--pwm-averaging"])
 def test_bridge_flag_warns_and_keeps_a_model_whose_dormant_config_is_incompatible(
         flag, tmp_path):
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["units"]["vsc"]["bridge"] = {"model": "averaging"}
     tree["units"]["vsc"]["pwm"]["dead_time"] = 1.0
     path = tmp_path / "configured.pes"
@@ -96,14 +96,14 @@ def test_bridge_flag_warns_and_keeps_a_model_whose_dormant_config_is_incompatibl
     ("--averaging", ("adaptive", "DP45")),
 ])
 def test_bridge_flags_are_solver_presets(flag, expected):
-    solver = _resolved("gfl-example", *([flag] if flag else []))["simulation"]["solver"]
+    solver = _resolved("gfl-demo", *([flag] if flag else []))["simulation"]["solver"]
     assert (solver["type"], solver["method"]) == expected
     assert solver["rtol"] == 1e-6
 
 
 def test_averaging_flag_keeps_an_explicit_solver_choice():
     solver = _resolved(
-        "gfl-example", "--averaging",
+        "gfl-demo", "--averaging",
         "--set", "simulation.solver.type=fixed",
         "--set", "simulation.solver.method=heun",
     )["simulation"]["solver"]
@@ -113,7 +113,7 @@ def test_averaging_flag_keeps_an_explicit_solver_choice():
 @pytest.mark.parametrize("flag", ["--switching", "--pwm-averaging"])
 def test_set_can_override_fixed_solver_presets(flag):
     solver = _resolved(
-        "gfl-example", flag,
+        "gfl-demo", flag,
         "--set", "simulation.solver.type=adaptive",
         "--set", "simulation.solver.method=DP45",
     )["simulation"]["solver"]
@@ -121,7 +121,7 @@ def test_set_can_override_fixed_solver_presets(flag):
 
 
 def test_averaging_preset_overrides_file_solver_and_fixed_only_settings(tmp_path):
-    tree = read_tree(EXAMPLES / "gfl-example.pes")
+    tree = read_tree(DEMOS / "gfl-demo.pes")
     tree["simulation"]["solver"].update({
         "type": "fixed", "method": "heun", "subsystems": {"vsc.dclink": 2},
     })
@@ -136,12 +136,12 @@ def test_averaging_preset_overrides_file_solver_and_fixed_only_settings(tmp_path
 
 def test_bridge_flags_are_mutually_exclusive(capsys):
     with pytest.raises(SystemExit):
-        peslite.main(["inspect", "gfl-example", "--switching", "--averaging", "--resolved"])
+        peslite.main(["inspect", "gfl-demo", "--switching", "--averaging", "--resolved"])
     assert "not allowed with argument" in capsys.readouterr().err
 
 
 @pytest.mark.long
-@pytest.mark.parametrize("path", sorted(EXAMPLES.glob("*-example.pes")), ids=lambda path: path.stem)
+@pytest.mark.parametrize("path", sorted(DEMOS.glob("*-demo.pes")), ids=lambda path: path.stem)
 @pytest.mark.parametrize("model", ["switching", "pwm_averaging", "averaging"])
 def test_every_bundled_file_runs_with_every_supported_model(path, model, tmp_path):
     with warnings.catch_warnings():
@@ -162,7 +162,7 @@ def test_every_bundled_file_runs_with_every_supported_model(path, model, tmp_pat
 
 def test_units_can_have_different_models(tmp_path):
     params = peslite.load(
-        EXAMPLES / "two-converters-example.pes",
+        DEMOS / "two-converters-demo.pes",
         **{"simulation.t_end": 0.004,
            "simulation.solver.linearisations": 0,
            "units.vsc_1.bridge.model": "pwm_averaging",
@@ -177,7 +177,7 @@ def test_units_can_have_different_models(tmp_path):
 
 def test_ideal_averaging_is_a_bridge_implementation_without_a_pwm(tmp_path):
     params = peslite.load(
-        EXAMPLES / "two-converters-example.pes",
+        DEMOS / "two-converters-demo.pes",
         **{"simulation.t_end": 0.004,
            "simulation.solver.linearisations": 0,
            "units.vsc_1.bridge.model": "averaging",
@@ -231,8 +231,8 @@ def test_averaging_silently_ignores_all_sampled_timing_semantics(tmp_path):
         "simulation.solver.linearisations": 0,
         "units.vsc.meas.period": 7e-6,  # not ignored: the unit's protection clock
     }
-    baseline = peslite.load(EXAMPLES / "gfl-example.pes", **common)
-    configured = peslite.load(EXAMPLES / "gfl-example.pes", **common, **{
+    baseline = peslite.load(DEMOS / "gfl-demo.pes", **common)
+    configured = peslite.load(DEMOS / "gfl-demo.pes", **common, **{
         "units.vsc.ctrl.period": 37e-6,
         "units.vsc.ctrl.computation": 1.0,
         "units.vsc.ctrl.loops.SRFPLL.period": 31e-6,
@@ -266,28 +266,28 @@ def test_averaging_silently_ignores_all_sampled_timing_semantics(tmp_path):
 def test_pwm_averaging_flag_is_the_same_as_setting_the_file_value(tmp_path):
     out_flag, out_set = tmp_path / "flag", tmp_path / "set"
     with redirect_stdout(io.StringIO()):
-        assert peslite.main(["gfl-example", "--pwm-averaging", *SHORT,
+        assert peslite.main(["gfl-demo", "--pwm-averaging", *SHORT,
                              "--out", str(out_flag)]) == 0
-        assert peslite.main(["gfl-example", "--set", "units.vsc.bridge.model=pwm_averaging",
+        assert peslite.main(["gfl-demo", "--set", "units.vsc.bridge.model=pwm_averaging",
                              *SHORT, "--out", str(out_set)]) == 0
     assert (out_flag / "states.csv").read_text() == (out_set / "states.csv").read_text()
     assert peslite.load(out_flag / "simulation.pes").unit("vsc").bridge.model == "pwm_averaging"
 
 
 def test_set_wins_over_pwm_averaging_flag():
-    assert _models("gfl-example", "--pwm-averaging",
+    assert _models("gfl-demo", "--pwm-averaging",
                    "--set", "units.vsc.bridge.model=switching") == {
                        "vsc": "switching"}
 
 
 def test_set_wins_over_switching_flag():
-    assert _models("gfl-example", "--switching",
+    assert _models("gfl-demo", "--switching",
                    "--set", "units.vsc.bridge.model=averaging") == {
                        "vsc": "averaging"}
 
 
 def test_set_wins_over_averaging_flag():
-    assert _models("gfl-example", "--averaging",
+    assert _models("gfl-demo", "--averaging",
                    "--set", "units.vsc.bridge.model=switching") == {
                        "vsc": "switching"}
 
@@ -295,21 +295,21 @@ def test_set_wins_over_averaging_flag():
 def test_pwm_averaging_flag_results_use_their_own_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(peslite.cli, "_RESULTS", tmp_path)
     with redirect_stdout(io.StringIO()):
-        assert peslite.main(["gfl-example", *SHORT]) == 0
-        assert peslite.main(["gfl-example", "--switching", *SHORT]) == 0
-        assert peslite.main(["gfl-example", "--pwm-averaging", *SHORT]) == 0
-        assert peslite.main(["gfl-example", "--averaging", *SHORT]) == 0
-        assert peslite.main(["gfm-psc-example", "--pwm-averaging", *SHORT]) == 0
+        assert peslite.main(["gfl-demo", *SHORT]) == 0
+        assert peslite.main(["gfl-demo", "--switching", *SHORT]) == 0
+        assert peslite.main(["gfl-demo", "--pwm-averaging", *SHORT]) == 0
+        assert peslite.main(["gfl-demo", "--averaging", *SHORT]) == 0
+        assert peslite.main(["gfm-psc-demo", "--pwm-averaging", *SHORT]) == 0
     assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "gfl-example", "gfl-example-averaging", "gfl-example-pwm-averaging",
-        "gfl-example-switching", "gfm-psc-example-pwm-averaging"]
-    assert (peslite.load(tmp_path / "gfl-example" / "simulation.pes")
+        "gfl-demo", "gfl-demo-averaging", "gfl-demo-pwm-averaging",
+        "gfl-demo-switching", "gfm-psc-demo-pwm-averaging"]
+    assert (peslite.load(tmp_path / "gfl-demo" / "simulation.pes")
             .unit("vsc").bridge.model == "pwm_averaging")
-    assert (peslite.load(tmp_path / "gfl-example-switching" / "simulation.pes")
+    assert (peslite.load(tmp_path / "gfl-demo-switching" / "simulation.pes")
             .unit("vsc").bridge.model == "switching")
-    assert (peslite.load(tmp_path / "gfl-example-pwm-averaging" / "simulation.pes")
+    assert (peslite.load(tmp_path / "gfl-demo-pwm-averaging" / "simulation.pes")
             .unit("vsc").bridge.model == "pwm_averaging")
-    assert (peslite.load(tmp_path / "gfl-example-averaging" / "simulation.pes")
+    assert (peslite.load(tmp_path / "gfl-demo-averaging" / "simulation.pes")
             .unit("vsc").bridge.model == "averaging")
 
 
@@ -356,7 +356,7 @@ def test_ideal_averaging_ignores_pwm_dead_time(gfl):
 
 def test_unilateral_bridge_ignores_complementary_dead_time():
     with pytest.warns(UserWarning, match="without a complementary controlled pair"):
-        params = peslite.load(EXAMPLES / "buck-example.pes", **{
+        params = peslite.load(DEMOS / "buck-demo.pes", **{
             "units.converter.pwm.dead_time": 1.0,
             "units.converter.pwm.dead_time_compensation": True,
         })

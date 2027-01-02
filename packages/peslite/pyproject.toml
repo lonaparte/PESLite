@@ -31,5 +31,5 @@ namespaces = true
 "peslite.addons.grid_code" = ["*.json"]
 
 [tool.setuptools.data-files]
-"share/peslite/examples" = ["examples/*.pes", "examples/*.cir"]
-"share/peslite/examples/debug" = ["examples/debug/*.pesdbg"]
+"share/peslite/examples/demos" = ["examples/demos/*.pes", "examples/demos/*.cir"]
+"share/peslite/examples/debug_examples" = ["examples/debug_examples/*.pesdbg"]

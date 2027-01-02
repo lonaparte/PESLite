@@ -5,13 +5,13 @@ import pytest
 
 import peslite
 from dataclasses import replace
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly.syntax import ConfigError, from_dict
 from peslite.components import Element
 
 
 def test_unit_dc_base_is_reused_but_replaced_parameters_get_a_fresh_base():
-    params = peslite.load(EXAMPLES / "buck-example.pes")
+    params = peslite.load(DEMOS / "buck-demo.pes")
     unit = params.unit()
     original = unit.dc_base
     assert unit.dc_base is original
@@ -169,7 +169,7 @@ def test_assembly_rejects_a_continuous_and_held_target_collision(case):
 
 
 def test_state_alias_reuse_requires_the_same_target():
-    params = peslite.load(EXAMPLES / "two-converters-example.pes")
+    params = peslite.load(DEMOS / "two-converters-demo.pes")
     units = peslite.System(params).units
     for unit in units.values():
         unit.aliases = lambda: {"shared": "same.state"}

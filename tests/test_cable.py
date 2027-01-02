@@ -102,10 +102,10 @@ def test_cable_defaults_to_bergeron_and_rejects_unsupported_shunt_loss():
 
 
 @pytest.mark.parametrize("model", ["switching", "pwm_averaging", "averaging"])
-def test_custom_cable_gfl_case_runs_in_every_bridge_mode(examples, tmp_path, model):
+def test_custom_cable_gfl_case_runs_in_every_bridge_mode(demos, tmp_path, model):
     solver = ("adaptive", "DP45") if model == "averaging" else ("fixed", "rk4")
     params = peslite.load(
-        examples / "cable-gfl-example.pes",
+        demos / "cable-gfl-demo.pes",
         **{
             "simulation.t_end": 0.004,
             "simulation.solver.type": solver[0],
@@ -128,9 +128,9 @@ def test_custom_cable_gfl_case_runs_in_every_bridge_mode(examples, tmp_path, mod
     assert {"cable1.i1_a", "cable1.i2_a"} <= result.plant.keys()
 
 
-def test_custom_cable_parameters_can_change_at_an_event(examples, tmp_path):
+def test_custom_cable_parameters_can_change_at_an_event(demos, tmp_path):
     params = peslite.load(
-        examples / "cable-gfl-example.pes",
+        demos / "cable-gfl-demo.pes",
         **{
             "simulation.t_end": 0.001,
             "simulation.solver.type": "adaptive",
@@ -155,9 +155,9 @@ def test_custom_cable_parameters_can_change_at_an_event(examples, tmp_path):
     assert finals[1] == pytest.approx(finals[0], rel=1e-9)
 
 
-def test_bergeron_cable_runs_with_adaptive_steps_and_strict_energy(examples, tmp_path):
+def test_bergeron_cable_runs_with_adaptive_steps_and_strict_energy(demos, tmp_path):
     params = peslite.load(
-        examples / "cable-gfl-example.pes",
+        demos / "cable-gfl-demo.pes",
         **{
             "elements.cable1.model": "bergeron",
             "elements.cable1.g_per_km": 0.0,

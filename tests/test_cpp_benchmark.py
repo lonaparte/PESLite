@@ -60,7 +60,7 @@ def test_cpp_benchmark_config_resolves_its_own_case_paths(tmp_path):
 
 
 def test_cpp_benchmark_defaults_use_the_two_machine_case():
-    assert DEFAULTS["cases"]["two_machine"] == "examples/two-converters-example.pes"
+    assert DEFAULTS["cases"]["two_machine"] == "examples/demos/two-converters-demo.pes"
     assert all("gfm-psc" not in path for path in DEFAULTS["cases"].values())
 
 

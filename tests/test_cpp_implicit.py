@@ -5,7 +5,7 @@ import pytest
 
 import peslite
 from peslite.assembly.cpp import _implicit_solver, _mode_jacobian
-from conftest import EXAMPLES
+from conftest import DEMOS
 from test_cpp_export import _compiler, _final_csv, _run_generated
 
 pytestmark = pytest.mark.long
@@ -28,7 +28,7 @@ def test_native_modes_are_found_by_their_values_on_every_target():
 
 
 def test_native_radau_group_interface_matches_python(tmp_path):
-    params = peslite.load(EXAMPLES / "two-converters-example.pes", **{
+    params = peslite.load(DEMOS / "two-converters-demo.pes", **{
         "events.connect_vsc_1.t": 0.0,
         "events.connect_vsc_2.t": 0.0,
         "simulation.solver.type": "fixed",
@@ -66,8 +66,8 @@ def _compare_native(params, tmp_path, *, variables=(), rtol=1e-8, atol=1e-9,
     return expected
 
 
-@pytest.mark.parametrize("case,duration", [("gfl-example", 2e-4), ("buck-example", 2e-4),
-                                          ("wpt-example", 2e-5)])
+@pytest.mark.parametrize("case,duration", [("gfl-demo", 2e-4), ("buck-demo", 2e-4),
+                                          ("wpt-demo", 2e-5)])
 @pytest.mark.parametrize("form", ["device", "statewise", "nodal"])
 @pytest.mark.parametrize("method", ["RK4", "trapezoidal", "radau"])
 def test_native_solver_netlist_matches_python(case, duration, form, method, tmp_path):
@@ -85,39 +85,39 @@ def test_native_solver_netlist_matches_python(case, duration, form, method, tmp_
         "simulation.output.signals": False,
         "simulation.output.energy": False,
     }
-    if case == "gfl-example":
+    if case == "gfl-demo":
         changes.update({"events.connect_vsc.t": 0.0, "events.connect_vsc.ramp": 0.005})
-    params = peslite.load(EXAMPLES / (case + ".pes"), **changes)
+    params = peslite.load(DEMOS / (case + ".pes"), **changes)
     _compare_native(params, tmp_path)
 
 
-@pytest.mark.parametrize("case", ["wpt-phase-shift-example", "wpt-scc-example"])
+@pytest.mark.parametrize("case", ["wpt-phase-shift-demo", "wpt-scc-demo"])
 @pytest.mark.parametrize("form", ["device", "statewise", "nodal"])
 @pytest.mark.parametrize("method", ["trapezoidal", "radau"])
 def test_native_implicit_switching_commutations(case, form, method, tmp_path):
-    params = peslite.load(EXAMPLES / (case + ".pes"), **{
+    params = peslite.load(DEMOS / (case + ".pes"), **{
         "simulation.solver.type": "fixed", "simulation.solver.method": method,
         "simulation.solver.circuit_model": form,
         "simulation.solver.rtol": 1e-8, "simulation.solver.atol": 1e-9,
         "simulation.solver.linearisations": 0, "simulation.t_end": 6e-5,
         "simulation.progress.enable": 0, "simulation.energy_check": "off",
         "simulation.output.states": True,
-        "simulation.output.signals": case == "wpt-scc-example",
+        "simulation.output.signals": case == "wpt-scc-demo",
         "simulation.output.energy": False,
     })
     # Hybrid trajectories can amplify cross-language factorization roundoff after a commutation.
     final = _compare_native(
         params, tmp_path, rtol=2e-5, atol=1e-9,
-        tables=("states.csv", "plant.csv") if case == "wpt-scc-example" else ("states.csv",),
+        tables=("states.csv", "plant.csv") if case == "wpt-scc-demo" else ("states.csv",),
     )
     selected = (value for name, value in final.items()
-                if (name != "t" if case == "wpt-scc-example"
+                if (name != "t" if case == "wpt-scc-demo"
                     else name.startswith("charger.link.")))
     assert max(map(abs, selected)) > 0.1
 
 
 def test_native_export_traces_amplitude_normalised_pll(tmp_path):
-    params = peslite.load(EXAMPLES / "gfl-example.pes", **{
+    params = peslite.load(DEMOS / "gfl-demo.pes", **{
         "simulation.t_end": 2e-4,
         "simulation.progress.enable": False,
         "simulation.energy_check": "off",
@@ -137,7 +137,7 @@ def test_native_export_traces_amplitude_normalised_pll(tmp_path):
                    "elements.cable1.length_km": 5.0}, True),
 ])
 def test_native_auto_matches_python(case, options, stiff, tmp_path):
-    params = peslite.load(EXAMPLES / f"{case}-example.pes", **{
+    params = peslite.load(DEMOS / f"{case}-demo.pes", **{
         "simulation.solver.type": "adaptive", "simulation.solver.method": "auto",
         "simulation.solver.linearisations": 0, "simulation.progress.enable": 0,
         "simulation.energy_check": "off", "simulation.output.states": True, **options,
@@ -153,7 +153,7 @@ def test_native_auto_matches_python(case, options, stiff, tmp_path):
 
 
 def test_native_export_keeps_python_adaptive_methods_explicit(tmp_path):
-    params = peslite.load(EXAMPLES / "gfl-example.pes", **{
+    params = peslite.load(DEMOS / "gfl-demo.pes", **{
         "simulation.solver.type": "adaptive", "simulation.solver.method": "BDF",
     })
     with pytest.raises(TypeError, match="supported solver"):
@@ -161,7 +161,7 @@ def test_native_export_keeps_python_adaptive_methods_explicit(tmp_path):
 
 
 def test_native_adaptive_commutation_requires_a_finite_observation_step(tmp_path):
-    params = peslite.load(EXAMPLES / "wpt-phase-shift-example.pes", **{
+    params = peslite.load(DEMOS / "wpt-phase-shift-demo.pes", **{
         "simulation.solver.type": "adaptive",
         "simulation.solver.method": "DP45",
         "simulation.solver.max_step": float("inf"),
@@ -171,7 +171,7 @@ def test_native_adaptive_commutation_requires_a_finite_observation_step(tmp_path
 
 
 def test_native_fixed_explicit_reuses_the_stiff_mode_fallback(tmp_path):
-    params = peslite.load(EXAMPLES / "boost-example.pes").replace(**{
+    params = peslite.load(DEMOS / "boost-demo.pes").replace(**{
         "units.converter.bridge.model": "switching",
         "units.converter.bridge.switch_resistance": 1e-6,
         "units.converter.bridge.diode_resistance": 1e-6,
@@ -208,7 +208,7 @@ def test_native_fixed_explicit_reuses_the_stiff_mode_fallback(tmp_path):
 
 @pytest.mark.parametrize("method", ["radau", "RK4"])
 def test_native_stiff_cable_matches_python(method, tmp_path):
-    params = peslite.load(EXAMPLES / "cable-gfl-example.pes", **{
+    params = peslite.load(DEMOS / "cable-gfl-demo.pes", **{
         "elements.cable1.sections": 10,
         "elements.cable1.length_km": 5.0,
         "simulation.solver.type": "fixed",
@@ -229,7 +229,7 @@ def test_native_stiff_cable_matches_python(method, tmp_path):
 @pytest.mark.parametrize("method", ["trapezoidal", "radau"])
 @pytest.mark.parametrize("variables", [(), ("common",), ("all",)])
 def test_native_implicit_parameters_and_events(method, variables, tmp_path):
-    params = peslite.load(EXAMPLES / "buck-example.pes", **{
+    params = peslite.load(DEMOS / "buck-demo.pes", **{
         "simulation.solver.method": method,
         "simulation.t_end": 2e-4, "simulation.progress.enable": 0,
         "simulation.energy_check": "off", "simulation.solver.linearisations": 0,

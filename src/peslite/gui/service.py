@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from ..assembly.syntax import load
-from ..cli import CASE_SUFFIXES, _example_configs_dir
+from ..cli import CASE_SUFFIXES, _DEMO_CONFIGS
 from ..defaults import DEFAULT_OUTPUT_DIRECTORY
 from ..solver.simulation import Simulation, validate_model
 from .descriptor import SignalRecorder, Topology, json_safe, small_signal_descriptor
@@ -35,14 +35,14 @@ RESULT_OPTIONS = ("RunTimeDomain", "RunSmallSignal", "RunInteractionAnalysis")
 
 
 def discover_cases(root: Path) -> dict[str, Path]:
-    """Simulation files by name: ``PESLITE_CASES`` entries, then ``root``, then the examples.
+    """Simulation files by name: ``PESLITE_CASES`` entries, then ``root``, then the demos.
 
     ``PESLITE_CASES`` lists files or directories separated by ``os.pathsep``. An earlier location
     wins when two files share a name.
     """
     locations = [Path(item).expanduser() for item in
                  os.environ.get(CASES_ENVIRONMENT, "").split(os.pathsep) if item.strip()]
-    locations += [root, _example_configs_dir()]
+    locations += [root, _DEMO_CONFIGS]
     cases: dict[str, Path] = {}
     for location in locations:
         if location.is_file():
@@ -56,7 +56,9 @@ def discover_cases(root: Path) -> dict[str, Path]:
         for path in files:
             if path.suffix.lower() not in CASE_SUFFIXES:
                 continue
-            cases.setdefault(path.stem, path.resolve())
+            first = cases.get(path.stem)
+            key = path.name if first and first.suffix.lower() != path.suffix.lower() else path.stem
+            cases.setdefault(key, path.resolve())
     return cases
 
 

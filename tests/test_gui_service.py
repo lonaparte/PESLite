@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from conftest import EXAMPLES, ROOT
+from conftest import DEMOS, ROOT
 from peslite.gui import FrontendService, Topology
 import peslite
 
@@ -28,17 +28,17 @@ def _response(messages, request_id):
     return next(message for message in messages if message.get("id") == request_id)
 
 
-@pytest.mark.parametrize("case", ["two-converters-example", "cable-gfl-example", "wpt-example",
-                                  "wpt-load-example", "buck-example"])
+@pytest.mark.parametrize("case", ["two-converters-demo", "cable-gfl-demo", "wpt-demo",
+                                  "wpt-load-demo", "buck-demo"])
 def test_topology_references_only_existing_components(case):
-    topology = Topology.build(case, EXAMPLES / f"{case}.pes", peslite.load(EXAMPLES / f"{case}.pes"))
+    topology = Topology.build(case, DEMOS / f"{case}.pes", peslite.load(DEMOS / f"{case}.pes"))
     ids = {component["id"] for component in topology.components}
     assert len(ids) == len(topology.components)
     for connection in topology.connections:
         assert {connection["source"], connection["target"]} <= ids
     # Every editable path is accepted back as an override.
     values = topology.editable_parameters()
-    peslite.load(EXAMPLES / f"{case}.pes", **values)
+    peslite.load(DEMOS / f"{case}.pes", **values)
 
 
 def test_topology_renders_one_shared_explicit_ground(tmp_path):
@@ -67,13 +67,13 @@ def test_protocol_loads_simulates_and_streams(tmp_path):
     messages = _serve(
         tmp_path,
         {"method": "getSystems", "params": {}},
-        {"method": "model.load", "params": {"systemName": "buck-example", "parameters": overrides}},
+        {"method": "model.load", "params": {"systemName": "buck-demo", "parameters": overrides}},
         {"method": "simulation.start",
-         "params": {"systemName": "buck-example", "parameters": overrides}},
-        {"method": "interaction.run", "params": {"systemName": "buck-example"}},
+         "params": {"systemName": "buck-demo", "parameters": overrides}},
+        {"method": "interaction.run", "params": {"systemName": "buck-demo"}},
         {"method": "server.shutdown", "params": {}},
     )
-    assert "buck-example" in _response(messages, 1)["result"]
+    assert "buck-demo" in _response(messages, 1)["result"]
     loaded = _response(messages, 2)["result"]
     assert loaded["parameters"]["simulation.t_end"] == 0.004
     descriptor = loaded["descriptor"]
@@ -94,14 +94,14 @@ def test_protocol_loads_simulates_and_streams(tmp_path):
                    for signal in message["signals"] if signal["id"] == voltage["id"])
     assert streamed == len(voltage["values"])
     assert not _response(messages, 4)["ok"]
-    assert (tmp_path / "output" / "buck-example" / "gui-snapshot.json").is_file()
+    assert (tmp_path / "output" / "buck-demo" / "gui-snapshot.json").is_file()
 
 
 def test_small_signal_modes_follow_the_frontend_schema(tmp_path):
     overrides = {"simulation.t_end": 0.050025, "simulation.energy_check": "off",
                  "simulation.solver.linearisations": 0}
     messages = _serve(tmp_path, {"method": "smallSignal.run",
-                                 "params": {"systemName": "buck-example", "parameters": overrides}})
+                                 "params": {"systemName": "buck-demo", "parameters": overrides}})
     response = _response(messages, 1)
     assert response["ok"], response.get("error")
     small = response["result"]["descriptor"]["smallSignal"]
@@ -119,4 +119,4 @@ def test_module_serves_stdio_like_the_extension_starts_it():
               '{"id":2,"method":"server.shutdown","params":{}}\n')
     lines = [json.loads(line) for line in process.stdout.splitlines()]
     assert process.returncode == 0
-    assert "gfl-example" in lines[0]["result"] and lines[1]["result"] == {"shutdown": True}
+    assert {"gfl-demo", "gfl-demo.cir"} <= set(lines[0]["result"]) and lines[1]["result"] == {"shutdown": True}

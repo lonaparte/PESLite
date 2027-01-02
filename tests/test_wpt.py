@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.assembly import Event, register_event_type
 from peslite.assembly.syntax import ConfigError, _unit_leaves, from_dict, read_tree, to_dict
 from peslite.addons.components.magcomponent import CompensatedLink
@@ -53,7 +53,7 @@ class _PortScaledEvent(Event):
 
 
 def _tree():
-    return read_tree(EXAMPLES / "wpt-example.pes")
+    return read_tree(DEMOS / "wpt-demo.pes")
 
 
 def _short(tree=None):
@@ -376,7 +376,7 @@ def test_wpt_restart_derives_both_child_clock_positions(tmp_path):
 ])
 @pytest.mark.parametrize("mode", ["switching", "pwm_averaging", "averaging"])
 def test_wpt_power_feedback_uses_only_local_ports_and_the_shared_graph(case, side, loop, mode):
-    tree = read_tree(EXAMPLES / f"wpt-{case}-example.pes")
+    tree = read_tree(DEMOS / f"wpt-{case}-demo.pes")
     for child in ("primary", "secondary"):
         tree["units"]["charger"][child]["bridge"] = {"model": mode}
     simulation = peslite.Simulation(_short(tree))
@@ -394,7 +394,7 @@ def test_wpt_power_feedback_uses_only_local_ports_and_the_shared_graph(case, sid
 
 
 def test_wpt_power_reference_rejects_voltage_signal_connections():
-    tree = read_tree(EXAMPLES / "wpt-ss-example.pes")
+    tree = read_tree(DEMOS / "wpt-ss-demo.pes")
     tree["units"]["charger"]["primary"]["ctrl"]["connections"][
         "PowerControl.reference"
     ] = "meas.voltage"
@@ -410,7 +410,7 @@ def test_wpt_power_reference_rejects_voltage_signal_connections():
 @pytest.mark.long
 def test_wpt_tracks_both_power_plateaus_without_remote_measurements(
         case, side, loop, command, targets, mode, tmp_path):
-    params = peslite.load(EXAMPLES / f"wpt-{case}-example.pes").replace(**{
+    params = peslite.load(DEMOS / f"wpt-{case}-demo.pes").replace(**{
         "units.charger.primary.bridge.model": mode,
         "units.charger.secondary.bridge.model": mode,
         "simulation.solver.dt": 250.0e-9,
@@ -438,7 +438,7 @@ def test_wpt_tracks_both_power_plateaus_without_remote_measurements(
 
 @pytest.mark.parametrize("mode", ["pwm_averaging", "averaging"])
 def test_wpt_power_feedback_restart_preserves_filter_pi_and_adc_window(mode, tmp_path):
-    params = peslite.load(EXAMPLES / "wpt-ss-example.pes").replace(**{
+    params = peslite.load(DEMOS / "wpt-ss-demo.pes").replace(**{
         "units.charger.primary.bridge.model": mode,
         "units.charger.secondary.bridge.model": mode,
         "simulation.t_end": 80.0e-6,

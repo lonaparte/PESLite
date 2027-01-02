@@ -27,7 +27,7 @@ these functions runs during an ordinary simulation unless explicitly requested.
 Generate a report beside the ordinary simulation output:
 
 ```bash
-peslite buck-example --report
+peslite buck-demo --report
 ```
 
 For custom observations, use `--report=small_signal_stability:settings.json` with
@@ -45,7 +45,7 @@ report = small_signal_report(
     interval=0.005,
     watch=["output.u", "units.converter.ctrl.references.voltage"],
     out_dir="output/buck",
-    name="buck-example",
+    name="buck-demo",
 )
 result = sim.result
 ```
@@ -120,7 +120,7 @@ Before interpreting a modal result, check that the final state actually repeats:
 import peslite
 from peslite.addons.functions.online_analysis import detect_operating_point
 
-sim = peslite.Simulation(peslite.load("buck-example"))
+sim = peslite.Simulation(peslite.load("buck-demo"))
 sim.run(out_dir="output/buck")
 point = detect_operating_point(sim)
 print(point.kind, point.periodic_error, point.valid)

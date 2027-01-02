@@ -154,7 +154,7 @@ def test_addon_namespaces_do_not_duplicate_builtin_public_apis():
     assert not hasattr(addon_components, "discover")
 
 
-def test_pesaddons_beside_simulation_file_merges_project_paths(examples, tmp_path):
+def test_pesaddons_beside_simulation_file_merges_project_paths(demos, tmp_path):
     root = tmp_path / "project"
     control = root / "PESaddons/control"
     components = root / "PESaddons/components"
@@ -228,7 +228,7 @@ class ProjectLocalElement(Element):
 
     case = root / "local-case.pes"
     case.write_text(
-        (examples / "gfl-example.pes").read_text(encoding="utf-8").replace(
+        (demos / "gfl-demo.pes").read_text(encoding="utf-8").replace(
             "SRFPLL:", "ProjectLocalPLL:", 1
         ) + "\nelements:\n  project_load: {type: project_local_element, bus: pcc, l: 0.001, r: 1.0}\n",
         encoding="utf-8",

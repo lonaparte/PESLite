@@ -34,7 +34,7 @@ does not contain Python or a numerical runtime.
 
 ## Web edition
 
-The static site runs the bundled examples in your browser. Select a file and press **Run**.
+The static site runs the bundled demos in your browser. Select a file and press **Run**.
 **Auto** tries to compile the exported C++ to WebAssembly and falls back to Python if export or
 compilation fails. Select **Python** to run directly in Pyodide or **C++ → WebAssembly** to
 require compilation for eligible simulations. Debug plans and projects with local addons use Python.

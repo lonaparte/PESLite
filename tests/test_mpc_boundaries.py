@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from peslite.addons.control.mpc import MPCResult
 from peslite.addons.control.mpc import PredictiveCurrentControl
 from peslite.solver.model import ConfigError, StateRegistry
@@ -15,7 +15,7 @@ _MPC = "PredictiveCurrentControl"
 
 @pytest.fixture
 def mpc_params():
-    return peslite.load(EXAMPLES / "mpc-buck-example.pes")
+    return peslite.load(DEMOS / "mpc-buck-demo.pes")
 
 
 def _parts(params):

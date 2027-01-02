@@ -1,10 +1,10 @@
-"""Compare the exported backends with the same Python trajectory for each bundled example."""
+"""Compare the exported backends with the same Python trajectory for each bundled demo."""
 
 import numpy as np
 import pytest
 
 import peslite
-from conftest import EXAMPLES
+from conftest import DEMOS
 from test_cpp_export import _compiler
 from test_cpp_parameters import _table
 from test_native_cache import require_wasm
@@ -12,16 +12,22 @@ from test_native_cache import require_wasm
 pytestmark = [pytest.mark.long, pytest.mark.serial]
 
 
-@pytest.fixture(scope="module", params=sorted(EXAMPLES.glob("*.pes")), ids=lambda path: path.stem)
+@pytest.fixture(scope="module", params=sorted(DEMOS.glob("*.pes")), ids=lambda path: path.stem)
 def trajectory(request, tmp_path_factory):
     params = peslite.load(request.param)
     end = params.simulation.t_end
     last = max((event.t for event in params.events.values() if event.t <= end), default=0.0)
-    params = params.replace(**{
+    overrides = {
         "simulation.t_end": min(end, last + 0.02),
         "simulation.output.precision": 17,
         "simulation.progress.enable": False,
-    })
+    }
+    solver = params.simulation.solver
+    if solver.type == "adaptive":
+        # Reduce integration error on both backends without relaxing trajectory checks.
+        overrides["simulation.solver.atol"] = solver.atol / 10
+        overrides["simulation.solver.rtol"] = solver.rtol / 10
+    params = params.replace(**overrides)
     directory = tmp_path_factory.mktemp(request.param.stem)
     peslite.Simulation(params).run(out_dir=directory)
     return params, directory
