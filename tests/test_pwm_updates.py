@@ -271,3 +271,17 @@ def test_native_carrier_pulse_updates_match_python(demo, synchronous, update, co
         params = params.replace(**{"simulation.initial": read_initial(tmp_path / "first/states.csv")})
     binary = _compile(params, tmp_path / "model", variables)
     _compare_run(params, binary, {}, tmp_path / "comparison")
+
+
+def test_a_center_carrier_switches_through_every_period_of_a_long_interval():
+    """A span of 100 carrier periods: every period switches off and on again. (Registers load every
+    switching period, so a run asks for one or two; the modulator itself has no limit.)"""
+    periods, frequency, duty = 100, 100e3, 0.42
+    sequence = CarrierComparison(frequency)(0.0, periods / frequency, np.array([duty]))
+    levels = sequence.q_abc[:, 0]
+
+    assert len(levels) == 2 * periods + 1
+    assert levels.tolist() == [1.0, 0.0] * periods + [1.0]
+    assert sum(sequence.dt) == pytest.approx(periods / frequency, rel=1e-12)
+    assert max(sequence.dt[1:-1:2]) == pytest.approx((1.0 - duty) / frequency, rel=1e-9)
+

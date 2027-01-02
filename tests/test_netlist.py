@@ -1226,3 +1226,22 @@ def test_network_inputs_share_voltage_and_current_waveforms_and_preserve_custom_
             np.testing.assert_allclose(values, net.inputs(t), rtol=1e-14, atol=1e-14)
     custom.phase = lambda t: 0.5 * t
     assert not inputs.unchanged(t)
+
+
+def test_symbolic_elimination_in_markowitz_order_solves_and_keeps_fill_low():
+    """The export's symbolic elimination, ordered by the fewest live entries with the export's pivot rule, gives the
+    system's solution; on an arrow matrix (one dense row and column) it eliminates the hub last: no fill, where the
+    natural order fills the whole matrix."""
+    rng = np.random.default_rng(5)
+    for n in (1, 4, 17):
+        matrix = rng.uniform(-1.0, 1.0, (n, n)) * (rng.uniform(size=(n, n)) < 0.3) + np.diag(rng.uniform(2.0, 3.0, n) * n)
+        right = rng.uniform(-1.0, 1.0, n)
+        factors = nl._SymbolicFactors(matrix.tolist(), matrix)
+        assert np.allclose(factors.solve(right.tolist()), np.linalg.solve(matrix, right), rtol=1e-12, atol=1e-14)
+    n = 30
+    arrow = np.eye(n) * 4.0
+    arrow[0, :] = arrow[:, 0] = 1.0
+    arrow[0, 0] = float(n)
+    factors = nl._SymbolicFactors(arrow.tolist(), arrow)
+    assert factors.fill() == n - 1   # (each leaf row eliminated from the hub's row, one entry each)
+    assert np.allclose(factors.solve([1.0] * n), np.linalg.solve(arrow, np.ones(n)))

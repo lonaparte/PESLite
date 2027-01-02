@@ -1,0 +1,22 @@
+[package]
+name = "pesk-math"
+version = "0.1.0"
+edition = "2024"
+
+# The kernel's math functions as a static library for a printed C++ model (`cgen`) to link:
+# the same package, at the same version, that the kernel computes with.
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+libm = "=0.2.16"
+
+# (no_std: nothing unwinds, in any build)
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+
+[workspace]

@@ -1,0 +1,19 @@
+# Most of the kernel (../src/prep.rs) as a package: the browser's kernel builds it for size
+# (the `web` profile in ../Cargo.toml).
+[package]
+name = "peslite-kernel-prep"
+version = "0.1.0"
+edition = "2024"
+build = "../build.rs"
+
+[lib]
+path = "../src/prep.rs"
+
+[features]
+# (named in the sources for what only the desktop's compiler needs; never on here)
+jit = []
+
+[dependencies]
+libm = "0.2.16"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"

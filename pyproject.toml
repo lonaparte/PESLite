@@ -49,6 +49,8 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "peslite.addons" = ["addons.toml"]
+# the switch-schedule routine in C++ that the exporter prints (and the kernel's C++ printer includes)
+"peslite.assembly" = ["switch_schedule.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

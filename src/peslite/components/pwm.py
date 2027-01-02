@@ -812,14 +812,13 @@ def carrier(t: float, f_sw: float, phase: float = DEFAULT_PWM_CARRIER_PHASE) -> 
     return _value(carrier_position(t, f_sw, phase))
 
 
-def _pieces(t0: float, span: float, f_sw: float, phase: float, tol: float,
-            limit: int) -> Iterator[tuple[float, float, bool, float, float]]:
+def _pieces(t0: float, span: float, f_sw: float, phase: float,
+            tol: float) -> Iterator[tuple[float, float, bool, float, float]]:
     """The monotonic pieces of the carrier over ``[t0, t0 + span]``: ``(offset, length, rising,
-    value at the start, slope)``, at most ``limit`` of them."""
+    value at the start, slope)``, all of them however many carrier periods the span holds. Each
+    piece moves time on: ``carrier_position`` puts a position within ``_SNAP`` of a turn on it."""
     covered = 0.0
-    for _ in range(limit):
-        if covered >= span - tol:
-            return
+    while covered < span - tol:
         u = carrier_position(t0 + covered, f_sw, phase)
         rising = u < 0.5
         seg = min(((0.5 if rising else 1.0) - u) / f_sw, span - covered)
@@ -888,7 +887,7 @@ class CarrierComparison(Modulator):
         else:
             q = [1.0 if m[k] >= c_t else 0.0 for k in range(width)]
         events: list[tuple[float, tuple[int], tuple[float]]] = []
-        for start, seg, rising, c0, slope in _pieces(t, T_s, self.f_sw, self.phase, _EPS, 64):
+        for start, seg, rising, c0, slope in _pieces(t, T_s, self.f_sw, self.phase, _EPS):
             for k in range(width):
                 x = (m[k] - c0) / slope
                 if 0.0 < x < seg:

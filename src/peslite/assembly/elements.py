@@ -1920,7 +1920,15 @@ class Circuit:
                 return tuple(key for key in self.inputs if key in found)
         else:
             topology, dynamic, derivatives, output_evaluator = self._stage_programs()
-            dependency_programs = tuple(self._stage_programs(item) for item in planned)
+            # The modes planned besides the present one, of a network with run-time ratios: what their equations
+            # read, from the network's structure (a superset of what their programs read), not from programs: a
+            # program of each mode is a symbolic elimination, whose work grew with the modes times the network.
+            reach = (tuple(self._structural_dependencies(item) for item in planned)
+                     if planned and net._dynamic_ratios else None)
+            if reach is not None and any(item is None for item in reach):
+                reach = None
+            dependency_programs = () if reach is not None else tuple(
+                self._stage_programs(item) for item in planned)
             output_evaluators = (output_evaluator, *(item[3] for item in dependency_programs))
             derivative_program = getattr(derivatives, "_peslite_scalar_program", None)
             if self.n_states and (derivative_program is None or derivative_program[3] is None):
@@ -1930,13 +1938,20 @@ class Circuit:
                 *(getattr(item[2], "_peslite_scalar_program", None)
                   for item in dependency_programs),
             )) if self.n_states else ()
+            if reach and derivative_dependencies is not None and self.n_states:
+                found = set(derivative_dependencies).union(*(names for _outputs, names in reach))
+                derivative_dependencies = tuple(key for key in self.inputs if key in found)
 
             def output_dependencies(selected: list[int]) -> Optional[tuple[str, ...]]:
                 programs = [
                     getattr(evaluator(selected), "_peslite_scalar_program", None)
                     for evaluator in output_evaluators
                 ]
-                return self._mode_dependencies(programs)
+                found = self._mode_dependencies(programs)
+                if not reach or found is None:
+                    return found
+                found = set(found).union(*(outputs(selected) for outputs, _names in reach))
+                return tuple(key for key in self.inputs if key in found)
 
         if conservative:
             precise_output_dependencies = output_dependencies
@@ -4125,6 +4140,9 @@ def _mode_decomposition(
                 decomposition.modes[changed] = _resolved_local_mode(
                     net, decomposition.mode(changed), own
                 )
+        # (the netlist keeps every mode of the family it is made of: with fewer kept than the family has, each
+        # pass over the modes compiled them all again)
+        net.cache_size = max(net.cache_size, len(decomposition.modes))
         decomposition.topologies = tuple(
             net._compiled(mode) for mode in decomposition.modes.values()
         )
